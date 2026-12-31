@@ -1,11 +1,4 @@
-"""Bundled BookStack provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["BookStack"]
-
-
-def __getattr__(name):
-    if name == "BookStack":
-        from .connector import BookStack
-
-        return BookStack
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

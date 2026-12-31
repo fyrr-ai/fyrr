@@ -154,7 +154,7 @@ const VECTORS: [&str; 2] = ["img", "cap"];
 const UNDECLARED: [&str; 4] = ["colour", "Bad", "_x", "readers_"];
 
 /// Every shape of namespace, and the storage root of the process.
-async fn envs() -> (Vec<Env>, std::path::PathBuf) {
+async fn envs() -> (Vec<Env>, fyrr_test_support::temp::TempDir) {
     let (mut process, root) = crate::lease::tests::local_config("rows");
     process.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
     let mut envs = Vec::new();

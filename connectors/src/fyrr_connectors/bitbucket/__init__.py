@@ -1,11 +1,4 @@
-"""Bundled Bitbucket provider. Discovery does not load the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Bitbucket"]
-
-
-def __getattr__(name):
-    if name == "Bitbucket":
-        from .connector import Bitbucket
-
-        return Bitbucket
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

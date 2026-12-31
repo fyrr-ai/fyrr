@@ -1870,7 +1870,7 @@ mod tests {
         assert_eq!(state.replays.len(), 1);
     }
 
-    fn scim_config(name: &str, issuer: &str) -> (Config, std::path::PathBuf) {
+    fn scim_config(name: &str, issuer: &str) -> (Config, fyrr_test_support::temp::TempDir) {
         let (mut config, root) = crate::lease::tests::local_config(name);
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
         config.identity.directory.provider = fyrr_core::config::DirectoryProvider::Scim;
@@ -2431,7 +2431,6 @@ mod tests {
             .release()
             .await
             .unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -2444,7 +2443,7 @@ mod tests {
 
         crate::secrets::tests::THREAD_KEYS
             .with_borrow_mut(|keys| keys.insert("FYRR_SCIM_EXPANSION_KEY".into(), "cd".repeat(32)));
-        let (mut config, root) = crate::lease::tests::created("scim-expansion-limit").await;
+        let (mut config, _root) = crate::lease::tests::created("scim-expansion-limit").await;
         config.identity.encryption_key = Some(fyrr_core::config::SecretRef {
             env: "FYRR_SCIM_EXPANSION_KEY".into(),
         });
@@ -2540,7 +2539,6 @@ mod tests {
             before_directory,
             "a refused membership graph must not leave any orphaned directory/ objects"
         );
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 import re
 
 from .._files import FileScope
-from .._profiles import Principal, profiles
+from .._profiles import Principal, check_profiles, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 _REGION = r"^[a-z0-9][a-z0-9-]{0,62}$"
@@ -33,10 +33,6 @@ class Role(ConfigModel):
         pattern=r"^[A-Za-z0-9_+=,.@-]{2,64}$",
     )
 
-    def __post_init__(self):
-        if self.session_name.endswith("\n") or self.role_arn.endswith("\n"):
-            raise ConfigError("settings.role", "unexpected newline")
-
 
 class Settings(ConfigModel):
     profiles: list[Profile] = profiles()
@@ -52,8 +48,6 @@ class Settings(ConfigModel):
     )
 
     def __post_init__(self):
-        if not re.fullmatch(_REGION, self.region):
-            raise ConfigError("settings.region", "invalid signing region")
         default = f"https://s3.{self.region}.amazonaws.com"
         if self.role and self.api_endpoint not in (None, default):
             raise ConfigError("settings.api_endpoint", "use the default AWS endpoint with role")
@@ -61,18 +55,9 @@ class Settings(ConfigModel):
             not self.role and not (self.access_key_id and self.secret_access_key)
         ):
             raise ConfigError("settings", "set either role or access_key_id and secret_access_key")
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        accounts = [self.role or self, *self.profiles]
-        keys = [
-            key for account in accounts for key in vars(account).values() if isinstance(key, Secret)
-        ]
-        if len(set(keys)) != len(keys):
-            raise ConfigError("settings.profiles", "use dedicated credentials for each account")
+        check_profiles(self, message="use dedicated credentials for each account")
         if self.api_endpoint is None:
             object.__setattr__(self, "api_endpoint", default)
-        elif self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
 
 
 def valid_key(key: str) -> bool:

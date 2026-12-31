@@ -135,7 +135,6 @@ async fn incremental_connector_fields_are_typed_columns_on_storage() {
             {"field":"labels","op":"contains","value":"bug"},
             {"field":"created_at","op":"gte","value":"2026-01-01T00:00:00Z"}]}),
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The title of a connector document has a full-text index, so a query ranks
@@ -207,7 +206,6 @@ async fn incremental_connector_title_has_a_full_text_index_on_storage() {
     assert_eq!(scored.len(), 1, "{answer}");
     assert_eq!(scored[0].0, "a", "{answer}");
     reader.stop().await;
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A reader refuses a published namespace whose policy or manifest an earlier
@@ -217,7 +215,7 @@ async fn incremental_connector_title_has_a_full_text_index_on_storage() {
 #[ignore = "real worker and local storage; scripts/ci"]
 async fn incremental_reader_refuses_a_policy_of_an_earlier_fyrr_by_name_on_storage() {
     let setup = setup_sized(Backend::selected(), 8);
-    let (worker, _commit, root) = fixture_host_at(8, true, "earlier-fixture", setup);
+    let (worker, _commit, _root) = fixture_host_at(8, true, "earlier-fixture", setup);
     let loaded = fyrr_core::config::load(&worker).unwrap();
     let Some(fyrr_core::config::StorageBackend::Local { root: storage }) =
         loaded.config.storage.backend()
@@ -268,5 +266,4 @@ async fn incremental_reader_refuses_a_policy_of_an_earlier_fyrr_by_name_on_stora
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("error: namespace_layout_old"), "{stderr}");
-    std::fs::remove_dir_all(root).unwrap();
 }

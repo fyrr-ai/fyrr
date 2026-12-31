@@ -2,13 +2,13 @@
 
 import re
 
-from .._profiles import Token, profiles
+from .._profiles import ProfiledSettings, Token, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 ID = re.compile(r"^[1-9][0-9]*$")
 
 
-class Settings(ConfigModel):
+class Settings(ProfiledSettings):
     profiles: list[Token] = profiles()
     token: Secret = secret(description="ClickUp personal API token environment reference")
     api_endpoint: str = setting(
@@ -16,12 +16,6 @@ class Settings(ConfigModel):
         default="https://api.clickup.com",
         pattern=ORIGIN,
     )
-
-    def __post_init__(self):
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        if len({self.token, *(p.token for p in self.profiles)}) != 1 + len(self.profiles):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
 
 
 class Scope(ConfigModel):

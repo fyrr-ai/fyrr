@@ -1132,7 +1132,6 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     );
     drop(fresh);
     drop(client);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -1315,7 +1314,6 @@ async fn tools_every_admitted_result_and_error_rechecks_identity_on_storage() {
         drop(gate);
         drop(guard);
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -1578,7 +1576,6 @@ async fn tools_agent_multiquery_text_and_fetch_list_on_storage() {
         "stale_cursor",
     );
     drop(client);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -1709,12 +1706,9 @@ async fn phrase_rows(positions: bool, vectors: bool) -> (PathBuf, FixtureRoot, W
             row
         })
         .collect();
-    assert_eq!(
-        writer
-            .post(WRITE_KEY, "dense-fixture", &json!({"upserts": upserts}))
-            .await,
-        (200, json!({"upserted": 5, "deleted": 0}))
-    );
+    writer
+        .upsert("dense-fixture", &json!({"upserts": upserts}), 5)
+        .await;
     (config, root, writer)
 }
 

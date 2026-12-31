@@ -94,7 +94,7 @@ pub(super) fn fixture_identity() -> IdentityArtifact {
 /// A namespace `name` on local storage whose hashing key is the variable
 /// `key`, with one `permissions = "sync"` source `chat`, and a root
 /// directory to remove.
-pub(super) fn hashed_config(name: &str, key: &str) -> (Config, std::path::PathBuf) {
+pub(super) fn hashed_config(name: &str, key: &str) -> (Config, fyrr_test_support::temp::TempDir) {
     let keyed = keyed_config(name);
     let (_, directory) = crate::lease::tests::local_config(name);
     let mut config = fyrr_core::config::parse(&format!(
@@ -522,15 +522,7 @@ async fn the_inputs_of_a_source_that_no_longer_syncs_give_no_rights() {
     let mut envelope = permissions_envelope();
     envelope.source_id = "chat".into();
     envelope.previous = None;
-    envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
-        &envelope.namespace,
-        "chat",
-        envelope.kind,
-        envelope.sequence,
-        envelope.rejection_generation,
-        envelope.cursor.start.as_deref(),
-        envelope.lease_generation,
-    );
+    envelope.envelope_id = envelope.derived_id();
     let EnvelopePayload::Permissions(payload) = &mut envelope.payload else {
         unreachable!()
     };

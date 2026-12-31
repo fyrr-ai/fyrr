@@ -38,11 +38,3 @@ name = "read the same label again"
 run = ["writer", "sync", "mail", "--kind", "content"]
 want = 0
 snapshot = false
-
-[[expect]]
-match = '^read the label \| report\[0\]: (.*"text_bytes": )42(.*"text_bytes": )42(.*) -> (?:\1)47(?:\2)47\3$'
-why = "The six UTF-8 bytes of the HTML text replace one space."
-
-[[expect]]
-match = '^publish the messages \| state\.rows\.mail/gmail:ops@example\.org:ca11: .* 018ba294d1ba"\] -> .* 423163e7e1fb"\]$'
-why = "Only the message with the blank plain alternative gets new text and a new revision."

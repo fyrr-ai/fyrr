@@ -3,6 +3,8 @@
 # files again while nothing changed. Queries against a mirror whose budget
 # holds only part of the namespace answer, read and evict as on main.
 
+snapshot = false
+
 [fixture]
 documents = 8
 namespace_settings = "fts_positions = true\n"
@@ -26,10 +28,6 @@ metrics_listen = "127.0.0.1:{port2}"
 match = '^query \| answer\.metadata\.telemetry\.(stage_)?s3_'
 why = "the reader's prewarm races the first query for the same files"
 
-[[expect]]
-match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=1001 accounted_bytes=2764 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=681 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=689 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=993 accounted_bytes=2764 capacity_subjects=1024 capacity_bytes=134217728")$'
-why = "A complete admission stores its row count as u64, saving 8 bytes per cached subject. The reservation is unchanged. The sorted messages swap places as 1001 becomes 993."
-
 [[step]]
 name = "initial"
 input = { epoch = 1, content = [[
@@ -40,13 +38,11 @@ input = { epoch = 1, content = [[
     { id = "b", revision = "p1", readers = ["grp:group"] },
   ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
 run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
-snapshot = false
 
 [[step]]
 name = "commit"
 host = "commit"
 run = ["writer", "commit"]
-snapshot = false
 
 [[step]]
 name = "two more documents"
@@ -58,19 +54,16 @@ input = { epoch = 2, content = [[
     { id = "d", revision = "p1", readers = ["grp:group"] },
   ]] }
 run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions"]
-snapshot = false
 
 [[step]]
 name = "commit them"
 host = "commit"
 run = ["writer", "commit"]
-snapshot = false
 
 [[step]]
 name = "publish the key"
 host = "commit"
 run = ["writer", "keys"]
-snapshot = false
 
 [[step]]
 name = "start the reader"
@@ -78,28 +71,24 @@ background = "reader"
 host = "worker"
 run = ["reader", "serve"]
 ready = "/readyz"
-snapshot = false
 
 [[step]]
 name = "query"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 120000 } }
 # The reader's prewarm races this query for the same files (see the expect).
 requests = false
-snapshot = false
 
 [[step]]
 name = "query again"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 3", output = "metadata", consistency = "strong", deadline_ms = 120000 }, metrics = { port = 2, prefixes = ["fyrr_reader_mirror_", "fyrr_reader_object_store_"] } }
 requests = "local"
 ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
-snapshot = false
 
 [[step]]
 name = "list every row"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000, order_by = [{ field = "root_id", direction = "asc" }] }, metrics = { port = 2, prefixes = ["fyrr_reader_mirror_", "fyrr_reader_object_store_"] } }
 requests = "local"
 ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
-snapshot = false
 
 # #1077: a page in the default order, past the first document, of documents
 # with one, five and twelve records.
@@ -108,7 +97,6 @@ name = "list a page of the newest"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { order = "updated_at", limit = 2, offset = 1, output = "metadata", consistency = "strong", deadline_ms = 120000 }, metrics = { port = 2, prefixes = ["fyrr_reader_mirror_", "fyrr_reader_object_store_"] }, want = 200 }
 requests = "local"
 ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
-snapshot = false
 
 # Only the initial publication contains this phrase. The partially mirrored
 # reader can skip the vectors from later writes.
@@ -116,25 +104,7 @@ snapshot = false
 name = "exact vector with a phrase in one fragment"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, phrase = { text = "document 7" }, exact = true, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
 requests = "local"
-snapshot = false
 
 [[step]]
 name = "stop the reader"
 stop = "reader"
-snapshot = false
-
-[[expect]]
-match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 25 -> 24|commit \| requests by kind GET dataset\.lance: 101 -> 100)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
-
-[[expect]]
-match = '^exact vector with a phrase in one fragment \| (answer\.metadata\.telemetry\.(s3_bytes: 38866 -> 30674|s3_requests: 6 -> 5|stage_s3_bytes\.retrieval_concurrent: 32768 -> 24576|stage_s3_requests\.retrieval_concurrent: 3 -> 2)|(request GET ok dataset\.lance/data/\{hex\}\.lance|requests by kind GET dataset\.lance): 4 -> 3)$'
-why = "The phrase mask skips a vector read of 8192 bytes outside the selected fragment."
-
-[[expect]]
-match = '^(setup: commit \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 1 -> 0|commit \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 7 -> 4|commit them \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 5 -> 3)$'
-why = "The writer keeps the immutable manifest from each successful publication for its receipt."
-
-[[expect]]
-match = '^(commit \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 17 -> 13|requests by kind GET dataset\.lance: 100 -> 96)|commit them \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 12 -> 9|requests by kind GET dataset\.lance: 84 -> 81))$'
-why = "Lance checks the format and the metric of each small vector segment with one download per index commit."

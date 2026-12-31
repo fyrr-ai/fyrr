@@ -2,7 +2,7 @@
 
 import re
 
-from .._profiles import Principal, profiles
+from .._profiles import Principal, check_profiles, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
@@ -28,13 +28,10 @@ class Settings(ConfigModel):
     )
 
     def __post_init__(self):
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
+        check_profiles(self)
         mapped = [p.linear_user_id or p.user_id for p in self.profiles]
         if len(set(mapped)) != len(mapped):
             raise ConfigError("settings.profiles", "duplicate Linear user ID")
-        if len({self.api_key, *(p.api_key for p in self.profiles)}) != 1 + len(self.profiles):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
 
 
 class Scope(ConfigModel):

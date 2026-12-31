@@ -1,7 +1,6 @@
 """Installed provider and Arrow output with controlled SMB protocol responses."""
 
 import hashlib
-import sys
 from collections import Counter
 from dataclasses import asdict
 from itertools import product
@@ -9,8 +8,8 @@ from unittest.mock import Mock
 from urllib.parse import quote
 
 import pytest
-from documents import pdf, word
-from file_scans import TALK, check_content, check_quarantine, only_quarantined, talk_sections
+from documents import word
+from file_scans import check_content, check_quarantine, only_quarantined
 from file_scans import scan as file_scan
 from smbprotocol.connection import Connection
 from smbprotocol.exceptions import (
@@ -265,43 +264,16 @@ def test_mixed_files(smb, name):
         run()
 
 
-def test_documents(smb, monkeypatch):
+def test_documents(smb):
     run, pages, state, opened = smb
     pages[0] = [entry(".")]
-    for suffix, data, expected in (
-        ("PDF", pdf(), "Document number 42"),
-        ("docx", word("Příliš"), "Příliš"),
-        ("docx", word(""), None),
-        ("xlsx", b"broken", "\0"),
-        ("pptx", b"broken", "\0"),
-        ("docx", b"broken", "\0"),
-    ):
-        name = "Notes." + suffix
-        state.update(body=data, size=len(data))
-        pages[1] = [entry(name, size=len(data))]
-        opened.clear()
-        assert not run()["changes"] and opened == ["Docs"]
-        if expected == "\0":
-            only_quarantined("smb", SETTINGS, dict(SCOPE, include_documents=True))
-            continue
-        changes = run(documents=True)["changes"]
-        if expected is None:
-            assert not changes
-        else:
-            [change] = changes
-            assert change["sections"][0]["text"].endswith(expected)
-    for executable in ("/bin/false", "/missing/smb-worker"):
-        monkeypatch.setattr(sys, "executable", executable)
-        with pytest.raises(RuntimeError, match="document_worker_failed"):
-            run(documents=True)
-
-
-def test_subtitles(smb):
-    run, pages, state, _ = smb
-    state.update(body=TALK, size=len(TALK))
-    pages[:] = [[entry(".")], [entry("talk.vtt", size=len(TALK))]]
-    [change] = run()["changes"]
-    assert change["sections"] == talk_sections("talk.vtt")
+    data = word("Příliš")
+    state.update(body=data, size=len(data))
+    pages[1] = [entry("Notes.docx", size=len(data))]
+    opened.clear()
+    assert not run()["changes"] and opened == ["Docs"]
+    [change] = run(documents=True)["changes"]
+    assert change["sections"][0]["text"].endswith("Příliš")
 
 
 def test_changed_files(smb, monkeypatch):

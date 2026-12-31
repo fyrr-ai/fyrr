@@ -32,12 +32,7 @@ fn query() -> Value {
     json!({"query":"exactneedle","limit":5,"output":"metadata"})
 }
 fn roots(body: &Value) -> Vec<String> {
-    body["hits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
-        .collect()
+    crate::dense_path::hit_roots(body)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -84,7 +79,6 @@ async fn tools_rerank_text_window_and_response_budget_are_authorized_on_storage(
     for marker in ["exactneedle", "HIDDEN_LENGTH_AND_TEXT", "fixture document"] {
         assert!(!log.contains(marker));
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -157,14 +151,13 @@ async fn tools_rerank_default_and_success_on_storage() {
     }
     drop(zero);
     drop(plain);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn tools_rerank_settings_come_from_the_namespace_on_storage() {
     let provider = Provider::open().await;
-    let (config, root, _) = mcp::fixture();
+    let (config, _root, _) = mcp::fixture();
     let enabled = configured(&config, &provider, 1.0, 1000, "5s", "");
     let mut client = Mcp::open(&enabled);
     let expected = roots(&body(client.call("search", query())));
@@ -196,7 +189,6 @@ async fn tools_rerank_settings_come_from_the_namespace_on_storage() {
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(error.contains(code), "{args:?}: {error}");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -239,7 +231,6 @@ async fn tools_rerank_denied_and_listing_make_no_calls_on_storage() {
     );
     assert_eq!(provider.calls(), 0);
     drop(client);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -381,14 +372,13 @@ async fn tools_rerank_revoke_before_body_emission_sends_no_text_on_storage() {
     assert!(!result.to_string().contains("exactneedle"));
     drop(client);
     drop(guard);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "local storage, MCP stdio and in-request admission rebuilding"]
 async fn tools_rerank_refresh_preserves_rebuilt_admission_on_storage() {
     let provider = Provider::open().await;
-    let (config, root, _) = mcp::fixture();
+    let (config, _root, _) = mcp::fixture();
     let config = configured(&config, &provider, 1.0, 1000, "5s", "");
     let binary =
         std::env::var_os("FYRR_ROUTING_TEST_BINARY").expect("reader libtest built by scripts/ci");
@@ -414,5 +404,4 @@ async fn tools_rerank_refresh_preserves_rebuilt_admission_on_storage() {
         2,
         "only the two authorized controls reach the reranker"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }

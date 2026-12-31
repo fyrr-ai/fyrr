@@ -57,15 +57,7 @@ async fn revision_callback_thread_progress_measurement_on_local_storage() {
         envelope.sequence = n + 100;
         envelope.lease_generation = generation;
         envelope.previous = cursor.last.as_ref().map(|last| last.id.clone());
-        envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
-            &envelope.namespace,
-            &envelope.source_id,
-            envelope.kind,
-            envelope.sequence,
-            envelope.rejection_generation,
-            envelope.cursor.start.as_deref(),
-            envelope.lease_generation,
-        );
+        envelope.envelope_id = envelope.derived_id();
         seed.push((
             namespace
                 .clone()

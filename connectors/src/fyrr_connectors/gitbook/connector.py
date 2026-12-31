@@ -5,13 +5,12 @@ import json
 import re
 from collections import defaultdict, deque
 from collections.abc import Iterator
-from datetime import datetime
 
 from .._delegated import DelegatedSnapshot
 from .._http import MAX_ENTRIES, entries
 from .._profiles import Principal
 from .._snapshot import MAX_KNOWN, Document, Grant
-from .._snapshot_http import client
+from .._snapshot_http import client, parse_iso_utc
 from ..arrow import Upsert, document_changes
 from ..config import ConfigError
 from ..connector import ContentBatch, ListingBatch
@@ -87,14 +86,11 @@ def _document(page, detail, space: str, revision: str) -> Document:
         or not re.match(rf"https://app\.gitbook\.com/(?:o/[\w-]+/)?s/{space}(?:/|$)", url)
     ):
         raise ValueError("gitbook_page_invalid")
-    updated = None
-    if "updatedAt" in detail:
-        try:
-            updated = datetime.fromisoformat(detail["updatedAt"])
-        except (TypeError, ValueError):
-            raise ValueError("gitbook_timestamp_invalid") from None
-        if updated.tzinfo is None:
-            raise ValueError("gitbook_timestamp_invalid")
+    updated = (
+        parse_iso_utc(detail["updatedAt"], error="gitbook_timestamp_invalid")
+        if "updatedAt" in detail
+        else None
+    )
     return Document(
         f"gitbook:{space}:{page['id']}",
         "gitbook-page",

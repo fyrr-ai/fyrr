@@ -120,7 +120,6 @@ async fn a_namespace_keeps_its_own_settings_on_storage() {
         assert!(error.contains("error: incompatible_index"), "{error}");
         assert!(!error.contains("host_callback_failed"), "{error}");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 const ATTRIBUTES: [(&str, &str); 5] = [
@@ -291,5 +290,4 @@ async fn declared_attributes_are_nullable_columns_with_an_index_each_on_storage(
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("error: namespace_settings_fixed"), "{error}");
-    std::fs::remove_dir_all(root).unwrap();
 }

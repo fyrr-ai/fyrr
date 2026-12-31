@@ -2,12 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn mutable_control_reads_through_native_named_storage_prefix() {
-    let directory = std::env::temp_dir().join(format!(
-        "fyrr-mirror-control-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_micros()
-    ));
-    let mirror = MirrorStore::new(directory.clone(), 1024).unwrap();
+    let directory = temporary_directory("control");
+    let mirror = MirrorStore::new(directory.to_path_buf(), 1024).unwrap();
     mirror
         .bind_dataset("s3://bucket/export/dataset.lance/data/ns/dataset.lance")
         .unwrap();
@@ -37,16 +33,11 @@ async fn mutable_control_reads_through_native_named_storage_prefix() {
         1,
         "only the host coordination lock exists"
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
 async fn interrupted_partial_recovers_without_following_symlinks() {
-    let directory = std::env::temp_dir().join(format!(
-        "fyrr-mirror-partial-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_micros()
-    ));
+    let directory = temporary_directory("partial");
     let source = directory.join("source");
     std::fs::create_dir_all(source.join("namespace/dataset.lance/data")).unwrap();
     let original = source.join("namespace/dataset.lance/data/file.lance");
@@ -99,17 +90,12 @@ async fn interrupted_partial_recovers_without_following_symlinks() {
     std::os::unix::fs::symlink(&original, cache.join("unexpected")).unwrap();
     assert!(MirrorStore::new(cache, 1024).is_err());
     assert_eq!(std::fs::read(&original).unwrap(), b"immutable file");
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
 async fn version_manifest_entries_are_bound_to_their_publication() {
-    let directory = std::env::temp_dir().join(format!(
-        "fyrr-mirror-versions-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ));
-    let mut mirror = MirrorStore::new(directory.clone(), 1024).unwrap();
+    let directory = temporary_directory("versions");
+    let mut mirror = MirrorStore::new(directory.to_path_buf(), 1024).unwrap();
     mirror
         .bind_dataset("s3://bucket/root/namespaces/ns/dataset.lance")
         .unwrap();
@@ -134,7 +120,6 @@ async fn version_manifest_entries_are_bound_to_their_publication() {
     assert_eq!(read(&mirror).await, "first", "the bound entry is a hit");
     mirror.publication = Some("second-publication".into());
     assert_eq!(read(&mirror).await, "second");
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// Lance heads a version under its other manifest name each time it opens
@@ -143,12 +128,8 @@ async fn version_manifest_entries_are_bound_to_their_publication() {
 #[cfg(feature = "test-store")]
 #[tokio::test]
 async fn a_version_manifest_the_publication_lacks_needs_no_storage_request() {
-    let directory = std::env::temp_dir().join(format!(
-        "fyrr-mirror-absent-version-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ));
-    let mut mirror = MirrorStore::new(directory.clone(), 1024).unwrap();
+    let directory = temporary_directory("absent-version");
+    let mut mirror = MirrorStore::new(directory.to_path_buf(), 1024).unwrap();
     mirror
         .bind_dataset("s3://bucket/root/namespaces/ns/dataset.lance")
         .unwrap();
@@ -187,7 +168,6 @@ async fn a_version_manifest_the_publication_lacks_needs_no_storage_request() {
         "manifest"
     );
     assert_eq!(source.requests(), 3);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// The same process-kill boundary mechanism used by the local storage tests.
@@ -432,7 +412,6 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
                 .unwrap(),
             "immutable file"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // Two-process check: releasing a lease in Process A drops its cached FD before
@@ -580,7 +559,6 @@ async fn a_sweep_removes_a_checksum_left_without_its_blob() {
         .collect();
     assert_eq!(kept.len(), 1);
     assert!(kept[0].with_extension("blob").exists());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A download writes and hashes its body off the runtime: while one write is
@@ -645,7 +623,6 @@ async fn a_download_writes_off_the_runtime() {
     fill.await.unwrap().unwrap();
     assert!(ended, "the last write began before the end of the body");
     assert_eq!(blob_bytes(&directory), MirrorStore::WRITE_BATCH as u64);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
@@ -697,7 +674,6 @@ async fn only_background_downloads_wait_for_writeback_after_publication() {
     *crate::sync::lock(&hold.release) = Some(std::sync::mpsc::channel().1);
     mirror.prewarm(source, &files).await.unwrap();
     assert_eq!(mirror.totals().requests, 3);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A mirror binds its dataset once (#1072): a later generation binds the
@@ -706,7 +682,7 @@ async fn only_background_downloads_wait_for_writeback_after_publication() {
 #[test]
 fn a_mirror_binds_its_dataset_once() {
     let directory = temporary_directory("bound-once");
-    let mirror = MirrorStore::new(directory.clone(), 1000).unwrap();
+    let mirror = MirrorStore::new(directory.to_path_buf(), 1000).unwrap();
     mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
     mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
     assert!(matches!(
@@ -717,7 +693,6 @@ fn a_mirror_binds_its_dataset_once() {
         mirror.shared.dataset_cache_key.get(),
         Some(&("s3$bucket".to_owned(), "dataset.lance".to_owned()))
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// Waits until a walk reaches its hold, for at most 5 s: a walk that fails
@@ -793,7 +768,6 @@ async fn a_sweep_and_an_eviction_walk_the_directory_off_the_runtime() {
         0,
         "the sweep removed the unpinned blob"
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// The room check of a small data file, which does not evict, also counts
@@ -813,7 +787,6 @@ async fn a_room_check_without_eviction_runs_off_the_runtime() {
         PAGED_SIZE as u64,
         "the file was kept whole"
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A caller that gives up during a sweep does not release the locks before
@@ -843,7 +816,6 @@ async fn a_caller_that_gives_up_during_a_sweep_keeps_the_locks_until_it_ends() {
     release.send(()).unwrap();
     fill.await.unwrap().unwrap();
     assert_eq!(blob_bytes(&directory), 100);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// The lock of a directory does not follow its `mirror.lock`: a mirror
@@ -853,16 +825,15 @@ async fn a_caller_that_gives_up_during_a_sweep_keeps_the_locks_until_it_ends() {
 fn a_replaced_lock_file_keeps_the_directory_lock() {
     use std::os::unix::fs::MetadataExt;
     let directory = temporary_directory("directory-lock-replaced");
-    let first = MirrorStore::new(directory.clone(), 1000).unwrap();
+    let first = MirrorStore::new(directory.to_path_buf(), 1000).unwrap();
     let lock_file = directory.join("mirror.lock");
     let before = std::fs::metadata(&lock_file).unwrap().ino();
     // Kept open, so the new file cannot reuse the old inode.
     let _old = std::fs::File::open(&lock_file).unwrap();
     std::fs::remove_file(&lock_file).unwrap();
-    let second = MirrorStore::new(directory.clone(), 1000).unwrap();
+    let second = MirrorStore::new(directory.to_path_buf(), 1000).unwrap();
     assert_ne!(std::fs::metadata(&lock_file).unwrap().ino(), before);
     assert!(Arc::ptr_eq(&first.shared.lock, &second.shared.lock));
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// Two mirrors of one directory in one process, reached by two paths, share
@@ -909,7 +880,6 @@ async fn tasks_of_one_process_queue_for_the_mirror_without_polling_its_flock() {
         0,
         "a task of this process polled the flock"
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A download's end and its cleanup after a cancel take the directory's
@@ -972,7 +942,6 @@ async fn a_download_ends_and_is_cleaned_up_without_polling_the_flock() {
         0,
         "a same-process waiter polled the per-blob download flock"
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A mirror opened while a task of this process holds the directory's
@@ -992,12 +961,11 @@ async fn a_mirror_opened_while_the_directory_is_held_skips_its_cleanup() {
         .unwrap();
     {
         let _lock = ours.shared.lock.lock().await;
-        MirrorStore::new(directory.clone(), 1000).unwrap();
+        MirrorStore::new(directory.to_path_buf(), 1000).unwrap();
         assert!(partial.exists(), "cleanup ran under another task's lock");
     }
-    MirrorStore::new(directory.clone(), 1000).unwrap();
+    MirrorStore::new(directory.to_path_buf(), 1000).unwrap();
     assert!(!partial.exists(), "an idle directory was not cleaned up");
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A caller that gives up while its download is published does not end the
@@ -1066,16 +1034,11 @@ async fn a_caller_that_gives_up_during_publication_leaves_it_whole() {
         "the published blob is read again"
     );
     assert_eq!(blob_bytes(&directory), 100);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
 async fn verified_descriptor_never_serves_a_swapped_or_rewritten_blob() {
-    let root = std::env::temp_dir().join(format!(
-        "fyrr-mirror-descriptor-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_micros()
-    ));
+    let root = temporary_directory("descriptor");
     let source = root.join("source");
     std::fs::create_dir_all(source.join("namespace/dataset.lance/data")).unwrap();
     std::fs::write(
@@ -1203,7 +1166,6 @@ async fn verified_descriptor_never_serves_a_swapped_or_rewritten_blob() {
         store.get_range(&path, range).await.unwrap(),
         &damaged[4095..4100]
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -1254,17 +1216,12 @@ async fn warm_index_alias_rechecks_the_shared_blob() {
     assert!(store.get(&second).await.is_err());
     assert_eq!(mirror.totals().requests, 2);
     drop(lease);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
 async fn prewarm_rejects_manifest_size_mismatch() {
-    let directory = std::env::temp_dir().join(format!(
-        "fyrr-mirror-size-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_micros()
-    ));
-    let mirror = MirrorStore::new(directory.clone(), 1024).unwrap();
+    let directory = temporary_directory("size");
+    let mirror = MirrorStore::new(directory.to_path_buf(), 1024).unwrap();
     mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
     let store = Arc::new(object_store::memory::InMemory::new());
     store
@@ -1291,7 +1248,6 @@ async fn prewarm_rejects_manifest_size_mismatch() {
     );
     files[0] = file_ref("data/file.lance", b"data");
     assert!(mirror.prewarm(store, &files).await.is_ok());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -1328,12 +1284,8 @@ fn lease_inventory_buffering_bounds_underlying_reads() {
 
 #[tokio::test]
 async fn oversized_objects_use_direct_ranges_after_first_read() {
-    let directory = std::env::temp_dir().join(format!(
-        "fyrr-mirror-oversized-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_micros()
-    ));
-    let mirror = MirrorStore::new(directory.clone(), 2).unwrap();
+    let directory = temporary_directory("oversized");
+    let mirror = MirrorStore::new(directory.to_path_buf(), 2).unwrap();
     let source = Arc::new(object_store::memory::InMemory::new());
     let path = Path::from("namespace/dataset.lance/data/large.lance");
     source.put(&path, "0123456789".into()).await.unwrap();
@@ -1358,17 +1310,12 @@ async fn oversized_objects_use_direct_ranges_after_first_read() {
     let after = mirror.totals();
     assert_eq!(after.requests - before.requests, 1);
     assert_eq!(after.bytes - before.bytes, 2);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
 async fn retired_request_drops_schedule_one_sweep() {
-    let directory = std::env::temp_dir().join(format!(
-        "fyrr-mirror-retired-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_micros()
-    ));
-    let mirror = Arc::new(MirrorStore::new(directory.clone(), 1024).unwrap());
+    let directory = temporary_directory("retired");
+    let mirror = Arc::new(MirrorStore::new(directory.to_path_buf(), 1024).unwrap());
     mirror
         .bind_dataset("s3://bucket/namespace/dataset.lance")
         .unwrap();
@@ -1409,7 +1356,6 @@ async fn retired_request_drops_schedule_one_sweep() {
     .unwrap();
     assert!(lease.sweep_requested.load(Ordering::SeqCst));
     drop(lease);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// Bytes of the blobs and partials in `directory`. A fill in flight renames
@@ -1437,12 +1383,10 @@ fn blob_bytes(directory: &std::path::Path) -> u64 {
     }
 }
 
-fn temporary_directory(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "fyrr-mirror-{name}-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ))
+use fyrr_test_support::temp::TempDir;
+
+fn temporary_directory(name: &str) -> TempDir {
+    TempDir::new(&format!("fyrr-mirror-{name}"))
 }
 
 /// `count` objects of `size` bytes under `dataset.lance/data/`, named in manifest order.
@@ -1514,7 +1458,6 @@ async fn make_room_scans_only_when_a_fill_does_not_fit() {
     mirror.prewarm(source.clone(), &files).await.unwrap();
     assert_eq!(probes(&mirror), (listings, stats, 0));
     assert_eq!(mirror.totals().hits, 8);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
@@ -1546,7 +1489,6 @@ async fn make_room_accounts_files_left_by_an_earlier_process() {
         .unwrap();
     assert_eq!(probes(&roomy).2, 0);
     assert_eq!(blob_bytes(&directory), 400);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
@@ -1570,7 +1512,6 @@ async fn make_room_sees_files_another_process_added_since_its_last_call() {
         1,
         "the stale view did not fit and was scanned"
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A file another process adds or removes is counted from the kernel's
@@ -1608,7 +1549,6 @@ async fn the_count_follows_files_another_process_adds_without_a_listing() {
     write(&foreign, 300);
     assert_eq!(mirror.used_bytes().unwrap(), 500);
     assert_eq!(probes(&mirror).0, listings + 1);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// On a mirror full of pinned files, a read that cannot make room scans the
@@ -1678,7 +1618,6 @@ async fn a_full_mirror_is_scanned_again_only_once_its_scan_could_differ() {
         "the lease no longer held, a scan evicts"
     );
     assert_eq!(blob_bytes(&directory), 400);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A full scan's result never lets a later fill past the budget, with a
@@ -1693,7 +1632,7 @@ fn a_full_scan_lets_no_fill_past_the_budget_with_or_without_a_watch() {
         } else {
             "full-watched"
         });
-        let watched = MirrorStore::new(directory.clone(), 450).unwrap();
+        let watched = MirrorStore::new(directory.to_path_buf(), 450).unwrap();
         watched.used_bytes().unwrap();
         let mirror = if second_path {
             let alias = directory.join("..").join(directory.file_name().unwrap());
@@ -1738,7 +1677,6 @@ fn a_full_scan_lets_no_fill_past_the_budget_with_or_without_a_watch() {
             "second path {second_path}: room granted past the budget: {used} + 50 > 450"
         );
         drop(lease);
-        std::fs::remove_dir_all(directory).unwrap();
     }
 }
 
@@ -1751,7 +1689,7 @@ mod latency {
     const LATENCY: Duration = Duration::from_secs(1);
 
     struct Fixture {
-        directory: PathBuf,
+        directory: TempDir,
         mirror: Arc<MirrorStore>,
         source: Arc<object_store::memory::InMemory>,
         files: Vec<fyrr_core::envelope::FileRef>,
@@ -1835,13 +1773,12 @@ mod latency {
             assert!(blob.with_extension("checksum").exists());
         }
         assert_eq!(blob_bytes(&directory), 400);
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn warming_downloads_nothing_while_a_request_runs() {
         let Fixture {
-            directory,
+            directory: _directory,
             mirror,
             source,
             files,
@@ -1874,13 +1811,12 @@ mod latency {
             .await
             .unwrap();
         assert_eq!(store.requests(), 20);
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn prewarm_failure_stops_new_fills_and_keeps_the_error() {
         let Fixture {
-            directory,
+            directory: _directory,
             mirror,
             source,
             mut files,
@@ -1910,7 +1846,6 @@ mod latency {
             mirror.prewarm(source.clone(), &files).await,
             Err(StorageUnavailable)
         );
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1942,11 +1877,11 @@ mod latency {
             mirror.prewarm(Arc::new(store), &files).await,
             Err(StorageUnavailable)
         );
-        std::fs::remove_dir_all(directory).unwrap();
+        drop(directory);
         // Now the missing file comes first: file 0 fits, 1 is missing, and
         // later files beyond the budget are out of capacity.
         let Fixture {
-            directory,
+            directory: _directory,
             mirror,
             source,
             files,
@@ -1961,7 +1896,6 @@ mod latency {
             mirror.prewarm(Arc::new(store), &files).await,
             Err(StorageUnavailable)
         );
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1976,7 +1910,7 @@ mod latency {
         let (mirror, _lease) = pinned(&mirror, &files).await;
         let worst = Arc::new(AtomicU64::new(0));
         let store = LatencyStore::new(source, LATENCY).observed({
-            let (directory, worst) = (directory.clone(), worst.clone());
+            let (directory, worst) = (directory.to_path_buf(), worst.clone());
             move |_| {
                 worst.fetch_max(blob_bytes(&directory), Ordering::SeqCst);
             }
@@ -1991,14 +1925,13 @@ mod latency {
         assert!(worst.load(Ordering::SeqCst) <= budget);
         let used = blob_bytes(&directory);
         assert!(used <= budget && used >= 190, "{used}");
-        std::fs::remove_dir_all(directory).unwrap();
     }
 }
 
 /// A mirror bound to `dataset.lance` with one pinned `data/` object of `size`
 /// bytes, and the store a reader of that mirror sees.
 struct PagedFixture {
-    directory: PathBuf,
+    directory: TempDir,
     mirror: Arc<MirrorStore>,
     source: Arc<object_store::memory::InMemory>,
     store: Arc<dyn ObjectStore>,
@@ -2017,7 +1950,7 @@ impl PagedFixture {
         Self::in_directory(temporary_directory(name), max_bytes, relative).await
     }
     /// The same, with the mirror in `directory`.
-    async fn in_directory(directory: PathBuf, max_bytes: u64, relative: &str) -> Self {
+    async fn in_directory(directory: TempDir, max_bytes: u64, relative: &str) -> Self {
         let mirror = bound_mirror(&directory, max_bytes);
         let source = Arc::new(object_store::memory::InMemory::new());
         let path = Path::from(format!("dataset.lance/{relative}"));
@@ -2051,11 +1984,6 @@ impl PagedFixture {
         self.blob.with_extension(extension).exists()
     }
 }
-impl Drop for PagedFixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
-    }
-}
 
 /// A small data file in a mirror of `max_bytes`, pinned at `PAGED_SIZE`,
 /// whose stored object holds `content`.
@@ -2064,7 +1992,7 @@ async fn small_file(
     max_bytes: u64,
     content: Vec<u8>,
 ) -> (
-    PathBuf,
+    TempDir,
     Arc<MirrorStore>,
     Arc<dyn ObjectStore>,
     Arc<MirrorLease>,
@@ -2072,7 +2000,7 @@ async fn small_file(
 ) {
     let directory = temporary_directory(name);
     let mirror = Arc::new({
-        let mirror = MirrorStore::new(directory.clone(), max_bytes).unwrap();
+        let mirror = MirrorStore::new(directory.to_path_buf(), max_bytes).unwrap();
         mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
         mirror
     });
@@ -2101,7 +2029,7 @@ async fn a_small_data_file_that_cannot_be_kept_whole_is_not_downloaded_whole() {
         ("small-no-room", 50_000, None),
         ("small-no-disk", 1 << 20, Some(DISK_RESERVE)),
     ] {
-        let (directory, mirror, store, _lease, path) =
+        let (_directory, mirror, store, _lease, path) =
             small_file(name, max_bytes, expected.clone()).await;
         mirror.shared.test.disk.set(free);
         for range in [90_000..100_000_usize, 0..4096] {
@@ -2117,7 +2045,6 @@ async fn a_small_data_file_that_cannot_be_kept_whole_is_not_downloaded_whole() {
             totals.bytes < PAGED_SIZE as u64,
             "{name}: never the whole file"
         );
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     // A file that fits alone but not next to a pinned one: no whole GET.
@@ -2167,7 +2094,6 @@ async fn a_small_data_file_that_cannot_be_kept_whole_is_not_downloaded_whole() {
             .is_some_and(|e| e == "blob")),
         "a file of another size is not kept"
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A data or index file no larger than `WHOLE_FILE_BYTES` is downloaded whole by its
@@ -2182,7 +2108,7 @@ async fn a_small_data_file_is_downloaded_whole_on_its_first_read() {
 async fn small_file_is_downloaded_whole(relative: &str) {
     let directory = temporary_directory("small-whole");
     let mirror = Arc::new({
-        let mirror = MirrorStore::new(directory.clone(), 1 << 20).unwrap();
+        let mirror = MirrorStore::new(directory.to_path_buf(), 1 << 20).unwrap();
         assert!(mirror.shared.whole_bytes >= PAGED_SIZE as u64);
         mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
         mirror
@@ -2213,7 +2139,6 @@ async fn small_file_is_downloaded_whole(relative: &str) {
     );
     let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
     assert!(blob.exists() && !blob.with_extension("sparse").exists());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
@@ -2378,7 +2303,7 @@ async fn a_damaged_or_unrecorded_page_is_fetched_again() {
         std::os::unix::fs::FileExt::write_all_at(&map, &[0; 16], 128 + 3 * 16).unwrap();
     }
     // A restarted process verifies each page before serving it.
-    let mut restarted = MirrorStore::new(f.directory.clone(), 1 << 20).unwrap();
+    let mut restarted = MirrorStore::new(f.directory.to_path_buf(), 1 << 20).unwrap();
     Arc::get_mut(&mut restarted.shared).unwrap().whole_bytes = 0;
     restarted.bind_dataset("s3://bucket/dataset.lance").unwrap();
     let (restarted, _lease) = pinned(&restarted, &f.files).await;
@@ -2539,7 +2464,7 @@ async fn pages_that_break_the_disk_reserve_are_dropped_and_their_read_answered()
 fn eviction_for_a_full_disk_takes_only_what_it_needs() {
     const SIZE: u64 = 100_000;
     let directory = temporary_directory("disk-evict");
-    let mirror = MirrorStore::new(directory.clone(), 1 << 20).unwrap();
+    let mirror = MirrorStore::new(directory.to_path_buf(), 1 << 20).unwrap();
     let disk = |free: &[u64]| mirror.shared.test.disk.set(free.iter().copied());
     let write = |digit: &str, extension: &str| {
         let path = directory.join(format!("{}.{extension}", digit.repeat(64)));
@@ -2609,7 +2534,6 @@ fn eviction_for_a_full_disk_takes_only_what_it_needs() {
     #[cfg(not(target_os = "linux"))]
     assert_eq!(probes(&mirror).2, scans + 2, "each miss scans again");
     drop(lease);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A reservation has its blocks, or is no room: a disk that refuses them
@@ -2617,7 +2541,7 @@ fn eviction_for_a_full_disk_takes_only_what_it_needs() {
 #[tokio::test]
 async fn a_reservation_takes_its_blocks_or_leaves_nothing() {
     let directory = temporary_directory("reserve");
-    let mirror = MirrorStore::new(directory.clone(), u64::MAX).unwrap();
+    let mirror = MirrorStore::new(directory.to_path_buf(), u64::MAX).unwrap();
     mirror.shared.test.disk.set([u64::MAX]);
     let partial = directory.join(format!("{}.partial", "a".repeat(64)));
     let mut locked = mirror.locked().await.unwrap();
@@ -2636,7 +2560,6 @@ async fn a_reservation_takes_its_blocks_or_leaves_nothing() {
         }
     }
     drop(locked);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
@@ -2718,7 +2641,7 @@ async fn a_damaged_complete_file_is_downloaded_again() {
         }
         // A new process verifies the complete file before trusting it.
         let restarted = Arc::new({
-            let mut restarted = MirrorStore::new(f.directory.clone(), max_bytes).unwrap();
+            let mut restarted = MirrorStore::new(f.directory.to_path_buf(), max_bytes).unwrap();
             Arc::get_mut(&mut restarted.shared).unwrap().whole_bytes = 0;
             restarted.bind_dataset("s3://bucket/dataset.lance").unwrap();
             restarted
@@ -2807,7 +2730,6 @@ async fn heads_of_other_files_are_not_answered_from_the_manifest() {
     let store = mirror.wrap("s3$bucket", source);
     assert_eq!(store.head(&path).await.unwrap().size, 100);
     assert_eq!(mirror.totals().requests, 1, "the head reads the object");
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
@@ -2929,7 +2851,6 @@ async fn prewarm_if_room_reserves_room_for_one_of_two_files_that_do_not_fit_toge
             .is_none_or(|e| e != "partial")),
         "no reservation is left behind"
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A complete copy whose length is not the manifest's is never served: it is
@@ -2999,7 +2920,7 @@ async fn a_copy_repaired_while_a_reader_waits_to_discard_it_is_kept() {
 
 /// A directory for a test on a disk file system, where a freed inode number is
 /// given to the next file made, unlike on tmpfs; `None` without one.
-fn disk_directory(name: &str) -> Option<PathBuf> {
+fn disk_directory(name: &str) -> Option<TempDir> {
     const TMPFS: u64 = 0x0102_1994;
     const RAMFS: u64 = 0x8584_58f6;
     let deps = std::env::current_exe().ok()?.parent()?.to_owned();
@@ -3007,13 +2928,8 @@ fn disk_directory(name: &str) -> Option<PathBuf> {
         .into_iter()
         .find_map(|parent| {
             let kind = (rustix::fs::statfs(&parent).ok()?.f_type as u64) & 0xffff_ffff;
-            (kind != TMPFS && kind != RAMFS).then(|| {
-                parent.join(format!(
-                    "fyrr-mirror-{name}-{}-{}",
-                    std::process::id(),
-                    fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-                ))
-            })
+            (kind != TMPFS && kind != RAMFS)
+                .then(|| TempDir::in_dir(&parent, &format!("fyrr-mirror-{name}")))
         })
 }
 
@@ -3217,7 +3133,6 @@ async fn an_evicting_fill_without_room_makes_no_request() {
     let totals = mirror.totals();
     assert_eq!((totals.requests, totals.bytes), (1, 100_000));
     assert_eq!(blob_bytes(&directory), 100_000);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A pinned file read past a mirror without room for it has the size its
@@ -3236,7 +3151,6 @@ async fn a_read_without_room_refuses_a_size_the_manifest_does_not_state() {
     for _ in 0..2 {
         assert!(store.get(&path).await.is_err());
     }
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// `len` bytes that differ from one offset to the next.
@@ -3249,7 +3163,7 @@ async fn past_the_mirror(
     name: &str,
     object: usize,
 ) -> (
-    PathBuf,
+    TempDir,
     Arc<MirrorStore>,
     Arc<object_store::memory::InMemory>,
     Vec<fyrr_core::envelope::FileRef>,
@@ -3272,7 +3186,7 @@ async fn past_the_mirror(
 /// object of that size: not past its end, after a fill that asked nothing.
 #[tokio::test]
 async fn a_range_past_the_mirror_stays_within_the_manifest() {
-    let (directory, mirror, source, files) = past_the_mirror("past-range", 110_000).await;
+    let (_directory, mirror, source, files) = past_the_mirror("past-range", 110_000).await;
     let (mirror, _lease) = pinned(&mirror, &files).await;
     let _ = mirror.prewarm(source.clone(), &files).await;
     assert_eq!(mirror.totals().requests, 0, "the fill asks nothing");
@@ -3280,14 +3194,13 @@ async fn a_range_past_the_mirror_stays_within_the_manifest() {
     let path = Path::from("dataset.lance/data/f.lance");
     assert!(store.get_range(&path, 100_000..100_010).await.is_err());
     assert!(store.get_range(&path, 0..10).await.is_err());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A file read past the mirror once is read past it again with the same
 /// checks: an object replaced by one of another size is refused.
 #[tokio::test]
 async fn a_file_read_past_the_mirror_before_is_checked_again() {
-    let (directory, mirror, source, files) = past_the_mirror("past-again", 100_000).await;
+    let (_directory, mirror, source, files) = past_the_mirror("past-again", 100_000).await;
     let (mirror, _lease) = pinned(&mirror, &files).await;
     let store = mirror.wrap("s3$bucket", source.clone());
     let path = Path::from("dataset.lance/data/f.lance");
@@ -3297,27 +3210,25 @@ async fn a_file_read_past_the_mirror_before_is_checked_again() {
     );
     source.put(&path, content(90_000).into()).await.unwrap();
     assert!(store.get(&path).await.is_err());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A body read past the mirror that ends before the manifest's size is an
 /// error, not a short answer.
 #[tokio::test]
 async fn a_short_body_past_the_mirror_is_an_error() {
-    let (directory, mirror, source, files) = past_the_mirror("past-short", 100_000).await;
+    let (_directory, mirror, source, files) = past_the_mirror("past-short", 100_000).await;
     let (mirror, _lease) = pinned(&mirror, &files).await;
     let store = mirror.wrap("s3$bucket", stalled_bodies(source, Arc::default(), true));
     let path = Path::from("dataset.lance/data/f.lance");
     let read = async { store.get(&path).await?.bytes().await };
     assert!(read.await.is_err());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A conditional read of a pinned file is checked like any other: an object
 /// replaced by one of another size is refused, whatever its entity tag.
 #[tokio::test]
 async fn a_conditional_read_of_a_replaced_file_is_refused() {
-    let (directory, mirror, source, files) = past_the_mirror("conditional", 100_000).await;
+    let (_directory, mirror, source, files) = past_the_mirror("conditional", 100_000).await;
     let (mirror, _lease) = pinned(&mirror, &files).await;
     let store = mirror.wrap("s3$bucket", source.clone());
     let path = Path::from("dataset.lance/data/f.lance");
@@ -3329,7 +3240,6 @@ async fn a_conditional_read_of_a_replaced_file_is_refused() {
     };
     let read = async { store.get_opts(&path, options).await?.bytes().await };
     assert!(read.await.is_err());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A pinned file outside `data/` and `_indices/` has the size its manifest
@@ -3349,14 +3259,13 @@ async fn a_pinned_transaction_of_another_size_is_refused() {
     assert!(read.await.is_err());
     let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
     assert!(!blob.exists(), "refused before it is kept");
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A range that reaches past the manifest's end is refused, not clipped to
 /// the bytes before it.
 #[tokio::test]
 async fn a_range_past_the_end_is_refused_not_clipped() {
-    let (directory, mirror, source, files) = past_the_mirror("past-end", 100_000).await;
+    let (_directory, mirror, source, files) = past_the_mirror("past-end", 100_000).await;
     let (mirror, _lease) = pinned(&mirror, &files).await;
     let store = mirror.wrap("s3$bucket", source);
     let path = Path::from("dataset.lance/data/f.lance");
@@ -3365,7 +3274,6 @@ async fn a_range_past_the_end_is_refused_not_clipped() {
         store.get_range(&path, 99_990..100_000).await.unwrap(),
         content(100_000)[99_990..]
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// Apparent bytes of every file the budget counts, read from the disk now.
@@ -3630,7 +3538,7 @@ async fn the_count_after_pages_are_replaced_is_what_the_disk_holds() {
             fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
         ));
         std::fs::create_dir_all(directory.parent().unwrap()).unwrap();
-        let _remove = RemoveOnDrop(directory.clone());
+        let _remove = RemoveOnDrop(directory.to_path_buf());
         let ours = bound_mirror(&directory, MAX);
         let other = if same {
             ours.clone()
@@ -3810,11 +3718,10 @@ async fn a_checksum_read_error_keeps_the_file() {
         bytes
     );
     assert_eq!(restarted.totals().requests, 0, "served from the mirror");
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A file prewarmed and not yet verified by a new process: `(directory, mirror, blob, bytes)`.
-async fn verifiable(name: &str) -> (PathBuf, Arc<MirrorStore>, PathBuf, Vec<u8>) {
+async fn verifiable(name: &str) -> (TempDir, Arc<MirrorStore>, PathBuf, Vec<u8>) {
     let directory = temporary_directory(name);
     let mirror = bound_mirror(&directory, 1 << 20);
     let source = Arc::new(object_store::memory::InMemory::new());
@@ -3826,20 +3733,16 @@ async fn verifiable(name: &str) -> (PathBuf, Arc<MirrorStore>, PathBuf, Vec<u8>)
     let files = vec![file_ref("data/f.lance", &bytes)];
     mirror.prewarm(source, &files).await.unwrap();
     let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+    let fresh = bound_mirror(&directory, 1 << 20);
     // A new process: nothing is verified yet.
-    (
-        directory.clone(),
-        bound_mirror(&directory, 1 << 20),
-        blob,
-        bytes,
-    )
+    (directory, fresh, blob, bytes)
 }
 
 /// A read of the file interrupted midway is read again: the verification goes
 /// on from where it was and accepts the file, with one digest.
 #[tokio::test]
 async fn an_interrupted_read_does_not_fail_the_verification() {
-    let (directory, mirror, blob, _) = verifiable("interrupted-read").await;
+    let (_directory, mirror, blob, _) = verifiable("interrupted-read").await;
     mirror
         .shared
         .test
@@ -3860,14 +3763,13 @@ async fn an_interrupted_read_does_not_fail_the_verification() {
             .contains_key(&std::path::absolute(&blob).unwrap()),
         "completed verification entry must be removed from the shared map"
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A failed verification is no verdict: callers that come after it share one
 /// new verification of the unchanged file, which accepts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn callers_after_a_failed_verification_share_one_retry() {
-    let (directory, mirror, blob, _) = verifiable("retry-after-error").await;
+    let (_directory, mirror, blob, _) = verifiable("retry-after-error").await;
     mirror
         .shared
         .test
@@ -3890,14 +3792,13 @@ async fn callers_after_a_failed_verification_share_one_retry() {
         1,
         "one shared digest"
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A file whose bytes do not match its checksum fails every verification: a
 /// mismatch is a verdict, kept as one, and never taken for a passing error.
 #[tokio::test]
 async fn a_corrupt_file_fails_every_verification() {
-    let (directory, mirror, blob, mut bytes) = verifiable("corrupt").await;
+    let (_directory, mirror, blob, mut bytes) = verifiable("corrupt").await;
     bytes[70_000] ^= 1;
     let mode = std::fs::metadata(&blob).unwrap().permissions();
     let mut writable = mode.clone();
@@ -3943,7 +3844,6 @@ async fn a_corrupt_file_fails_every_verification() {
             .contains_key(&std::path::absolute(&blob).unwrap()),
         "completed Ok(true) verification entry must be removed from the shared map"
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// `prewarm_if_room` goes on past a file without room: the later files that
@@ -3972,7 +3872,6 @@ async fn prewarm_if_room_copies_the_files_after_one_without_room() {
     assert_eq!(blob_bytes(&directory), 19 * 5_000);
     let totals = mirror.totals();
     assert_eq!((totals.requests, totals.bytes), (19, 19 * 5_000));
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// An object store whose bodies stop halfway until `release` is notified,
@@ -4059,13 +3958,12 @@ async fn a_download_cancelled_mid_body_keeps_nothing() {
     assert_eq!(mirror.totals().requests - before, 1);
     assert!(mirror.verified_file(&blob, None).await.unwrap());
     assert_eq!(blob_bytes(&directory), PAGED_SIZE as u64);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// Two readers of one file at once: one download, both answered with its bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_readers_of_one_file_download_it_once() {
-    let (directory, mirror, store, _lease, path) =
+    let (_directory, mirror, store, _lease, path) =
         small_file("two-readers", 1 << 20, PagedFixture::bytes(5)).await;
     let expected = PagedFixture::bytes(5);
     let (a, b) = tokio::join!(
@@ -4075,7 +3973,6 @@ async fn two_readers_of_one_file_download_it_once() {
     assert_eq!(a.unwrap().to_vec(), expected[..1_000]);
     assert_eq!(b.unwrap().to_vec(), expected[50_000..]);
     assert_eq!(mirror.totals().requests, 1);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// Reads of one paged file that share pages not stored yet: the whole-file
@@ -4121,7 +4018,6 @@ async fn reads_sharing_a_page_being_stored_serve_its_bytes() {
         for (at, one) in singles.iter().zip(ones) {
             assert_eq!(one.unwrap().to_vec(), bytes[*at..=*at], "{trial}");
         }
-        std::fs::remove_dir_all(directory).unwrap();
     }
 }
 
@@ -4233,7 +4129,6 @@ async fn two_live_publications_read_one_file_against_their_own_digest() {
     mirror.evict_unpinned().await.unwrap();
     assert!(!blob.exists() && !proof.exists());
     assert_eq!(mirror.used_bytes().unwrap(), 0);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A pin that states another file for a name a live pin of this process
@@ -4297,7 +4192,6 @@ async fn a_second_digest_for_a_pinned_name_is_refused_and_logged() {
         .store(false, Ordering::Relaxed);
     let _again_lease = again.pin().await.unwrap();
     assert_eq!(leases(&directory), 2);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A released pin's claim ends with the sweep that finds no lease of its
@@ -4315,7 +4209,6 @@ async fn a_released_claim_ends_with_the_next_sweep() {
     mirror.sweep(true).await.unwrap();
     let other = [file_ref(&files[0].path, &[9; 5_000])];
     let (_, _lease) = pinned(&mirror, &other).await;
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A read after a sweep trimmed the claims still has the size its
@@ -4342,7 +4235,6 @@ async fn a_read_after_a_sweep_trimmed_the_claims_stays_verified() {
     let read = async { store.get(&path).await?.bytes().await };
     assert!(read.await.is_err());
     assert_eq!(blob_bytes(&directory), 0, "refused before it is kept");
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A mirror keeps the directory it was opened in: a symlink above it
@@ -4383,7 +4275,6 @@ async fn a_mirror_keeps_its_directory_when_a_symlink_above_it_is_retargeted() {
     assert_eq!(leases(&second.join("cache")), 1);
     let again = bound_mirror(&first.join("cache"), 1000);
     assert!(Arc::new(again.expecting(&other)).pin().await.is_err());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Dropping the last `Usage` handle for a directory removes its entry from
@@ -4406,7 +4297,6 @@ fn dropping_usage_releases_its_inotify_watch() {
         watch::watch_is_removed_from_kernel(wd),
         "dropping Usage must remove the kernel inotify watch"
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// `get_ranges` respects `range::GAP_PAGES` (64 KiB) coalescing instead of
@@ -4477,96 +4367,49 @@ async fn get_ranges_respects_page_gap_coalescing_order_and_empty_input() {
     assert_eq!(mirror.totals().requests - before.requests, 0);
     assert_eq!(mirror.totals().hits - before.hits, 1);
     assert!(store.get_ranges(&path, &[]).await.unwrap().is_empty());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// `list_with_offset` forwards directly to the inner store's `list_with_offset`
 /// (not `list`) and records the same request counter as `list`.
 #[tokio::test]
 async fn list_with_offset_forwards_to_inner_and_accounts_requests() {
-    #[derive(Debug)]
-    struct ListRecorder {
-        inner: Arc<object_store::memory::InMemory>,
-        list_calls: AtomicU64,
-        list_with_offset_calls: AtomicU64,
-    }
-    impl Display for ListRecorder {
-        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            f.write_str("list recorder")
-        }
-    }
-    #[async_trait::async_trait]
-    impl ObjectStore for ListRecorder {
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-            self.inner.get_opts(location, options).await
-        }
-        async fn put_opts(
-            &self,
-            location: &Path,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> Result<PutResult> {
-            self.inner.put_opts(location, payload, opts).await
-        }
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: PutMultipartOptions,
-        ) -> Result<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
-        }
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, Result<Path>>,
-        ) -> BoxStream<'static, Result<Path>> {
-            self.inner.delete_stream(locations)
-        }
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-            self.list_calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.list(prefix)
-        }
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, Result<ObjectMeta>> {
-            self.list_with_offset_calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.list_with_offset(prefix, offset)
-        }
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-        async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
-            self.inner.rename_opts(from, to, options).await
-        }
-    }
-
+    use futures::TryStreamExt;
     let directory = temporary_directory("list-with-offset");
     let mirror = bound_mirror(&directory, 1024);
     let inner = Arc::new(object_store::memory::InMemory::new());
     for name in ["a", "b", "c"] {
         inner.put(&Path::from(name), "x".into()).await.unwrap();
     }
-    let recorder = Arc::new(ListRecorder {
-        inner,
-        list_calls: AtomicU64::new(0),
-        list_with_offset_calls: AtomicU64::new(0),
-    });
-    let store = mirror.wrap("s3$bucket", recorder.clone());
+    let list_calls = Arc::new(AtomicU64::new(0));
+    let list_with_offset_calls = Arc::new(AtomicU64::new(0));
+    let recorder = Arc::new(
+        fyrr_storage::hooked::Hooked::new(inner)
+            .on_list({
+                let calls = list_calls.clone();
+                move |inner, prefix| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async move { inner.list(prefix.as_ref()).try_collect().await }
+                }
+            })
+            .on_list_with_offset({
+                let calls = list_with_offset_calls.clone();
+                move |inner, prefix, offset| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    inner.list_with_offset(prefix.as_ref(), &offset)
+                }
+            }),
+    );
+    let store = mirror.wrap("s3$bucket", recorder);
     let listed: Vec<String> = store
         .list_with_offset(None, &Path::from("a"))
         .map(|item| item.unwrap().location.to_string())
         .collect()
         .await;
     assert_eq!(listed, vec!["b", "c"]);
-    assert_eq!(recorder.list_with_offset_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(recorder.list_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(list_with_offset_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(list_calls.load(Ordering::SeqCst), 0);
     assert_eq!(mirror.totals().requests, 1);
     assert_eq!(mirror.counters().requests, 1);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// Concurrent cold page misses on overlapping runs issue one remote range GET,
@@ -4713,7 +4556,6 @@ async fn concurrent_cold_page_misses_coalesce_and_survive_cancellation_and_error
         MirrorStore::plan_avoiding(&[0, 2], &[(1, 2)]),
         vec![(0, 1), (2, 3)]
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// Long ETags (> 94 bytes) still cache pages on disk using a distinct hashed
@@ -4820,7 +4662,6 @@ async fn long_etags_cache_pages_and_guard_unlinked_pages_and_eviction_overflow()
         .unwrap();
     let _locked = mirror.locked().await.unwrap();
     assert!(!mirror.make_room_by_eviction(u64::MAX, 0).unwrap());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A remote object with the exact same length as `Expected.size` but tampered
@@ -4997,7 +4838,6 @@ async fn a_tampered_remote_object_of_the_expected_size_is_refused_and_never_publ
             .await
             .unwrap()
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 /// A previously cached and verified `.blob` for `(path, size, digest_A)` is
@@ -5079,7 +4919,6 @@ async fn a_cached_blob_of_another_digest_is_rejected_by_shared_and_process_verif
             .await
             .unwrap()
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
@@ -5352,7 +5191,7 @@ async fn open_blob_cache_reuses_descriptors_bounds_entries_and_evicts_on_tamper_
     if cache_cap >= 2 {
         assert!(OpenBlobs::shared().contains(owner_b, &large_blob));
     }
-    let dir_path = mirror.shared.directory.clone();
+    let dir_path = mirror.shared.directory.to_path_buf();
     drop(store_a);
     drop(pinned_a);
     drop(lease_b);
@@ -5362,5 +5201,4 @@ async fn open_blob_cache_reuses_descriptors_bounds_entries_and_evicts_on_tamper_
     drop(pinned_mirror);
     drop(mirror);
     assert_eq!(OpenBlobs::shared().count_in(&dir_path), 0);
-    std::fs::remove_dir_all(directory).unwrap();
 }

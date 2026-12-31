@@ -1,11 +1,4 @@
-"""Discover Dropbox settings without importing the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Dropbox"]
-
-
-def __getattr__(name):
-    if name == "Dropbox":
-        from .connector import Dropbox
-
-        return Dropbox
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

@@ -877,11 +877,17 @@ mod tests {
             .await,
             Err(Unauthorized)
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Test fixture with a published write API key on local storage.
-    async fn write_api_fixture(name: &str) -> (Config, std::path::PathBuf, Arc<WriteApi>, String) {
+    async fn write_api_fixture(
+        name: &str,
+    ) -> (
+        Config,
+        fyrr_test_support::temp::TempDir,
+        Arc<WriteApi>,
+        String,
+    ) {
         use object_store::ObjectStoreExt;
         let (mut config, root) = crate::lease::tests::local_config(name);
         config.namespace.settings.write_api =
@@ -935,7 +941,7 @@ mod tests {
     /// preparation, including chunks that cross a unit boundary.
     #[tokio::test]
     async fn a_chunked_body_keeps_its_byte_units_through_preparation() {
-        let (config, root, api, secret) = write_api_fixture("chunked-shrink").await;
+        let (config, _root, api, secret) = write_api_fixture("chunked-shrink").await;
         // Hold the namespace gate exclusively so `execute` pauses before dropping `room`.
         let earlier = api.order.arrive(&config.namespace.name);
         let gate = earlier.gate().write_owned().await;
@@ -965,13 +971,12 @@ mod tests {
         drop(gate);
         drop(earlier);
         api.finish().await;
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A stalled upload holds only its bytes and releases them on disconnect.
     #[tokio::test]
     async fn a_stalled_upload_does_not_hold_a_turn_and_releases_bytes_on_disconnect() {
-        let (config, root, api, secret) = write_api_fixture("slow-upload").await;
+        let (config, _root, api, secret) = write_api_fixture("slow-upload").await;
         let available = api.upload_bytes.available();
         let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
         let (sent_first, first_received) = tokio::sync::oneshot::channel::<()>();
@@ -1024,8 +1029,6 @@ mod tests {
             .unwrap();
         assert_eq!(slow_err.err(), Some(ApiError::BODY_INVALID));
         assert_eq!(api.upload_bytes.available(), available);
-
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A namespace or root of an earlier fyrr is a permanent refusal: a client

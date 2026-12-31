@@ -853,7 +853,7 @@ pub(super) mod tests {
     /// that begins here fails, as the namespace has no policy, and its run is forgotten.
     #[tokio::test]
     async fn a_turn_does_not_go_before_a_write_that_waits() {
-        let (config, root) = crate::lease::tests::local_config("turns");
+        let (config, _root) = crate::lease::tests::local_config("turns");
         crate::lease::tests::put_head(&config).await;
         let name = config.namespace.name.as_str();
         let shared = shared(&config);
@@ -887,7 +887,6 @@ pub(super) mod tests {
         other.release().await.unwrap();
         assert!(!begins(&mut task, false).await);
         task.queue.close().await;
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The permit freed while the configured namespace pulls goes to the place behind its own,
@@ -1026,7 +1025,7 @@ pub(super) mod tests {
         assert_eq!(gaves(&mut reported), [3]);
     }
 
-    async fn api_namespace(name: &str) -> (Config, std::path::PathBuf) {
+    async fn api_namespace(name: &str) -> (Config, fyrr_test_support::temp::TempDir) {
         let (mut config, root) = crate::lease::tests::local_config(name);
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
         config.namespace.settings.write_api = Some(fyrr_core::config::WriteApiSettings {

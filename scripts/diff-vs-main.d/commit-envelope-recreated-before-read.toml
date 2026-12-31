@@ -2,14 +2,6 @@
 # commit's first read of it (Fable's case `commit-recreate-b`, #852). The
 # commit lists the log more than once; a listing that shows the e-tag of the
 # read does not read the envelope again.
-[[expect]]
-match = '^probed commit \| (request GET ok envelopes/env:incremental/content/2/0\.json: 2 -> 1|requests by kind GET envelopes: 4 -> 3)$'
-why = "the next listing shows the e-tag of the read, so the re-created envelope is not read again; main compared it with the listing it was read under"
-
-[[expect]]
-match = '^probed commit \| (request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx|requests by kind GET dataset\.lance): \d+ -> \d+$'
-why = "Lance reads the index's auxiliary file 3 or 4 times in a commit, whichever build runs it: 4 -> 3, 3 -> 4 and no difference in four runs of the same two builds"
-
 [fixture]
 documents = 8
 
@@ -43,7 +35,3 @@ events = [
 name = "commit after"
 host = "commit"
 run = ["writer", "commit"]
-
-[[expect]]
-match = '^(probed commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 30 -> 27)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

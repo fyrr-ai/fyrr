@@ -26,33 +26,26 @@ impl<T> Default for Rows<T> {
 struct RowsSeed<'a, T>(&'a mut RowBudget, std::marker::PhantomData<T>);
 impl<'de, T: Deserialize<'de>> serde::de::DeserializeSeed<'de> for RowsSeed<'_, T> {
     type Value = Rows<T>;
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        struct Visitor<'a, T>(&'a mut RowBudget, std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<'_, T> {
-            type Value = Rows<T>;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a list")
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for RowsSeed<'_, T> {
+    type Value = Rows<T>;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a list")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut rows = Vec::new();
+        while let Some(row) = seq.next_element()? {
+            if self.0.left == 0 {
+                self.0.exceeded = true;
+                return Err(serde::de::Error::custom("too many rows"));
             }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut rows = Vec::new();
-                while let Some(row) = seq.next_element()? {
-                    if self.0.left == 0 {
-                        self.0.exceeded = true;
-                        return Err(serde::de::Error::custom("too many rows"));
-                    }
-                    self.0.left -= 1;
-                    rows.push(row);
-                }
-                Ok(Rows(rows))
-            }
+            self.0.left -= 1;
+            rows.push(row);
         }
-        deserializer.deserialize_seq(Visitor(self.0, self.1))
+        Ok(Rows(rows))
     }
 }
 
@@ -165,10 +158,16 @@ impl<'de> serde::de::Visitor<'de> for ConditionsSeed {
 pub(super) struct PayloadSeed<'a>(pub(super) &'a mut RowBudget, pub(super) bool);
 impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
     type Value = Payload;
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for PayloadSeed<'_> {
+    type Value = Payload;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("struct Payload")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         #[derive(Deserialize)]
         #[serde(field_identifier, rename_all = "snake_case")]
         enum Field {
@@ -181,104 +180,87 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
             DeleteWhere,
             PatchWhere,
         }
-        struct Visitor<'a>(&'a mut RowBudget, bool);
-        impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
-            type Value = Payload;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("struct Payload")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut idempotency_key = None;
-                let mut settings = None;
-                let mut upserts = None;
-                let mut deletes = None;
-                let mut patches = None;
-                let mut conditions = None;
-                let mut delete_where = None;
-                let mut patch_where = None;
-                let admin = self.1;
-                macro_rules! set {
-                    ($slot:ident, $name:literal, $val:expr) => {{
-                        if $slot.is_some() {
-                            return Err(serde::de::Error::duplicate_field($name));
-                        }
-                        $slot = Some($val);
-                    }};
+        let (mut idempotency_key, mut settings, mut upserts, mut deletes) =
+            (None, None, None, None);
+        let (mut patches, mut conditions, mut delete_where, mut patch_where) =
+            (None, None, None, None);
+        let admin = self.1;
+        macro_rules! set {
+            ($slot:ident, $name:literal, $val:expr) => {{
+                if $slot.is_some() {
+                    return Err(serde::de::Error::duplicate_field($name));
                 }
-                while let Some(key) = map.next_key::<Field>()? {
-                    match key {
-                        Field::IdempotencyKey => set!(
-                            idempotency_key,
-                            "idempotency_key",
-                            map.next_value::<String>()?
-                        ),
-                        Field::Settings => set!(settings, "settings", map.next_value()?),
-                        Field::Upserts => set!(
-                            upserts,
-                            "upserts",
-                            map.next_value_seed(RowsSeed(self.0, std::marker::PhantomData))?
-                        ),
-                        Field::Deletes => set!(
-                            deletes,
-                            "deletes",
-                            map.next_value_seed(RowsSeed(self.0, std::marker::PhantomData))?
-                        ),
-                        Field::Patches => set!(
-                            patches,
-                            "patches",
-                            map.next_value_seed(RowsSeed(self.0, std::marker::PhantomData))?
-                        ),
-                        Field::Conditions => set!(
-                            conditions,
-                            "conditions",
-                            map.next_value_seed(ConditionsSeed { keep: admin })?
-                        ),
-                        Field::DeleteWhere if admin => set!(
-                            delete_where,
-                            "delete_where",
-                            map.next_value::<Option<Streamed>>()?
-                                .map(|Streamed(filter)| Some(filter))
-                        ),
-                        Field::PatchWhere if admin => set!(
-                            patch_where,
-                            "patch_where",
-                            map.next_value::<Option<Object<PatchWhere>>>()?.map(Some)
-                        ),
-                        Field::DeleteWhere => set!(
-                            delete_where,
-                            "delete_where",
-                            map.next_value::<Option<fyrr_core::mcp::Distinct>>()?
-                                .map(|_| None)
-                        ),
-                        Field::PatchWhere => set!(
-                            patch_where,
-                            "patch_where",
-                            map.next_value::<Option<fyrr_core::mcp::Distinct>>()?
-                                .map(|_| None)
-                        ),
-                    }
-                }
-                let (conditions, given, too_many_conditions) = conditions.unwrap_or_default();
-                // A member that is `null` is none; one without `admin` is not kept.
-                let (delete_where, patch_where) = (delete_where.flatten(), patch_where.flatten());
-                Ok(Payload {
+                $slot = Some($val);
+            }};
+        }
+        while let Some(key) = map.next_key::<Field>()? {
+            match key {
+                Field::IdempotencyKey => set!(
                     idempotency_key,
-                    settings: settings.unwrap_or_default(),
-                    upserts: upserts.unwrap_or_default(),
-                    deletes: deletes.unwrap_or_default(),
-                    patches: patches.unwrap_or_default(),
+                    "idempotency_key",
+                    map.next_value::<String>()?
+                ),
+                Field::Settings => set!(settings, "settings", map.next_value()?),
+                Field::Upserts => set!(
+                    upserts,
+                    "upserts",
+                    map.next_value_seed(RowsSeed(self.0, std::marker::PhantomData))?
+                ),
+                Field::Deletes => set!(
+                    deletes,
+                    "deletes",
+                    map.next_value_seed(RowsSeed(self.0, std::marker::PhantomData))?
+                ),
+                Field::Patches => set!(
+                    patches,
+                    "patches",
+                    map.next_value_seed(RowsSeed(self.0, std::marker::PhantomData))?
+                ),
+                Field::Conditions => set!(
                     conditions,
-                    needs_admin: given || delete_where.is_some() || patch_where.is_some(),
-                    delete_where: delete_where.flatten(),
-                    patch_where: patch_where.flatten(),
-                    too_many_conditions,
-                })
+                    "conditions",
+                    map.next_value_seed(ConditionsSeed { keep: admin })?
+                ),
+                Field::DeleteWhere if admin => set!(
+                    delete_where,
+                    "delete_where",
+                    map.next_value::<Option<Streamed>>()?
+                        .map(|Streamed(filter)| Some(filter))
+                ),
+                Field::PatchWhere if admin => set!(
+                    patch_where,
+                    "patch_where",
+                    map.next_value::<Option<Object<PatchWhere>>>()?.map(Some)
+                ),
+                Field::DeleteWhere => set!(
+                    delete_where,
+                    "delete_where",
+                    map.next_value::<Option<fyrr_core::mcp::Distinct>>()?
+                        .map(|_| None)
+                ),
+                Field::PatchWhere => set!(
+                    patch_where,
+                    "patch_where",
+                    map.next_value::<Option<fyrr_core::mcp::Distinct>>()?
+                        .map(|_| None)
+                ),
             }
         }
-        deserializer.deserialize_map(Visitor(self.0, self.1))
+        let (conditions, given, too_many_conditions) = conditions.unwrap_or_default();
+        // A member that is `null` is none; one without `admin` is not kept.
+        let (delete_where, patch_where) = (delete_where.flatten(), patch_where.flatten());
+        Ok(Payload {
+            idempotency_key,
+            settings: settings.unwrap_or_default(),
+            upserts: upserts.unwrap_or_default(),
+            deletes: deletes.unwrap_or_default(),
+            patches: patches.unwrap_or_default(),
+            conditions,
+            needs_admin: given || delete_where.is_some() || patch_where.is_some(),
+            delete_where: delete_where.flatten(),
+            patch_where: patch_where.flatten(),
+            too_many_conditions,
+        })
     }
 }
 #[derive(Deserialize)]

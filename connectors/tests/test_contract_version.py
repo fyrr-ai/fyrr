@@ -61,8 +61,12 @@ def test_packaged_schemas_equal_the_published_ones() -> None:
         "connector-document-changes.arrow.json",
         "connector-provider.schema.json",
     ]
+    dockerignore = set((REPO / ".dockerignore").read_text().splitlines())
     for name in packaged:
+        assert (PACKAGED / name).is_symlink(), name
+        assert (PACKAGED / name).resolve() == (REPO / "schemas" / name).resolve(), name
         assert (PACKAGED / name).read_text() == (REPO / "schemas" / name).read_text(), name
+        assert f"!schemas/{name}" in dockerignore, name
 
 
 @pytest.mark.parametrize(

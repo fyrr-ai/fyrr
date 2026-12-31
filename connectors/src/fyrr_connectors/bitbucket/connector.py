@@ -10,7 +10,7 @@ from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
 from .._http import MAX_ENTRIES, entries
 from .._profiles import Principal
 from .._snapshot import Document, Grant
-from .._snapshot_http import client
+from .._snapshot_http import bearer_client, parse_iso_utc
 from ..connector import ListingBatch
 from .config import INVALID_SEGMENT, SLUG, Scope, Settings
 
@@ -82,13 +82,7 @@ def _raw(item, key: str) -> str:
 
 
 def _updated(item) -> datetime:
-    try:
-        updated = datetime.fromisoformat(item.get("updated_on"))
-    except (TypeError, ValueError):
-        raise ValueError("bitbucket_timestamp_invalid") from None
-    if updated.tzinfo is None:
-        raise ValueError("bitbucket_timestamp_invalid")
-    return updated
+    return parse_iso_utc(item.get("updated_on"), error="bitbucket_timestamp_invalid")
 
 
 class Bitbucket(DelegatedSnapshot[Settings, Scope]):
@@ -98,9 +92,7 @@ class Bitbucket(DelegatedSnapshot[Settings, Scope]):
     _strict = True
 
     def _client(self):
-        settings = self.context.settings
-        token = settings.access_token.reveal()
-        return client(settings.api_endpoint, {"Authorization": f"Bearer {token}"})
+        return bearer_client(self.context.settings, "access_token")
 
     def _repositories(self, api) -> dict[str, str]:
         scope = self.context.scope

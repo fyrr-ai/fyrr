@@ -501,15 +501,16 @@ impl ObjectStore for PinnedReadsStore {
     }
 }
 
-fn is_precondition_cause(error: &(dyn std::error::Error + 'static)) -> bool {
+fn has_store_cause(
+    error: &(dyn std::error::Error + 'static),
+    pred: fn(&object_store::Error) -> bool,
+) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(err) = current {
         if let Some(lance_err) = err.downcast_ref::<lance::Error>() {
-            return is_precondition(lance_err);
+            return has_lance_store_cause(lance_err, pred);
         }
-        if let Some(store_err) = err.downcast_ref::<object_store::Error>()
-            && matches!(store_err, object_store::Error::Precondition { .. })
-        {
+        if err.downcast_ref::<object_store::Error>().is_some_and(pred) {
             return true;
         }
         current = err.source();
@@ -517,51 +518,30 @@ fn is_precondition_cause(error: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-fn is_precondition(error: &lance::Error) -> bool {
+fn has_lance_store_cause(error: &lance::Error, pred: fn(&object_store::Error) -> bool) -> bool {
     match error {
-        lance::Error::IO { source, .. } => is_precondition_cause(source.as_ref()),
+        lance::Error::IO { source, .. } => has_store_cause(source.as_ref(), pred),
         lance::Error::Wrapped { error, .. } | lance::Error::External { source: error } => {
-            is_precondition_cause(error.as_ref())
+            has_store_cause(error.as_ref(), pred)
         }
-        lance::Error::Shared { source } => is_precondition(source),
-        _ => std::error::Error::source(error).is_some_and(is_precondition_cause),
-    }
-}
-
-fn is_scratch_copy_cause(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(err) = current {
-        if let Some(lance_err) = err.downcast_ref::<lance::Error>() {
-            return is_scratch_copy_error(lance_err);
-        }
-        if let Some(object_store::Error::Generic { store, .. }) =
-            err.downcast_ref::<object_store::Error>()
-            && *store == crate::prepare::SCRATCH_COPY_STORE
-        {
-            return true;
-        }
-        current = err.source();
-    }
-    false
-}
-
-fn is_scratch_copy_error(error: &lance::Error) -> bool {
-    match error {
-        lance::Error::IO { source, .. } => is_scratch_copy_cause(source.as_ref()),
-        lance::Error::Wrapped { error, .. } | lance::Error::External { source: error } => {
-            is_scratch_copy_cause(error.as_ref())
-        }
-        lance::Error::Shared { source } => is_scratch_copy_error(source),
-        _ => std::error::Error::source(error).is_some_and(is_scratch_copy_cause),
+        lance::Error::Shared { source } => has_lance_store_cause(source, pred),
+        _ => std::error::Error::source(error).is_some_and(|e| has_store_cause(e, pred)),
     }
 }
 
 fn scan_error(error: lance::Error, envelope: &PreparedEnvelope, retry: bool) -> WriterError {
     // Local scratch-copy failure: abort and retry the tick rather than rejecting.
-    if is_scratch_copy_error(&error) {
+    if has_lance_store_cause(
+        &error,
+        |e| matches!(e, object_store::Error::Generic { store, .. } if *store == crate::prepare::SCRATCH_COPY_STORE),
+    ) {
         WriterError::StorageUnavailable
     // Deleted or replaced after its digest was verified: refuse this envelope alone.
-    } else if crate::commit::is_not_found(&error) || is_precondition(&error) {
+    } else if crate::commit::is_not_found(&error)
+        || has_lance_store_cause(&error, |e| {
+            matches!(e, object_store::Error::Precondition { .. })
+        })
+    {
         WriterError::ChangedRowsInvalid
     } else {
         unread(envelope, retry)
@@ -920,105 +900,50 @@ mod tests {
         // when `e_tag` is present (avoiding `s3:GetObjectVersion`) while still
         // checking `got.meta.version` and passing `options.version` when ETag
         // is absent.
-        #[derive(Debug)]
-        struct MockStore {
-            body: axum::body::Bytes,
-            range: std::ops::Range<u64>,
-            meta_e_tag: Option<String>,
-            meta_version: Option<String>,
-            seen_version: std::sync::Mutex<Option<Option<String>>>,
-        }
-        impl fmt::Display for MockStore {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "MockStore")
-            }
-        }
-        #[async_trait::async_trait]
-        impl ObjectStore for MockStore {
-            async fn put_opts(
-                &self,
-                _: &Path,
-                _: PutPayload,
-                _: PutOptions,
-            ) -> object_store::Result<PutResult> {
-                unimplemented!()
-            }
-            async fn put_multipart_opts(
-                &self,
-                _: &Path,
-                _: PutMultipartOptions,
-            ) -> object_store::Result<Box<dyn MultipartUpload>> {
-                unimplemented!()
-            }
-            async fn get_opts(
-                &self,
-                location: &Path,
-                options: GetOptions,
-            ) -> object_store::Result<GetResult> {
-                *self.seen_version.lock().unwrap() = Some(options.version);
-                let body = self.body.clone();
-                Ok(GetResult {
-                    payload: object_store::GetResultPayload::Stream(Box::pin(
-                        futures::stream::once(async move { Ok(body) }),
-                    )),
-                    meta: ObjectMeta {
-                        location: location.clone(),
-                        last_modified: fyrr_core::clock::now(),
-                        size: self.body.len() as u64,
-                        e_tag: self.meta_e_tag.clone(),
-                        version: self.meta_version.clone(),
-                    },
-                    range: self.range.clone(),
-                    attributes: Default::default(),
-                    extensions: Default::default(),
-                })
-            }
-            fn delete_stream(
-                &self,
-                _: BoxStream<'static, object_store::Result<Path>>,
-            ) -> BoxStream<'static, object_store::Result<Path>> {
-                unimplemented!()
-            }
-            fn list(
-                &self,
-                _: Option<&Path>,
-            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-                unimplemented!()
-            }
-            async fn list_with_delimiter(
-                &self,
-                _: Option<&Path>,
-            ) -> object_store::Result<ListResult> {
-                unimplemented!()
-            }
-            async fn copy_opts(
-                &self,
-                _: &Path,
-                _: &Path,
-                _: CopyOptions,
-            ) -> object_store::Result<()> {
-                unimplemented!()
-            }
-            async fn rename_opts(
-                &self,
-                _: &Path,
-                _: &Path,
-                _: RenameOptions,
-            ) -> object_store::Result<()> {
-                unimplemented!()
-            }
-        }
+        let mock_store = |range: std::ops::Range<u64>,
+                          meta_e_tag: Option<&str>,
+                          meta_version: Option<&str>| {
+            let seen_version: Arc<std::sync::Mutex<Option<Option<String>>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let meta_e_tag = meta_e_tag.map(str::to_owned);
+            let meta_version = meta_version.map(str::to_owned);
+            let store: Arc<dyn ObjectStore> = Arc::new(
+                fyrr_storage::hooked::Hooked::new(Arc::new(object_store::memory::InMemory::new()))
+                    .on_get({
+                        let seen = seen_version.clone();
+                        move |_, location, options| {
+                            *seen.lock().unwrap() = Some(options.version);
+                            let body = axum::body::Bytes::from_static(b"hello");
+                            let range = range.clone();
+                            let e_tag = meta_e_tag.clone();
+                            let version = meta_version.clone();
+                            async move {
+                                Ok(GetResult {
+                                    payload: object_store::GetResultPayload::Stream(Box::pin(
+                                        futures::stream::once(async move { Ok(body) }),
+                                    )),
+                                    meta: ObjectMeta {
+                                        location,
+                                        last_modified: fyrr_core::clock::now(),
+                                        size: 5,
+                                        e_tag,
+                                        version,
+                                    },
+                                    range,
+                                    attributes: Default::default(),
+                                    extensions: Default::default(),
+                                })
+                            }
+                        }
+                    }),
+            );
+            (store, seen_version)
+        };
 
         #[allow(clippy::reversed_empty_ranges)]
-        let reversed = MockStore {
-            body: axum::body::Bytes::from_static(b"hello"),
-            range: 10..5,
-            meta_e_tag: Some("e1".into()),
-            meta_version: None,
-            seen_version: std::sync::Mutex::new(None),
-        };
+        let (reversed, _) = mock_store(10..5, Some("e1"), None);
         let rev_err =
-            crate::prepare::streamed_digest_pinned(&reversed, &Path::from("a.lance"), None)
+            crate::prepare::streamed_digest_pinned(reversed.as_ref(), &Path::from("a.lance"), None)
                 .await
                 .unwrap_err();
         assert!(matches!(rev_err, object_store::Error::Generic { .. }));
@@ -1030,13 +955,7 @@ mod tests {
         let real = Path::from("data/a.lance");
 
         // With ETag + version: request omits `options.version`, still checks `meta.version`.
-        let mock_etag = Arc::new(MockStore {
-            body: axum::body::Bytes::from_static(b"hello"),
-            range: 0..5,
-            meta_e_tag: Some("e1".into()),
-            meta_version: Some("v1".into()),
-            seen_version: std::sync::Mutex::new(None),
-        });
+        let (mock_etag, seen_etag) = mock_store(0..5, Some("e1"), Some("v1"));
         let mut pins = BTreeMap::new();
         pins.insert(
             virt.clone(),
@@ -1052,7 +971,7 @@ mod tests {
             },
         );
         let pinned_store = PinnedReadsStore {
-            inner: mock_etag.clone(),
+            inner: mock_etag,
             pins: Arc::new(pins),
         };
         let got = pinned_store
@@ -1060,16 +979,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got.bytes().await.unwrap().as_ref(), b"hello");
-        assert_eq!(*mock_etag.seen_version.lock().unwrap(), Some(None));
+        assert_eq!(*seen_etag.lock().unwrap(), Some(None));
 
         // Mismatched response `meta.version` fails with `Precondition`.
-        let mock_ver_mismatch = Arc::new(MockStore {
-            body: axum::body::Bytes::from_static(b"hello"),
-            range: 0..5,
-            meta_e_tag: Some("e1".into()),
-            meta_version: Some("v2".into()),
-            seen_version: std::sync::Mutex::new(None),
-        });
+        let (mock_ver_mismatch, _) = mock_store(0..5, Some("e1"), Some("v2"));
         let pinned_mismatch = PinnedReadsStore {
             inner: mock_ver_mismatch,
             pins: pinned_store.pins.clone(),
@@ -1080,13 +993,7 @@ mod tests {
         ));
 
         // Without ETag: request forwards `options.version`.
-        let mock_ver_only = Arc::new(MockStore {
-            body: axum::body::Bytes::from_static(b"hello"),
-            range: 0..5,
-            meta_e_tag: None,
-            meta_version: Some("v1".into()),
-            seen_version: std::sync::Mutex::new(None),
-        });
+        let (mock_ver_only, seen_ver_only) = mock_store(0..5, None, Some("v1"));
         let mut ver_pins = BTreeMap::new();
         ver_pins.insert(
             virt.clone(),
@@ -1102,18 +1009,13 @@ mod tests {
             },
         );
         let pinned_ver_only = PinnedReadsStore {
-            inner: mock_ver_only.clone(),
+            inner: mock_ver_only,
             pins: Arc::new(ver_pins),
         };
         pinned_ver_only
             .get_opts(&virt, GetOptions::default())
             .await
             .unwrap();
-        assert_eq!(
-            *mock_ver_only.seen_version.lock().unwrap(),
-            Some(Some("v1".into()))
-        );
-
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(*seen_ver_only.lock().unwrap(), Some(Some("v1".into())));
     }
 }

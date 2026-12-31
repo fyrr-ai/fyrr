@@ -14,7 +14,9 @@ class Settings(ConfigModel):
     )
 
 
-class Scope(ConfigModel):
+class Scope(
+    ConfigModel, schema={"oneOf": [{"required": ["topic_ids"]}, {"required": ["categories"]}]}
+):
     topic_ids: list[int] | None = setting(
         description="Unique numeric Discourse topic IDs", default=None, min_items=1, max_items=256
     )
@@ -24,13 +26,6 @@ class Scope(ConfigModel):
         min_items=1,
         max_items=256,
     )
-
-    @classmethod
-    def json_schema(cls) -> dict:
-        return {
-            **super().json_schema(),
-            "oneOf": [{"required": ["topic_ids"]}, {"required": ["categories"]}],
-        }
 
     def __post_init__(self):
         if (self.topic_ids is None) == (self.categories is None):

@@ -5,14 +5,11 @@ import re
 from functools import partial
 from types import SimpleNamespace
 
-from ._profiles import Principal, profiles
+from ._profiles import AccessToken as Profile
+from ._profiles import check_profiles, profiles
 from .config import ConfigError, ConfigModel, Secret, secret
 
 _TOKEN_URI = "https://oauth2.googleapis.com/token"
-
-
-class Profile(Principal):
-    access_token: Secret = secret(description="Reader's own Google OAuth access token")
 
 
 class GoogleSettings(ConfigModel):
@@ -28,16 +25,7 @@ class GoogleSettings(ConfigModel):
             raise ConfigError("settings.api_endpoint", "expected an API origin")
         if self.service_account and self.api_endpoint != type(self).api_endpoint:
             raise ConfigError("settings.api_endpoint", "use the default API with service_account")
-        if any(p.user_id != p.user_id.strip() for p in self.profiles):
-            raise ConfigError("settings.profiles.user_id", "unexpected whitespace")
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        tokens = {
-            self.access_token or self.service_account,
-            *(p.access_token for p in self.profiles),
-        }
-        if len(tokens) != 1 + len(self.profiles):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
+        check_profiles(self)
 
     def sessions(self, *scopes: str, subject=None, quota=None, headers=None, invalid_token=None):
         """Share the token across walks of this connector, never across profiles."""

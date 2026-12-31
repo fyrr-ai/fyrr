@@ -1,9 +1,7 @@
 //! Maintenance runs in turns: a write waits behind at most one step of it.
 use super::super::boundary::{BoundaryHook, ProxyGuard, proxy_at_boundary};
 use super::super::hosts::CommitProcess;
-use super::super::write_service::{
-    WRITE_KEY, Writer, configure, enqueued, held_lease, objects, vector,
-};
+use super::super::write_service::{WRITE_KEY, Writer, enqueued, held_lease, objects, vector};
 use super::*;
 use futures::TryStreamExt;
 use fyrr_core::publication::ContentManifest;
@@ -31,9 +29,7 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
-        let (config, root) = setup_sized(Backend::Local, 0);
-        let address = free_address();
-        configure(&config, &address, "open = true");
+        let (config, root, address) = crate::dense_path::write_service::configured("open = true");
         let text = std::fs::read_to_string(&config).unwrap();
         std::fs::write(
             &config,
@@ -64,9 +60,7 @@ impl Fixture {
     /// A namespace never maintained, of `rows` single-row publications, which leave every index
     /// with as many segments. Its writer maintains at a timer of one second.
     async fn single(rows: usize) -> Self {
-        let (config, root) = setup_sized(Backend::Local, 0);
-        let address = free_address();
-        configure(&config, &address, "open = true");
+        let (config, root, address) = crate::dense_path::write_service::configured("open = true");
         let text = std::fs::read_to_string(&config).unwrap();
         let unmaintained = text.clone() + "[writer.serve]\nmaintenance=false\n";
         std::fs::write(&config, unmaintained).unwrap();

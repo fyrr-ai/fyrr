@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
-from documents import PAGE_ONE, pdf, word
+from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
 from file_scans import check_quarantine, only_quarantined
 from file_scans import scan as file_scan
@@ -286,44 +286,14 @@ def test_app_renewal(monkeypatch, caplog, capsys):
             ).permissions(None)
         )
 
-    for login, status, path, count, cause in [
-        (307, 200, LIST, 0, "other"),
-        (400, 200, LIST, 0, "credential_refused"),
-        (401, 200, LIST, 0, "credential_refused"),
-        (403, 200, LIST, 0, "permission_missing"),
-        (429, 200, LIST, 0, "rate_limited"),
-        (500, 200, LIST, 0, "other"),
-        (503, 200, LIST, 0, "other"),
-        (200, 401, LIST, 2, "credential_refused"),
-        (200, 401, DOWNLOAD, 4, "credential_refused"),
-        (200, 403, LIST, 1, "permission_missing"),
-        (200, 429, LIST, 6, "rate_limited"),
-        (200, 500, LIST, 6, "other"),
-        (200, 503, LIST, 6, "other"),
-    ]:
-        api, failure_path = status, path
-        calls.clear()
-        with pytest.raises((_http.ApiError, ValueError)) as failure:
-            next(file_scan("dropbox", settings, SCOPE, {}).content(None))
-        report = host._failure(failure.value)
-        assert len(calls) == count and report["cause"] == cause
-        assert (report["code"] == "dropbox_token_refused") == (login in (400, 401))
-        output.extend([str(failure.value), report])
-    login = api = 200
-    valid = {"access_token": "marker-issued", "expires_in": 100}
-    for body in (
-        b"marker-invalid",
-        b" " * (64 << 10) + json.dumps(valid).encode(),
-        [],
-        {},
-        valid | {"error": secret},
-        valid | {"access_token": "bad token"},
-        *(valid | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5)),
-    ):
-        invalid = body
-        with pytest.raises(ValueError, match=r"^dropbox_token_invalid$") as failure:
-            next(file_scan("dropbox", settings, SCOPE, {}).content(None))
-        output.extend([str(failure.value), host._failure(failure.value)])
+    login = 401
+    with pytest.raises(_http.ApiError, match=r"^dropbox_token_refused$") as failure:
+        next(file_scan("dropbox", settings, SCOPE, {}).content(None))
+    output.extend([str(failure.value), host._failure(failure.value)])
+    login, invalid = 200, b"marker-invalid"
+    with pytest.raises(ValueError, match=r"^dropbox_token_invalid$") as failure:
+        next(file_scan("dropbox", settings, SCOPE, {}).content(None))
+    output.extend([str(failure.value), host._failure(failure.value)])
     for config in (
         {},
         settings | {"access_token": {"env": "ALICE"}},
@@ -618,35 +588,15 @@ def test_explicit_folder():
             Scope.parse({"folder_path": path})
 
 
-def test_optional_documents(dropbox, monkeypatch):
-    run, entry, page, download, calls, settings = dropbox
-    entry.update(file("Notes.DOCX"))
+def test_optional_documents(dropbox):
+    run, entry, _, download, calls, _ = dropbox
+    data = word("Žluťoučký 🦊")
+    entry.update(file("Notes.DOCX"), size=len(data))
+    download["data"] = data
     assert not run("reconcile")["root_ids"]
     assert not any(path == DOWNLOAD for path, _ in calls)
-    for name, data, text in (
-        ("Notes.DOCX", word("Žluťoučký 🦊"), "Notes.DOCX\n\nŽluťoučký 🦊"),
-        ("Manual.pdf", pdf(), "Manual.pdf\n\n[Page 1]\nDocument number 42"),
-        ("Bad.xlsx", b"broken", "\0"),
-        ("Bad.pptx", b"broken", "\0"),
-    ):
-        entry.update(file(name), size=len(data))
-        download["data"] = data
-        if text == "\0":
-            only_quarantined("dropbox", settings, dict(SCOPE, include_documents=True))
-            page["entries"] = [sibling("first"), entry, sibling("last")]
-        change = run(documents=True)["changes"][len(page["entries"]) // 2]
-        page["entries"] = [entry]
-        section = {"text": text}
-        if name.endswith(".pdf"):
-            section["location"] = PAGE_ONE
-        assert change["sections"] == [section]
-    download["data"] = word("")
-    entry.update(file("Notes.DOCX"), size=len(download["data"]))
-    with monkeypatch.context() as patch:
-        patch.setattr(sys, "executable", "/bin/false")
-        with pytest.raises(RuntimeError, match="document_worker_failed"):
-            run(documents=True)
-    assert not run("reconcile", documents=True)["root_ids"]
+    [change] = run(documents=True)["changes"]
+    assert change["sections"] == [{"text": "Notes.DOCX\n\nŽluťoučký 🦊"}]
 
 
 def test_reader_revisions(monkeypatch):

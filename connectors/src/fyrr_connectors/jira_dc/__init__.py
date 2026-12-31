@@ -1,11 +1,4 @@
-"""Bundled JiraDC provider. Discovery does not load the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["JiraDC"]
-
-
-def __getattr__(name):
-    if name == "JiraDC":
-        from .connector import JiraDC
-
-        return JiraDC
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

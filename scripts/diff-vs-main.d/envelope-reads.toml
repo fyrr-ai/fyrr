@@ -93,15 +93,5 @@ snapshot = false
 
 # W5-13: the plan and the purge of `denied` read only the envelopes whose ID
 # states it; the others' are not read.
-[[expect]]
-match = '^(plan a purge of denied|purge denied) \| (request GET ok envelopes/env:(allowed|incremental)/[^:]+: 1 -> 0|requests by kind GET envelopes: 7 -> 2)$'
-why = "an envelope of another source is not read (#912 W5-13)"
 
 # W5-13: retiring a configured source reads nothing of what it holds.
-[[expect]]
-match = '^retire allowed \| (request (GET|HEAD|LIST) (ok|not_found) (envelopes|dataset\.lance|cursors/allowed-).*: \d+ -> 0|requests by kind (GET|HEAD|LIST) (envelopes|dataset\.lance|cursors): \d+ -> 0)$'
-why = "a configured source is known without a read (#912 W5-13)"
-
-[[expect]]
-match = '^(commit the reads \| request GET ok dataset\.lance/data/\{hex\}\.lance: 30 -> 27|commit the reads \| requests by kind GET dataset\.lance: 74 -> 71|commit it after the purge \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|commit it after the purge \| requests by kind GET dataset\.lance: 79 -> 78)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

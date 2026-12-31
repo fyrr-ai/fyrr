@@ -283,7 +283,7 @@ mod tests {
     use super::*;
     #[test]
     fn command_start_reaps_dead_owners_and_preserves_live_owners() {
-        let (config, root) = crate::lease::tests::local_config("scratch-reap");
+        let (config, _root) = crate::lease::tests::local_config("scratch-reap");
         let base = base(&config).unwrap();
         let uid = rustix::process::geteuid().as_raw();
         assert_eq!(
@@ -310,7 +310,6 @@ mod tests {
         std::fs::remove_dir(live).unwrap();
         std::fs::remove_dir(foreign_scope).unwrap();
         std::fs::remove_dir(own).unwrap();
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Work that needs more space than the volume has free is refused.
@@ -342,6 +341,5 @@ mod tests {
             std::fs::set_permissions(&base, std::fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(private_base(&base).is_ok(), usable, "{mode:o}");
         }
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

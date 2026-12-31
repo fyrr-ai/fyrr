@@ -10,8 +10,8 @@ from .._delegated import DelegatedSnapshot
 from .._html import text
 from .._http import entries
 from .._profiles import Principal
-from .._snapshot import MAX_KNOWN, Document, Grant
-from .._snapshot_http import client
+from .._snapshot import Document, Grant
+from .._snapshot_http import bearer_client
 from ..arrow import Upsert
 from ..connector import ListingBatch
 from .config import SPACE_KEY, Scope, Settings
@@ -73,12 +73,7 @@ class ConfluenceDC(DelegatedSnapshot[Settings, Scope]):
     _primary_spaces: dict[str, str] | None = None
 
     def _client(self):
-        settings = self.context.settings
-        headers = {
-            "Authorization": f"Bearer {settings.api_token.reveal()}",
-            "Accept": "application/json",
-        }
-        return client(settings.api_endpoint, headers)
+        return bearer_client(self.context.settings, "api_token", accept=True)
 
     def _items(self, api, path: str, params: dict[str, str]) -> Iterator[dict]:
         settings = self.context.settings
@@ -247,17 +242,8 @@ class ConfluenceDC(DelegatedSnapshot[Settings, Scope]):
             "transient_failure",
         )
 
-    def _confirm_roots(self, known: dict[str, str], missing: set[str]) -> set[str]:
-        self._known = known
-        return super()._confirm_roots(known, missing)
-
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
         if self.context.scope.space_key:
             yield from super().listing(cursor)
             return
-        roots = self._roots({}) | self._roots({})
-        if self._unread_parts:
-            self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
-            roots.update(root for root in self._known if self._unread_reason(root))
-        complete = not self._unread_parts or self.context.next_revisions is not None
-        yield from self.listing_batches(cursor, sorted(roots), lambda: complete)
+        yield from self._partial_listing(cursor)

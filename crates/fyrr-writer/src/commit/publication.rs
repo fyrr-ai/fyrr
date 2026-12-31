@@ -757,7 +757,6 @@ mod tests {
         .await;
         assert_eq!(published.err(), Some(WriterError::LeaseLost));
         assert_eq!(objects().await, before);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The longest lists start at nothing with the first publication, rise with what a

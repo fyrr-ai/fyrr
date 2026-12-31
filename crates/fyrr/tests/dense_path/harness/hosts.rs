@@ -134,28 +134,28 @@ pub(super) fn earlier_release(config: &Path, patch: &str) -> String {
     format!("{}:{}", dir.display(), providers.display())
 }
 
-pub(super) fn command(config: &Path, args: &[&str]) -> Value {
+pub(super) fn host_ok(config: &Path, args: &[&str]) -> Output {
     let output = host_command(config).args(args).output().unwrap();
-    assert!(
-        output.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{args:?}: {}", report(&output));
+    output
+}
+
+pub(super) fn command(config: &Path, args: &[&str]) -> Value {
+    let output = host_ok(config, args);
     serde_json::from_slice(&output.stdout).expect("single JSON result")
 }
 
+pub(super) fn worker_ok(config: &Path, args: &[&str]) -> Output {
+    let output = worker_command(config).args(args).output().unwrap();
+    assert!(output.status.success(), "{args:?}: {}", report(&output));
+    output
+}
+
 pub(super) fn worker_sync(config: &Path, args: &[&str]) {
-    let output = worker_command(config)
-        .args(["writer", "sync"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "worker sync {args:?}: {} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.extend(["writer", "sync"]);
+    full.extend_from_slice(args);
+    worker_ok(config, &full);
 }
 
 pub(super) fn committer_host(config: &Path, root: &Path) -> PathBuf {

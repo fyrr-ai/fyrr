@@ -14,7 +14,7 @@ from .. import _http
 from .._files import require_documents
 from .._filters import attributes, name
 from .._snapshot import MAX_ENTRIES, MAX_KNOWN, Document, File, Grant, SyncedSnapshot
-from .._snapshot_http import _Client, client
+from .._snapshot_http import _Client, bearer_client
 from ..arrow import Location, Section, Upsert
 from ..connector import ListingBatch
 from ..jira import adf
@@ -337,10 +337,7 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
     Scope = Scope
 
     def _client(self):
-        settings = self.context.settings
-        return client(
-            settings.api_endpoint, {"Authorization": f"Bearer {settings.api_token.reveal()}"}
-        )
+        return bearer_client(self.context.settings, "api_token")
 
     _reconcile_revisions = True
 

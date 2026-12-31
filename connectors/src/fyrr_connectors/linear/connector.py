@@ -15,7 +15,7 @@ from .._filters import attributes, name
 from .._http import entries
 from .._profiles import Principal
 from .._snapshot import MAX_KNOWN, Document, Grant
-from .._snapshot_http import client
+from .._snapshot_http import bearer_client
 from ..arrow import Upsert, document_changes
 from ..connector import ContentBatch, ListingBatch, PermissionBatch, PrincipalBatch
 from .config import KEY, UUID, Profile, Scope, Settings
@@ -256,8 +256,7 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
     _checkpoint: str | None = None
 
     def _client(self):
-        settings = self.context.settings
-        return client(settings.api_endpoint, {"Authorization": settings.api_key.reveal()})
+        return bearer_client(self.context.settings, "api_key", prefix="")
 
     def _team_nodes(self, api, keys: list[str], check: bool) -> Iterator[dict]:
         seen: set[str] = set()

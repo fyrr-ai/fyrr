@@ -9,7 +9,7 @@ def test_jira_content_golden(jira):
     from jira_kit import Index
 
     from fyrr_connectors import testkit
-    from fyrr_connectors.jira import Jira
+    from fyrr_connectors.jira.connector import Jira
     from fyrr_connectors.provider import provider_info
 
     paragraph = [

@@ -31,7 +31,6 @@ async fn incremental_unchanged_upsert_still_protects_pending_reconciliation_on_s
         ["present"],
         "an unchanged observed root must not be reconciled away"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The same commits on main and on a branch give the same publications: an envelope
@@ -90,7 +89,6 @@ async fn incremental_envelopes_arriving_or_a_lease_lost_mid_pass_publish_as_on_m
             "final": [[], first, contested],
         })
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// One commit of many envelopes of two sources: upserts, deletes, a document that a
@@ -215,5 +213,4 @@ async fn incremental_one_commit_of_mixed_envelopes_is_served_as_each_says_on_sto
         .map(|at| (at.source_id, at.sequence))
         .collect();
     assert_eq!(rejected, [("incremental", 31), ("second", 31)]);
-    std::fs::remove_dir_all(root).unwrap();
 }

@@ -39,6 +39,26 @@ agents must do on top of it.
   never give an idle writer an object-store write.
 - Measure on small namespaces unless the change is about scale.
 
+## Keeping the repository lean
+
+- Do not copy SDK unit tests (`OAuthToken`, `ConfigModel`, `ProfiledSettings`,
+  `SubtreeScope`, `DelegatedSnapshot`, `File.render`, VTT parsing) into
+  individual connector test suites. Test shared SDK mechanics once in
+  `connectors/tests/test_{config,oauth_token,file_revisions}.py` and keep each
+  provider suite focused on its API wiring and protocol edge cases.
+- Keep JSON schemas single-sourced under `schemas/`: `connectors/src/fyrr_connectors/schemas/`
+  symlinks them (verified by `test_contract_version.py`, and kept in sync with
+  `.dockerignore` and `docker/Dockerfile`).
+- Keep CI sharding declarative via `"shards": N` in `scripts/ci-cases.json`;
+  do not commit static per-case shard lists.
+- Write new tests at the lowest layer that proves the behaviour (unit / DST /
+  `fyrr-test-support` before E2E subprocesses), reuse `fyrr_test_support::temp::TempDir`,
+  `fyrr_storage::hooked::Hooked`, and `dense_path/harness/` helpers instead of
+  rolling new mocks or manual `remove_dir_all` cleanup, and express large
+  synthetic `scripts/diff-vs-main.d/` scenarios or `docs/figures.toml` tables
+  declaratively (`content_gen`, `permissions_gen`, `matrix`, `http.repeat`,
+  `keys`+`rows`) rather than committing raw dumps.
+
 ## Before you open a pull request
 
 Show these in the pull request; reviewers check them first.

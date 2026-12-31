@@ -526,6 +526,8 @@ def main():
         )
         if args.only:
             names = [args.only]
+        if not names:
+            sys.exit(f"No connectors selected for group {args.isolated!r}")
         for name in names:
             if args.isolated == "all" and name in TERMS and os.getenv(TERMS[name]) != "1":
                 print(name, "SKIPPED (requires consent for unattended setup)", flush=True)

@@ -1232,7 +1232,7 @@ mod tests {
             WriterEmbedding::open_shared(&config, "docs", Arc::default(), Arc::default()).unwrap();
         let data_files = || {
             let mut files = 0;
-            let mut dirs = vec![storage.clone()];
+            let mut dirs = vec![storage.to_path_buf()];
             while let Some(dir) = dirs.pop() {
                 for entry in std::fs::read_dir(dir).unwrap().flatten() {
                     let path = entry.path();

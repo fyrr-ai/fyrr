@@ -2,7 +2,8 @@
   "type": "object",
   "properties": {
     "schema_version": {
-      "$ref": "#/$defs/SchemaVersion"
+      "$ref": "#/$defs/SchemaVersion",
+      "pattern": "^(5|6|7)[.]"
     },
     "namespace": {
       "type": "string"
@@ -45,6 +46,67 @@
     "read_only": {
       "type": "boolean",
       "description": "The namespace is frozen: API writes and connector syncs are refused\nwhile it stays readable. An envelope that was prepared before the\nswitch is still committed."
+    },
+    "hidden_documents": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "root_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "source_id",
+          "root_id"
+        ],
+        "description": "A document's logical identity.",
+        "title": "DocumentKey",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
+    },
+    "hidden_rows": {
+      "type": "object",
+      "properties": {
+        "dataset_version": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "ranges": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "description": "Sorted, disjoint, nonadjacent [start, end) row ID ranges.",
+          "maxItems": 65536,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "dataset_version",
+        "ranges"
+      ],
+      "title": "HiddenRows",
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
     }
   },
   "required": [
@@ -67,7 +129,14 @@
       "type": "object",
       "properties": {
         "embedding": {
-          "$ref": "#/$defs/EmbeddingIdentity"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EmbeddingIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "rerank": {
           "anyOf": [
@@ -687,5 +756,103 @@
     }
   },
   "x-fyrr-contract": "policy-artifact",
-  "x-fyrr-schema-version": "5.0"
+  "x-fyrr-schema-version": "5.0",
+  "x-fyrr-schema-versions": [
+    "5.0",
+    "6.0",
+    "7.0"
+  ],
+  "dependentRequired": {
+    "hidden_rows": [
+      "hidden_documents"
+    ]
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^5[.]"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "settings": {
+            "properties": {
+              "embedding": {
+                "$ref": "#/$defs/EmbeddingIdentity"
+              }
+            }
+          }
+        },
+        "not": {
+          "required": [
+            "hidden_documents"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^6[.]"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "settings": {
+            "properties": {
+              "embedding": {
+                "type": "null"
+              },
+              "vectors": {
+                "type": "object",
+                "maxProperties": 0
+              }
+            }
+          }
+        },
+        "not": {
+          "required": [
+            "hidden_documents"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^7[.]"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "hidden_documents"
+        ],
+        "properties": {
+          "settings": {
+            "if": {
+              "properties": {
+                "embedding": {
+                  "type": "null"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "vectors": {
+                  "maxProperties": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

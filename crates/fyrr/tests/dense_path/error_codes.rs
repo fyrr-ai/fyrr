@@ -2,7 +2,7 @@
 //! least that causes it.
 use super::hosts::publication;
 use super::namespaces::{copy, elsewhere, storage_of};
-use super::write_service::{WRITE_KEY, Writer, configure, embed};
+use super::write_service::{WRITE_KEY, Writer, embed};
 use super::*;
 use fyrr_core::envelope::PreparedEnvelope;
 use std::sync::{Arc, atomic::AtomicBool};
@@ -24,7 +24,7 @@ fn refuses(config: &Path, args: &[&str], code: &str) {
 #[test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 fn commands_name_a_missing_namespace_or_source_on_local_storage() {
-    let (config, root) = setup_sized(Backend::Local, 8);
+    let (config, _root) = setup_sized(Backend::Local, 8);
     // Nothing was created yet.
     for args in [["writer", "status"], ["reader", "check"]] {
         refuses(
@@ -55,7 +55,6 @@ fn commands_name_a_missing_namespace_or_source_on_local_storage() {
         "source_unknown",
     );
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The configuration of `config` behind a storage that refuses every `method`
@@ -109,7 +108,6 @@ fn a_commit_names_the_native_write_that_storage_refuses_on_local_storage() {
     let committed = success(&config, &["writer", "commit"]);
     assert_eq!(committed["envelope_ids"].as_array().unwrap().len(), 2);
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -166,13 +164,12 @@ async fn maintenance_names_the_native_step_that_storage_refuses_on_local_storage
     std::fs::write(&unjoined, text + "\n# fyrr-test-group-rows = 1\n").unwrap();
     refuses(&unjoined, &["writer", "maintain"], "index_merge_failed");
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 fn a_search_names_a_budget_it_cannot_meet_and_rows_that_fail_their_revision_on_local_storage() {
-    let (config, root) = setup_sized(Backend::Local, 8);
+    let (config, _root) = setup_sized(Backend::Local, 8);
     success(&config, &["writer", "namespace", "create"]);
     synced(&config);
     success(&config, &["writer", "commit"]);
@@ -216,7 +213,6 @@ fn a_search_names_a_budget_it_cannot_meet_and_rows_that_fail_their_revision_on_l
         "preparation_budget_impossible",
     );
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -283,13 +279,12 @@ fn the_writer_names_a_worker_it_cannot_start_and_a_metrics_address_in_use_on_loc
         report(&output)
     );
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 fn writer_commands_name_a_refused_argument_on_local_storage() {
-    let (config, root) = setup_sized(Backend::Local, 8);
+    let (config, _root) = setup_sized(Backend::Local, 8);
     refuses(
         &config,
         &["writer", "serve", "--timeout", "0s"],
@@ -302,14 +297,13 @@ fn writer_commands_name_a_refused_argument_on_local_storage() {
         "publication_id_invalid",
     );
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// An envelope that names another namespace is not committed to this one.
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn writer_commit_names_an_envelope_of_another_namespace_on_local_storage() {
-    let (config, root) = setup_sized(Backend::Local, 8);
+    let (config, _root) = setup_sized(Backend::Local, 8);
     success(&config, &["writer", "namespace", "create"]);
     let loaded = fyrr_core::config::load(&config).unwrap();
     let (store, namespace) = fyrr_storage::namespace_store(&loaded.config).unwrap();
@@ -319,15 +313,7 @@ async fn writer_commit_names_an_envelope_of_another_namespace_on_local_storage()
     .unwrap();
     envelope.namespace = "other".into();
     // The ID is derived from the namespace, too.
-    envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
-        &envelope.namespace,
-        &envelope.source_id,
-        envelope.kind,
-        envelope.sequence,
-        envelope.rejection_generation,
-        envelope.cursor.start.as_deref(),
-        envelope.lease_generation,
-    );
+    envelope.envelope_id = envelope.derived_id();
     let path = format!("envelopes/{}.json", envelope.envelope_id);
     store
         .put(
@@ -338,7 +324,6 @@ async fn writer_commit_names_an_envelope_of_another_namespace_on_local_storage()
         .unwrap();
     refuses(&config, &["writer", "commit"], "envelope_namespace_invalid");
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A source deleted and created again while a copy reads it is another
@@ -346,7 +331,7 @@ async fn writer_commit_names_an_envelope_of_another_namespace_on_local_storage()
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn a_copy_whose_source_changes_meanwhile_is_refused_on_local_storage() {
-    let (config, root) = setup_sized(Backend::Local, 8);
+    let (config, _root) = setup_sized(Backend::Local, 8);
     success(&config, &["writer", "namespace", "create"]);
     // `writer sync` prints a line for each source.
     let synced = run(&config, &["writer", "sync"]);
@@ -402,7 +387,6 @@ async fn a_copy_whose_source_changes_meanwhile_is_refused_on_local_storage() {
     drop(proxy);
     std::fs::remove_dir_all(storage_of(&to)).ok();
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A restore whose native commit storage refuses names it, and publishes
@@ -410,9 +394,7 @@ async fn a_copy_whose_source_changes_meanwhile_is_refused_on_local_storage() {
 #[tokio::test]
 #[ignore = "real writer executables on local storage; scripts/ci"]
 async fn a_restore_whose_native_commit_is_refused_is_named_on_local_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, address) = crate::dense_path::write_service::configured("");
     embed(&root, &["alpha", "beta"]);
     let writer = Writer::start(&config, &root, address).await;
     let mut published = Vec::new();
@@ -451,7 +433,6 @@ async fn a_restore_whose_native_commit_is_refused_is_named_on_local_storage() {
     drop(refusal);
     drop(proxy);
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A provider that passed the check of a sync and fails when its source's
@@ -480,7 +461,6 @@ fn a_provider_that_fails_in_its_sync_worker_is_named_on_local_storage() {
     refuses(&config, &["writer", "sync", "replaced"], "provider_invalid");
     refuses(&config, &["writer", "sync", "reshaped"], "provider_invalid");
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -567,5 +547,4 @@ fn first_run_hints_name_the_setting_without_printing_private_values_on_local_sto
     assert!(String::from_utf8_lossy(&output.stdout).contains("embedding_provider_unavailable"));
     check(output, 1, &["embedding.endpoint", "container itself"]);
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }

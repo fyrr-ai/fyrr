@@ -92,7 +92,6 @@ async fn a_running_reader_stays_within_its_storage_request_budget() {
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(restarted);
     drop(client);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Declared but unset attributes in the one-document namespace.
@@ -425,7 +424,6 @@ async fn a_namespace_report_reads_at_most_the_head_and_one_manifest() {
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     reader.stop().await;
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// `GET /v1/namespaces` is one delimited listing of `namespaces/`, 1 LIST
@@ -475,7 +473,6 @@ async fn listing_namespaces_is_one_delimited_listing() {
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     reader.stop().await;
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -835,7 +832,6 @@ async fn a_silent_storage_read_is_asked_for_again_on_real_s3() {
         assert!(continues, "{path}: {range:?} after {plain:?}");
     }
     reader.stop().await;
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -926,7 +922,6 @@ async fn cold_search_reads_only_the_winning_fragment_with_withdrawals() {
     super::hosts::worker_sync(&config, &["denied", "--full"]);
     success(&config, &["writer", "commit"]);
     cold("sources-both", json!({"query":"only","limit":1}), "one.txt");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -992,5 +987,4 @@ async fn a_large_hidden_document_keeps_cold_search_within_budget() {
         .join(head.policy.object);
     assert!(std::fs::metadata(policy).unwrap().len() < 4096);
     assert_eq!(super::hosts::hidden_rows(&config).await.len(), 65_537);
-    std::fs::remove_dir_all(root).unwrap();
 }

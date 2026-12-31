@@ -721,7 +721,7 @@ mod tests {
     /// still shows, are not read again.
     #[tokio::test]
     async fn one_summary_gives_the_rows_and_revisions_of_two_passes() {
-        let (config, root) = crate::lease::tests::local_config("summary-oracle");
+        let (config, _root) = crate::lease::tests::local_config("summary-oracle");
         let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
         let template: PreparedEnvelope = serde_json::from_str(include_str!(
             "../../../../../fixtures/contracts/prepared-envelope/content.json"
@@ -901,7 +901,6 @@ mod tests {
             check(round, &envelopes[..]).await;
         }
         drop(store);
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// The summary asks storage for its envelopes in runs as the committer
@@ -921,15 +920,7 @@ mod tests {
             let mut envelope = template.clone();
             envelope.namespace.clone_from(&config.namespace.name);
             envelope.sequence = sequence;
-            envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
-                &envelope.namespace,
-                &envelope.source_id,
-                envelope.kind,
-                envelope.sequence,
-                envelope.rejection_generation,
-                envelope.cursor.start.as_deref(),
-                0,
-            );
+            envelope.envelope_id = envelope.derived_id();
             envelope.validate().unwrap();
             let path = namespace
                 .clone()
@@ -979,7 +970,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_revision_overflow_keeps_exact_unsigned_overlays_without_rescans() {
-        let (config, root) = crate::lease::tests::local_config("revision-overflow");
+        let (config, _root) = crate::lease::tests::local_config("revision-overflow");
         let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
         let template: PreparedEnvelope = serde_json::from_str(include_str!(
             "../../../../../fixtures/contracts/prepared-envelope/content.json"
@@ -992,15 +983,7 @@ mod tests {
             let mut envelope = template.clone();
             envelope.namespace.clone_from(&config.namespace.name);
             envelope.sequence = page + 1;
-            envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
-                &envelope.namespace,
-                &envelope.source_id,
-                envelope.kind,
-                envelope.sequence,
-                envelope.rejection_generation,
-                envelope.cursor.start.as_deref(),
-                0,
-            );
+            envelope.envelope_id = envelope.derived_id();
             let EnvelopePayload::Content(payload) = &mut envelope.payload else {
                 unreachable!()
             };
@@ -1026,15 +1009,7 @@ mod tests {
         let mut tail = template;
         tail.namespace.clone_from(&config.namespace.name);
         tail.sequence = u64::MAX;
-        tail.envelope_id = fyrr_core::envelope::leased_envelope_id(
-            &tail.namespace,
-            &tail.source_id,
-            tail.kind,
-            tail.sequence,
-            tail.rejection_generation,
-            tail.cursor.start.as_deref(),
-            0,
-        );
+        tail.envelope_id = tail.derived_id();
         let EnvelopePayload::Content(payload) = &mut tail.payload else {
             unreachable!()
         };
@@ -1077,7 +1052,6 @@ mod tests {
         assert_eq!(view["root-00001"], ("newest".into(), u64::MAX));
         drop(pending);
         drop(store);
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Null `root_id` or `source_revision` values in a published Lance dataset

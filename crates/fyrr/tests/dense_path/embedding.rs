@@ -104,7 +104,6 @@ async fn tools_embedding_empty_admission_and_namespace_profile_make_no_calls_on_
         "a subject with no document grants never probes or embeds"
     );
     drop(client);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A vector a provider returns that the namespace cannot store (a number beyond
@@ -114,7 +113,7 @@ async fn tools_embedding_empty_admission_and_namespace_profile_make_no_calls_on_
 #[ignore = "real executable, local fake embedding provider and local storage; scripts/ci"]
 async fn tools_embedding_provider_vector_the_namespace_cannot_store_is_not_cached_on_storage() {
     let provider = Provider::open().await;
-    let (config, root, _) = mcp::fixture();
+    let (config, _root, _) = mcp::fixture();
     let live = configured(&config, &provider, 1000);
     let mut huge = vec![1.0f32; 1024];
     huge[0] = 70_000.0;
@@ -131,7 +130,6 @@ async fn tools_embedding_provider_vector_the_namespace_cannot_store_is_not_cache
     assert!(second["hits"].is_array(), "{second}");
     assert!(provider.calls() > calls, "the refused vector was not kept");
     drop(client);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn writer_config(
@@ -346,7 +344,6 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
         .downcast_ref::<arrow_array::FixedSizeListArray>()
         .unwrap();
     assert_eq!(markers.value_length(), 512);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 async fn envelopes(config: &Path) -> Vec<fyrr_core::envelope::PreparedEnvelope> {
@@ -394,7 +391,7 @@ async fn tools_writer_embedding_failures_deadline_spend_and_no_partial_stage_on_
         (0, 10, "embedding_spend_limit_exceeded", 0),
         (0, 1000, "embedding_spend_limit_required", 0),
     ] {
-        let (config, root) = small_writer_fixture(&provider, cap);
+        let (config, _root) = small_writer_fixture(&provider, cap);
         let mut text = std::fs::read_to_string(&config).unwrap();
         if code == "embedding_timeout" {
             text = text.replace_exactly("timeout='1s'", "timeout='100ms'", 1);
@@ -451,7 +448,6 @@ async fn tools_writer_embedding_failures_deadline_spend_and_no_partial_stage_on_
                     .contains(&std::env::var("FYRR_TEST_SECRET").unwrap())
             );
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -466,7 +462,7 @@ async fn tools_embedding_wait_revocation_on_storage() {
 #[tokio::test]
 #[ignore = "real S3, native reader and SDK; policy change before a cancellation"]
 async fn tools_policy_change_before_a_cancellation_on_storage() {
-    let (config, root, text) = mcp::fixture();
+    let (config, _root, text) = mcp::fixture();
     std::fs::write(
         &config,
         text.replace_exactly("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1", 1),
@@ -476,7 +472,6 @@ async fn tools_policy_change_before_a_cancellation_on_storage() {
         &config,
         "serve::tests::embedding::a_policy_change_before_a_cancellation_refuses_the_request_on_storage",
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -534,7 +529,7 @@ async fn tools_batch_claims_the_longest_lists_a_caller_may_read_on_storage() {
 /// readable by the reader's caller or not, and runs the reader's test of the claim
 /// of a batch of them.
 async fn multi_vector_claim(rows: &[(usize, bool)]) {
-    let (config, root, writer) = super::write_service::started("").await;
+    let (config, _root, writer) = super::write_service::started("").await;
     mirrored(&config);
     posted(&writer, lists(rows, 0, true)).await;
     drop(writer);
@@ -545,7 +540,6 @@ async fn multi_vector_claim(rows: &[(usize, bool)]) {
         &config,
         "serve::tests::embedding::a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage",
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A copy keeps the longest lists of its source: 64 lists of 1,024 vectors copied,
@@ -571,7 +565,6 @@ async fn tools_batch_claims_the_lists_of_a_copied_namespace_on_storage() {
         &copy,
         "serve::tests::embedding::a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage",
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A warm reader's flat scan of 3,000 rows in one fragment decodes them in
@@ -579,7 +572,7 @@ async fn tools_batch_claims_the_lists_of_a_copied_namespace_on_storage() {
 #[tokio::test]
 #[ignore = "real writer, publication of 3,000 rows and a warm reader"]
 async fn tools_a_warm_flat_scan_decodes_bounded_batches_on_storage() {
-    let (config, root, writer) = super::write_service::started("").await;
+    let (config, _root, writer) = super::write_service::started("").await;
     mirrored(&config);
     let mut body = lists(&[(1, true); 3000], 0, true);
     body["settings"]["attributes"] = json!({"numbers": {"array":"int"}});
@@ -596,7 +589,6 @@ async fn tools_a_warm_flat_scan_decodes_bounded_batches_on_storage() {
     ] {
         reader_test_on(&config, &format!("serve::tests::embedding::{test}"));
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// 64 rows of a multi-vector attribute of 8,192 dimensions, 16 vectors each: a
@@ -604,7 +596,7 @@ async fn tools_a_warm_flat_scan_decodes_bounded_batches_on_storage() {
 #[tokio::test]
 #[ignore = "real writer, publication of a multi-vector attribute and the serving memory budget"]
 async fn tools_a_wide_multi_vector_batch_is_admitted_on_storage() {
-    let (config, root, writer) = super::write_service::started("").await;
+    let (config, _root, writer) = super::write_service::started("").await;
     mirrored(&config);
     let axis = |at: usize, dimensions: usize| -> Vec<u8> {
         (0..dimensions)
@@ -626,7 +618,6 @@ async fn tools_a_wide_multi_vector_batch_is_admitted_on_storage() {
         &config,
         "serve::tests::embedding::a_wide_multi_vector_batch_is_admitted_on_storage",
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Lets the reader of `config` mirror long lists whole.
@@ -675,9 +666,8 @@ async fn posted(writer: &super::write_service::Writer, body: Value) {
 }
 
 fn parked_reader_test(selection: &str) {
-    let (config, root, _) = mcp::fixture();
+    let (config, _root, _) = mcp::fixture();
     reader_test_on(&config, selection);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Runs the reader's libtest `selection` against the publication of `config`.

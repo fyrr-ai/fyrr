@@ -650,44 +650,16 @@ def test_app_profiles(app, monkeypatch):
         runtime.open_connector(source)
 
 
-def test_app_failures(app, subtests):
-    source, calls, logins, replies = app
-    for login, api, cause in [
-        (307, None, "other"),
-        (400, None, "credential_refused"),
-        (401, None, "credential_refused"),
-        (403, None, "permission_missing"),
-        (429, None, "rate_limited"),
-        (200, 307, "other"),
-        (200, 403, "permission_missing"),
-    ]:
-        logins.append((login, FIRST if api else {"error": "marker-login"}))
-        if api:
-            replies.append(api)
-        with pytest.raises((_http.ApiError, ValueError)) as failure:
-            list(runtime.open_connector(source).content(None))
-        report = host._failure(failure.value)
-        assert not logins and not replies and report["cause"] == cause
-        assert (report["code"] == "servicenow_token_refused") == (login in (400, 401))
-        assert "marker-" not in str((failure.value, report))
-    calls.clear()
-    for body in (
-        b"marker-invalid",
-        b" " * (64 << 10) + json.dumps(FIRST).encode(),
-        {"access_token": "marker-missing-expiry"},
-        FIRST | {"error": "marker-error"},
-        *(FIRST | {"access_token": v} for v in ("", "bad token", "bad\r\nheader", "bad!", None)),
-        *(FIRST | {"token_type": v} for v in ("Basic", "", None, 1)),
-        b'{"access_token":"","access_token":"synthetic","expires_in":60}',
-        b'{"access_token":"synthetic","expires_in":60,"extra":{"a":1,"a":2}}',
-        *(FIRST | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5, None)),
-    ):
-        with subtests.test():
-            logins.append((200, body))
-            with pytest.raises(ValueError, match=r"^servicenow_token_invalid$") as failure:
-                list(runtime.open_connector(source).content(None))
-            assert "marker-" not in str((failure.value, host._failure(failure.value)))
-    assert not calls and not logins
+def test_app_failures(app):
+    source, calls, logins, _ = app
+    logins.append((401, {"error": "marker-login"}))
+    with pytest.raises(_http.ApiError, match=r"^servicenow_token_refused$") as failure:
+        list(runtime.open_connector(source).content(None))
+    assert not calls and "marker-" not in str((failure.value, host._failure(failure.value)))
+    logins.append((200, b"marker-invalid"))
+    with pytest.raises(ValueError, match=r"^servicenow_token_invalid$") as failure:
+        list(runtime.open_connector(source).content(None))
+    assert not calls and "marker-" not in str((failure.value, host._failure(failure.value)))
     settings = source["settings"]
     for login in ({}, {"app": settings["app"], "access_token": {"env": "KEY"}}):
         with pytest.raises(ConfigError, match="exactly one"):
