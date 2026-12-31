@@ -55,19 +55,3 @@ name = "publish the thread"
 run = ["writer", "commit"]
 host = "commit"
 ignore_requests = ['auxiliary\.idx$']
-
-[[expect]]
-match = '^prepare the thread \| report\[0\]: (.*)"sections": 3, "text_bytes": 54, "upserts": 2(.*)"sections": 3, "text_bytes": 54, "upserts": 2(.*) -> \1"sections": 4, "text_bytes": 72, "upserts": 3\2"sections": 4, "text_bytes": 72, "upserts": 3\3$'
-why = "the parent also stays in a window, using the same cached vector"
-
-[[expect]]
-match = '^publish the thread \| state.history: (.*)#3 v13 rows=9 (.*) -> \1#3 v13 rows=10 \2$'
-why = "one additional row until the thread is acknowledged"
-
-[[expect]]
-match = '^publish the thread \| state.rows.slack/slack:T001:C001:window:176722560[12]000000: '
-why = "the parent and its neighbor have separate windows"
-
-[[expect]]
-match = '^publish the thread \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 22 -> 25|requests by kind GET dataset\.lance: 68 -> 71)$'
-why = "the commit reads three more data ranges for the additional window"

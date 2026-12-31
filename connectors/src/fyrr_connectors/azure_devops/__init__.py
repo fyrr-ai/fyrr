@@ -1,11 +1,4 @@
-"""Bundled Azure DevOps provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["AzureDevOps"]
-
-
-def __getattr__(name):
-    if name == "AzureDevOps":
-        from .connector import AzureDevOps
-
-        return AzureDevOps
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

@@ -337,6 +337,16 @@ impl AsRef<Path> for FixtureRoot {
         &self.path
     }
 }
+impl Drop for FixtureRoot {
+    fn drop(&mut self) {
+        if !std::thread::panicking()
+            && std::env::var_os("FYRR_CI_KEEP_FIXTURES").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
 
 /// Replace only the embedding section, preserving the fixture's other configuration.
 pub fn configure(text: &str, settings: &str) -> String {

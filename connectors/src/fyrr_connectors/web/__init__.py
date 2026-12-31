@@ -1,11 +1,4 @@
-"""Public HTML pages. Discovery loads only the configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Web"]
-
-
-def __getattr__(name):
-    if name == "Web":
-        from .connector import Web
-
-        return Web
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

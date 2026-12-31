@@ -493,8 +493,24 @@ class Snapshot(Connector[SettingsT, ScopeT]):
                 yield change
 
     def _confirm_roots(self, known: dict[str, str], missing: set[str]) -> set[str]:
+        self._known = known
         # A full read can discover blank text even under the same stamp.
         return self._roots({} if self.context.full else known)
+
+    def _partial_listing(
+        self,
+        cursor: str | None,
+        retain: Callable[[dict[str, str], set[str]], Iterable[str]] | None = None,
+    ) -> Iterator[ListingBatch]:
+        roots = self._roots({}) | self._roots({})
+        if self._unread_parts:
+            self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+            if retain is not None:
+                roots.update(retain(self._known, roots))
+            else:
+                roots.update(root for root in self._known if self._unread_reason(root))
+        complete = not self._unread_parts or self.context.next_revisions is not None
+        yield from self.listing_batches(cursor, sorted(roots), lambda: complete)
 
     def _deletes(self, known: dict[str, str], seen: set[str]) -> Iterator[Delete]:
         # A walk can miss a document, as when a page boundary shifts under it, and the source

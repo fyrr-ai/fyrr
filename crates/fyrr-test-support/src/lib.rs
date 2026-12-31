@@ -12,4 +12,5 @@
 #![cfg_attr(test, allow(clippy::items_after_statements))]
 
 pub mod sim;
+pub mod temp;
 pub mod testgen;

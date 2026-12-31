@@ -1,11 +1,4 @@
-"""Bundled Salesforce provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Salesforce"]
-
-
-def __getattr__(name):
-    if name == "Salesforce":
-        from .connector import Salesforce
-
-        return Salesforce
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

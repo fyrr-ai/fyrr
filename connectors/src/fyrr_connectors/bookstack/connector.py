@@ -2,7 +2,6 @@
 
 import re
 from collections.abc import Iterable, Iterator
-from datetime import UTC, datetime
 from typing import Self
 
 from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
@@ -10,7 +9,7 @@ from .._html import text
 from .._http import MAX_ENTRIES, entries
 from .._profiles import Principal
 from .._snapshot import Document, Grant
-from .._snapshot_http import client
+from .._snapshot_http import client, parse_iso_utc
 from ..config import ConfigError
 from .config import SLUG, Scope, Settings
 
@@ -108,13 +107,7 @@ def _document(page, book: int, identity: int, origin: str) -> Document:
         raise ValueError("bookstack_page_mismatch")
     # Rendered HTML expands includes, which can pull text from another book.
     title, html = page.get("name"), page.get("raw_html")
-    try:
-        updated = datetime.fromisoformat(page.get("updated_at"))
-        if updated.tzinfo is None:
-            raise ValueError
-        updated = updated.astimezone(UTC)
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError("bookstack_page_invalid") from None
+    updated = parse_iso_utc(page.get("updated_at"), error="bookstack_page_invalid")
     if not isinstance(title, str) or not title.strip() or not isinstance(html, str):
         raise ValueError("bookstack_page_invalid")
     return Document(

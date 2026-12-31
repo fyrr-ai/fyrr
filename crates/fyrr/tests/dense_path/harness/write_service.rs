@@ -237,13 +237,26 @@ impl Writer {
         assert_eq!(retry_after, answer["error"] == "busy", "{status} {answer}");
         (status, answer)
     }
+
+    pub(super) async fn upsert(&self, namespace: &str, body: &Value, upserted: u64) {
+        assert_eq!(
+            self.post(WRITE_KEY, namespace, body).await,
+            (200, json!({"upserted": upserted, "deleted": 0}))
+        );
+    }
+}
+
+/// An empty namespace on local storage configured for the write API with `extra`.
+pub(super) fn configured(extra: &str) -> (PathBuf, FixtureRoot, std::net::SocketAddr) {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, extra);
+    (config, root, address)
 }
 
 /// The writer of an empty namespace on local storage, configured with `extra`.
 pub(super) async fn started(extra: &str) -> (PathBuf, FixtureRoot, Writer) {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, extra);
+    let (config, root, address) = configured(extra);
     let writer = Writer::start(&config, &root, address).await;
     (config, root, writer)
 }
@@ -352,12 +365,10 @@ pub(super) fn embed(root: &FixtureRoot, texts: &[&str]) {
 }
 
 pub(super) fn hits(config: &Path, query: &str) -> Vec<String> {
-    success(config, &["reader", "search", query, "--limit", "10"])["hits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
-        .collect()
+    hit_roots(&success(
+        config,
+        &["reader", "search", query, "--limit", "10"],
+    ))
 }
 
 /// The stored rows of the documents that pass `filter`, from the dataset the

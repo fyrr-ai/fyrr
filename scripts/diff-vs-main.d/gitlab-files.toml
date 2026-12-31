@@ -42,11 +42,3 @@ name = "read unchanged content"
 run = ["writer", "sync", "gitlab", "--kind", "content"]
 want = 0
 snapshot = false
-
-[[expect]]
-match = '^read repository files \| report\[0\]: (.*"text_bytes": )27(.*"text_bytes": )27(.*) -> \1(?:42)\2(?:42)\3$'
-why = "The path and two newlines add 15 bytes to the content and total counts."
-
-[[expect]]
-match = '^publish repository files \| state\.rows\.gitlab/gitlab:project:42:file:[a-f0-9]+: \["sha256:[a-f0-9]+ d627b833b7ae"\] -> \["sha256:[a-f0-9]+ 64f37f272f2a"\]$'
-why = "The first section now starts with docs/guide.md, changing the text and revision."

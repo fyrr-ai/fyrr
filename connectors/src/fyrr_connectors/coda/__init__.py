@@ -1,11 +1,4 @@
-"""Bundled Coda provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Coda"]
-
-
-def __getattr__(name):
-    if name == "Coda":
-        from .connector import Coda
-
-        return Coda
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

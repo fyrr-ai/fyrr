@@ -32,6 +32,7 @@ COMPOSED = {
             "azure_devops",
             "box",
             "dropbox",
+            "graph",
             "salesforce",
             "servicenow",
             "zoom",

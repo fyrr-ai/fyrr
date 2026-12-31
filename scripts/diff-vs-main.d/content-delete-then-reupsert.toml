@@ -7,14 +7,6 @@
 # again and stays, and the next permissions read gives it its readers again (main
 # has no document left to give them to).
 
-[[expect]]
-match = '^read, gone, read again \| '
-why = "the last batch writes `a`'s rows again (an embedding cache hit and a data file) instead of presence only"
-
-[[expect]]
-match = '^(commit the read|permissions read again|commit the permissions|writer status) \| '
-why = "the document the source read last stays published and is read once the permissions read names its readers; main rejects the last batch (`revision_conflict`), the delete before it removes `a`, and the reader never serves it"
-
 [fixture]
 documents = 8
 # A provider that declares it states no revision order: the read's last change wins.
@@ -64,7 +56,3 @@ name = "writer status"
 host = "commit"
 run = ["writer", "status"]
 snapshot = false
-
-[[expect]]
-match = '^(commit a \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit a \| requests by kind GET dataset\.lance: 90 -> 89)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

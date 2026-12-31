@@ -14,14 +14,6 @@ finds = [
   { match = '^commit the permissions \| state\.rows\.incremental/a', why = "the delete sent last is refused and r2 is served once its readers are read again" },
 ]
 
-[[expect]]
-match = '^commit the (read|permissions) \| '
-why = "the read publishes all three batches: r2 is written and then deleted, where main refuses r2 (`revision_conflict`, the delete before it ended r1) and the last delete is a no-op; the document ends gone on both"
-
-[[expect]]
-match = '^permissions read again \| request (GET|HEAD) ok (dataset\.lance/_versions/\d+\.manifest|policy/\d+-\{hex\}\.json): '
-why = "the same reads of the head's manifest and policy, under the numbers the publications above leave"
-
 [fixture]
 documents = 8
 # A provider that declares it states no revision order: the read's last change wins.
@@ -63,7 +55,3 @@ snapshot = false
 name = "commit the permissions"
 host = "commit"
 run = ["writer", "commit"]
-
-[[expect]]
-match = '^(commit a \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit a \| requests by kind GET dataset\.lance: 90 -> 89)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

@@ -41,11 +41,7 @@ async fn a_sync_worker_stays_within_its_storage_request_budget() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     // The first run reads what is due since the fixture, its listing too.
-    let first = worker_command(&worker)
-        .args(["writer", "sync", "incremental", "--due"])
-        .output()
-        .unwrap();
-    assert!(first.status.success(), "{}", report(&first));
+    crate::dense_path::hosts::worker_ok(&worker, &["writer", "sync", "incremental", "--due"]);
     let seen = Seen::default();
     let text = unrenewed(&worker);
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
@@ -116,7 +112,6 @@ async fn a_sync_worker_stays_within_its_storage_request_budget() {
     // Reconcile, not asked for by name, is not due: three kinds are read.
     assert_eq!(started(), 8 + 6, "one host for each kind that is read");
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Pending envelopes of the source in
@@ -150,7 +145,7 @@ const PENDING_CONTENT_REQUESTS: [(&str, usize); 12] = [
 #[tokio::test]
 #[ignore = "real worker and local storage; scripts/ci"]
 async fn a_content_kind_with_pending_envelopes_stays_within_its_storage_request_budget() {
-    use super::hosts::{command, worker_command};
+    use super::hosts::command;
     use super::incremental_source::{doc, fixture, input, publish_initial};
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
@@ -166,11 +161,10 @@ async fn a_content_kind_with_pending_envelopes_stays_within_its_storage_request_
         })
         .collect::<Vec<_>>();
     input(&root, json!({"epoch": 2, "content": pages}));
-    let first = worker_command(&worker)
-        .args(["writer", "sync", "incremental", "--kind", "content"])
-        .output()
-        .unwrap();
-    assert!(first.status.success(), "{}", report(&first));
+    crate::dense_path::hosts::worker_ok(
+        &worker,
+        &["writer", "sync", "incremental", "--kind", "content"],
+    );
     let status = command(&worker, &["writer", "status"]);
     assert_eq!(status["pending_envelopes"], PENDING, "{status}");
     // What the run reads of them when its provider sends one new document.
@@ -213,11 +207,10 @@ async fn a_content_kind_with_pending_envelopes_stays_within_its_storage_request_
         inner(request, body, after)
     });
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
-    let output = worker_command(&observed)
-        .args(["writer", "sync", "incremental", "--kind", "content"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{}", report(&output));
+    crate::dense_path::hosts::worker_ok(
+        &observed,
+        &["writer", "sync", "incremental", "--kind", "content"],
+    );
     as_measured(
         &format!("one due content kind, {PENDING} pending envelopes"),
         &seen.all(0),
@@ -236,7 +229,6 @@ async fn a_content_kind_with_pending_envelopes_stays_within_its_storage_request_
         );
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Requests of `writer sync --directory` with the snapshot provider by method
@@ -314,7 +306,6 @@ async fn a_directory_pull_and_the_commit_after_it_stay_within_their_budget() {
     for ((what, measured), (_, requests)) in DIRECTORY_REQUESTS.iter().zip(&steps) {
         as_measured(what, requests, measured);
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A commit step reads the stored state of its envelopes once (#1096): eight
@@ -360,7 +351,6 @@ async fn a_commit_step_reads_the_stored_state_once_on_storage() {
     };
     assert!(one > 0, "reads of published data files: {reads:?}");
     assert_eq!(eight, one, "reads of published data files: {reads:?}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Publications a namespace has when a sync worker is first measured, and
@@ -446,7 +436,6 @@ async fn a_sync_worker_reads_no_more_manifests_as_the_history_grows() {
     for kept in named {
         store.head(&kept.location).await.unwrap();
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Listings of the envelope log, and reads of an envelope, of the first read of a
@@ -480,15 +469,7 @@ async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
         let mut envelope = template.clone();
         envelope.source_id = "other".into();
         envelope.sequence = n + 1;
-        envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
-            &envelope.namespace,
-            &envelope.source_id,
-            envelope.kind,
-            envelope.sequence,
-            envelope.rejection_generation,
-            envelope.cursor.start.as_deref(),
-            envelope.lease_generation,
-        );
+        envelope.envelope_id = envelope.derived_id();
         let path = ns.clone().join("envelopes");
         let path = path.join(format!("{}.json", envelope.envelope_id));
         (path, write_contract(&envelope))
@@ -600,7 +581,6 @@ async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
     let rows = incremental_source::rows(&worker).await;
     let revisions = fyrr_writer::apply::strings(&rows, "source_revision").unwrap();
     assert_eq!(revisions.value(0), "r10");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A permissions read whose batches change nothing writes the cursor three times: to
@@ -636,7 +616,6 @@ async fn a_permissions_read_that_changes_nothing_writes_its_cursor_three_times()
             .unwrap();
     assert_eq!(cursor.cursor.as_deref(), Some("2-0"));
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Counts refer to the served documents and to confirmed content history.
@@ -1211,5 +1190,4 @@ async fn a_cold_commit_opens_no_older_vector_segment_as_the_index_grows() {
         ),
         "GET _indices/ per commit: {reads:?}"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }

@@ -16,6 +16,7 @@ from .._graph_access import GraphSnapshot
 from .._html import text
 from .._profiles import Principal
 from .._snapshot import MAX_KNOWN, Document
+from .._snapshot_http import parse_iso_utc
 from ..arrow import Location, Section, Upsert
 from ..config import ConfigError
 from ..connector import ListingBatch
@@ -25,13 +26,7 @@ from .config import Scope, Settings
 
 
 def _timestamp(value: str) -> datetime:
-    try:
-        stamp = datetime.fromisoformat(value)
-    except (TypeError, ValueError):
-        raise ValueError("teams_timestamp_invalid") from None
-    if stamp.tzinfo is None:
-        raise ValueError("teams_timestamp_invalid")
-    return stamp
+    return parse_iso_utc(value, error="teams_timestamp_invalid")
 
 
 def _card_text(node) -> Iterator[str]:

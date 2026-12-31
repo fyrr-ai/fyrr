@@ -92,18 +92,27 @@ def setting(
     maximum: float | None = None,
     min_items: int | None = None,
     max_items: int | None = None,
+    unique_items: bool | None = None,
+    item_pattern: str | None = None,
+    fmt: str | None = None,
 ) -> Any:
     """Declare a field of a `ConfigModel` with its schema constraints."""
-    constraints = {
+    constraints: dict[str, Any] = {
         "description": description,
         "pattern": pattern,
         "minimum": minimum,
         "maximum": maximum,
         "minItems": min_items,
         "maxItems": max_items,
+        "uniqueItems": True if unique_items else None,
+        "format": fmt,
     }
-    metadata = {"fyrr": {key: value for key, value in constraints.items() if value is not None}}
-    return dataclasses.field(default=default, default_factory=default_factory, metadata=metadata)
+    fyrr_meta = {key: value for key, value in constraints.items() if value is not None}
+    if item_pattern is not None:
+        fyrr_meta["_item_pattern"] = item_pattern
+    return dataclasses.field(
+        default=default, default_factory=default_factory, metadata={"fyrr": fyrr_meta}
+    )
 
 
 def secret(*, description: str, required: bool = True) -> Any:
@@ -136,9 +145,12 @@ class ConfigModel:
     """
 
     __fyrr_fields__: ClassVar[tuple[_Field, ...]] = ()
+    __fyrr_schema__: ClassVar[Mapping[str, Any]] = {}
 
-    def __init_subclass__(cls, **kwargs: Any) -> None:
+    def __init_subclass__(cls, *, schema: Mapping[str, Any] | None = None, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        if schema is not None:
+            cls.__fyrr_schema__ = schema
         dataclasses.dataclass(frozen=True, kw_only=True)(cls)
         hints = get_type_hints(cls)
         fields = []
@@ -174,7 +186,10 @@ class ConfigModel:
         required = []
         for field in cls.__fyrr_fields__:
             schema = _type_schema(field.annotation, f"{cls.__qualname__}.{field.name}")
-            schema.update(field.constraints)
+            item_pattern = field.constraints.get("_item_pattern")
+            schema.update((k, v) for k, v in field.constraints.items() if not k.startswith("_"))
+            if item_pattern is not None:
+                schema["items"]["pattern"] = item_pattern
             if field.required:
                 required.append(field.name)
             elif field.advertised is not None:
@@ -187,6 +202,8 @@ class ConfigModel:
         if required:
             result["required"] = required
         result["additionalProperties"] = False
+        if cls.__fyrr_schema__:
+            result.update(copy.deepcopy(dict(cls.__fyrr_schema__)))
         return result
 
     @classmethod
@@ -304,8 +321,15 @@ def _convert(annotation: Any, value: Any, path: str, constraints: Mapping[str, A
             if high is not None and value > high:
                 raise ConfigError(path, f"must be at most {high}")
         pattern = constraints.get("pattern") if annotation is str else None
-        if pattern is not None and not re.search(pattern, cast(str, value)):
-            raise ConfigError(path, f"does not match the pattern {pattern}")
+        if pattern is not None:
+            if not re.search(pattern, cast(str, value)):
+                raise ConfigError(path, f"does not match the pattern {pattern}")
+            if (
+                pattern.endswith("$")
+                and not pattern.endswith(r"\$")
+                and not re.search(pattern[:-1] + r"\Z", cast(str, value))
+            ):
+                raise ConfigError(path, "unexpected whitespace")
         return float(cast(int | float, value)) if annotation is float else value
     if get_origin(annotation) is Literal:
         options = get_args(annotation)
@@ -321,9 +345,16 @@ def _convert(annotation: Any, value: Any, path: str, constraints: Mapping[str, A
             raise ConfigError(path, f"needs at least {low} entries")
         if high is not None and len(value) > high:
             raise ConfigError(path, f"allows at most {high} entries")
-        return tuple(
-            _convert(item, entry, f"{path}[{index}]", {}) for index, entry in enumerate(value)
+        item_constraints = (
+            {"pattern": constraints["_item_pattern"]} if "_item_pattern" in constraints else {}
         )
+        converted = tuple(
+            _convert(item, entry, f"{path}[{index}]", item_constraints)
+            for index, entry in enumerate(value)
+        )
+        if constraints.get("uniqueItems") and len(set(converted)) != len(converted):
+            raise ConfigError(path, "duplicate entry")
+        return converted
     if isinstance(annotation, type) and issubclass(annotation, ConfigModel):
         return annotation.parse(value, path)
     raise TypeError(f"{path}: unsupported config field type {annotation!r}")

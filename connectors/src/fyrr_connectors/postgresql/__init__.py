@@ -1,11 +1,4 @@
-"""Bundled PostgreSQL provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["PostgreSQL"]
-
-
-def __getattr__(name):
-    if name == "PostgreSQL":
-        from .connector import PostgreSQL
-
-        return PostgreSQL
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

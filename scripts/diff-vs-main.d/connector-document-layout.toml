@@ -179,13 +179,5 @@ stop = "reader"
 snapshot = false
 
 [[expect]]
-match = '^commit [23] \| request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx: (?:3 -> 4|4 -> 3)$'
-why = "The same main binary reads the auxiliary index three or four times on append (#1098)."
-
-[[expect]]
-match = '^(?:commit 2 \| requests by kind GET dataset\.lance: (?:103 -> 104|104 -> 103)|commit 3 \| requests by kind GET dataset\.lance: (?:120 -> 121|121 -> 120))$'
-why = "The append total includes the single variable auxiliary index read (#1098)."
-
-[[expect]]
 match = '^(?:list readable filters|check source freshness) \| answer\.result\.content: (.*\\"queue_wait_ms\\":)\d+,\\"stage_us\\":\{[^}]*\}(.*) -> \1\d+,\\"stage_us\\":\{[^}]*\}\2$'
 why = "The MCP text repeats the per-run timings. Everything around them must match, including source freshness and request counts."

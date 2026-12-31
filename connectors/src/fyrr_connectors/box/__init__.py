@@ -1,11 +1,4 @@
-"""Discover Box settings without importing the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Box"]
-
-
-def __getattr__(name):
-    if name == "Box":
-        from .connector import Box
-
-        return Box
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

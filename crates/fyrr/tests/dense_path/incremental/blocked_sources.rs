@@ -46,7 +46,6 @@ async fn incremental_maintenance_beside_an_unreadable_envelope_publishes_no_wait
         String::from_utf8_lossy(&maintain.stderr)
     );
     assert_eq!(published(taken_sequences(&commit).await), before);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A confirmed envelope that does not parse blocks only its source: another

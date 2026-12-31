@@ -1,11 +1,4 @@
-"""Bundled Discord provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Discord"]
-
-
-def __getattr__(name):
-    if name == "Discord":
-        from .connector import Discord
-
-        return Discord
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

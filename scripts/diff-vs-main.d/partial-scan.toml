@@ -21,7 +21,7 @@ paths = ["/first", "/missing", "/last"]
 [[step]]
 name = "read past the 404"
 run = ["writer", "sync", "site", "--kind", "content"]
-want = { head = 0 }
+want = 0
 snapshot = false
 
 [[step]]
@@ -29,25 +29,3 @@ name = "publish both pages"
 host = "commit"
 run = ["writer", "commit"]
 snapshot_parts = ["rows"]
-
-[[expect]]
-match = '^read past the 404 \| (exit: 1 -> 0|messages\[[0-4]\]: .* -> ("warning: .*"|-))$'
-why = "A missing explicit page no longer fails the sync."
-
-[[expect]]
-match = '^read past the 404 \| report\[0\]: .*"failed": true.* -> .*"failed": false.*"quarantined": 1, .*"upserts": 3,'
-why = "The writer quarantines the missing page in the same batch as the other two."
-required = true
-
-[[expect]]
-match = '^read past the 404 \| (request PUT ok cursors/site-content\.json|requests by kind PUT cursors): 3 -> 4$'
-why = "The successful scan records completion."
-
-[[expect]]
-match = '^publish both pages \| state\.rows\.site/web:/last: - -> \["sha256:'
-why = "The reader also finds the page after the 404."
-required = true
-
-[[expect]]
-match = '^publish both pages \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 17|requests by kind GET dataset\.lance: 51 -> 59)$'
-why = "The commit indexes two documents instead of one."

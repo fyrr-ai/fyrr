@@ -166,13 +166,13 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("connectors/src/fyrr_connectors/notion/*", ("local: notion",)),
     ("connectors/src/fyrr_connectors/slack/*", ("local: slack",)),
 )
-# Changes to the workflow, build action or shard table exercise every row.
+# Changes to the workflow, build action or case ownership exercise every row.
 SOURCES += tuple(
     (path, tuple(dict.fromkeys(row for _, rows in SOURCES for row in rows)))
     for path in (
         ".github/workflows/ci.yml",
         ".github/actions/setup-forge/action.yml",
-        "scripts/ci-shards.json",
+        "scripts/ci-cases.json",
     )
 )
 

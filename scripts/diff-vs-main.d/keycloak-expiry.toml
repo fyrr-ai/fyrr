@@ -16,7 +16,3 @@ host = "commit"
 run = ["writer", "sync", "--directory"]
 keycloak_events = [{ path = "/users/count$", do = "delay", seconds = 3.25 }]
 want = 0
-
-[[expect]]
-match = '^read across expiry \| keycloak\.POST token: 1 -> 2$'
-why = "The service account refreshes once after the first token expires."

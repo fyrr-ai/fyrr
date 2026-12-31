@@ -1,11 +1,4 @@
-"""Public Discourse topics. Discovery loads only the configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Discourse"]
-
-
-def __getattr__(name):
-    if name == "Discourse":
-        from .connector import Discourse
-
-        return Discourse
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

@@ -1,11 +1,4 @@
-"""Bundled Jira provider; configuration discovery does not load its client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Jira"]
-
-
-def __getattr__(name):
-    if name == "Jira":
-        from .connector import Jira
-
-        return Jira
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

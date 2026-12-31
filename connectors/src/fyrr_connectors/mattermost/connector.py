@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 from .. import _http
 from .._snapshot import MAX_KNOWN, Document, Snapshot
-from .._snapshot_http import client
+from .._snapshot_http import bearer_client
 from ..arrow import Delete, Upsert
 from ..connector import ContentBatch, ContentBatcher, ListingBatch
 from ..slack.feeds import WINDOW_GAP_SECONDS
@@ -244,8 +244,7 @@ class Mattermost(Snapshot[Settings, Scope]):
     Scope = Scope
 
     def _client(self):
-        settings = self.context.settings
-        return client(settings.api_endpoint, {"Authorization": f"Bearer {settings.token.reveal()}"})
+        return bearer_client(self.context.settings)
 
     def _unread_reason(self, root: str) -> str | None:
         return (

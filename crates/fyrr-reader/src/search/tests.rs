@@ -3342,42 +3342,57 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
 /// A `contains` of an array attribute matches once per element: two rows of
 /// 300 matching elements give 600 matches. The scan claims for the matches it
 /// may hold, not for the two rows, and still selects both rows.
-#[tokio::test]
-async fn a_contains_of_many_matching_elements_claims_for_each_match() {
+fn tags_match(text: impl Into<String>) -> lance_index::scalar::inverted::query::FtsQuery {
+    use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery, Operator};
+    FtsQuery::Match(
+        MatchQuery::new(text.into())
+            .with_column(Some("tags".into()))
+            .with_operator(Operator::And),
+    )
+}
+
+async fn tags_list_dataset(
+    name: &str,
+    rows: &[Vec<&str>],
+    segments: u64,
+) -> (crate::test_support::TempDir, Dataset) {
     use arrow_array::{ListArray, RecordBatchIterator};
     use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field, Schema};
+    use lance::dataset::{WriteMode, WriteParams};
     use lance::index::DatasetIndexExt;
-    use lance_index::scalar::{
-        InvertedIndexParams,
-        inverted::DocumentGranularity,
-        inverted::query::{FtsQuery, MatchQuery, Operator},
-    };
+    use lance_index::optimize::OptimizeOptions;
+    use lance_index::scalar::{InvertedIndexParams, inverted::DocumentGranularity};
     let item = Arc::new(Field::new("item", DataType::Utf8, false));
     let schema = Arc::new(Schema::new(vec![Field::new(
         "tags",
         DataType::List(item.clone()),
         false,
     )]));
-    let elements = [vec!["alpha"; 300], vec!["alpha beta"; 300]];
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![Arc::new(ListArray::new(
             item,
-            OffsetBuffer::from_lengths(elements.iter().map(Vec::len)),
-            Arc::new(StringArray::from(elements.concat())),
+            OffsetBuffer::from_lengths(rows.iter().map(Vec::len)),
+            Arc::new(StringArray::from(rows.concat())),
             None,
         ))],
     )
     .unwrap();
-    let root = crate::test_support::TempDir::lance_pin("contains-elements");
-    let mut dataset = Dataset::write(
-        RecordBatchIterator::new(vec![Ok(batch)], schema),
-        root.to_str().unwrap(),
-        None,
-    )
-    .await
-    .unwrap();
+    let root = crate::test_support::TempDir::lance_pin(name);
+    let write = async |mode: WriteMode| {
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()),
+            root.to_str().unwrap(),
+            Some(WriteParams {
+                mode,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+    };
+    let mut dataset = write(WriteMode::Create).await;
     dataset
         .create_index(
             &["tags"],
@@ -3390,11 +3405,25 @@ async fn a_contains_of_many_matching_elements_claims_for_each_match() {
         )
         .await
         .unwrap();
-    let query = FtsQuery::Match(
-        MatchQuery::new("alpha".into())
-            .with_column(Some("tags".into()))
-            .with_operator(Operator::And),
-    );
+    for _ in 1..segments {
+        dataset = write(WriteMode::Append).await;
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    (root, dataset)
+}
+
+#[tokio::test]
+async fn a_contains_of_many_matching_elements_claims_for_each_match() {
+    let (_root, dataset) = tags_list_dataset(
+        "contains-elements",
+        &[vec!["alpha"; 300], vec!["alpha beta"; 300]],
+        1,
+    )
+    .await;
+    let query = tags_match("alpha");
     let selected = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 1]));
     // A scan claims 16 MiB and 170 bytes per match it may hold (one term).
     // Room for the 600 matches: bounds of 3, 12, 48, 192 and 768.
@@ -3460,73 +3489,14 @@ async fn contains_scan(
 /// elements each. The claim of each limit covers the heap measured for it.
 #[tokio::test]
 async fn a_contains_claims_for_each_segment_of_its_index() {
-    use arrow_array::{ListArray, RecordBatchIterator};
-    use arrow_buffer::OffsetBuffer;
-    use arrow_schema::{DataType, Field, Schema};
-    use lance::dataset::{WriteMode, WriteParams};
-    use lance::index::DatasetIndexExt;
-    use lance_index::optimize::OptimizeOptions;
-    use lance_index::scalar::{
-        InvertedIndexParams,
-        inverted::DocumentGranularity,
-        inverted::query::{FtsQuery, MatchQuery, Operator},
-    };
     let (segments, rows, elements) = (12u64, 64usize, 1024usize);
-    let item = Arc::new(Field::new("item", DataType::Utf8, false));
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "tags",
-        DataType::List(item.clone()),
-        false,
-    )]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(ListArray::new(
-            item,
-            OffsetBuffer::from_lengths(vec![elements; rows]),
-            Arc::new(StringArray::from(vec!["alpha"; rows * elements])),
-            None,
-        ))],
+    let (_root, dataset) = tags_list_dataset(
+        "contains-segments",
+        &vec![vec!["alpha"; elements]; rows],
+        segments,
     )
-    .unwrap();
-    let root = crate::test_support::TempDir::lance_pin("contains-segments");
-    let write = async |mode: WriteMode| {
-        Dataset::write(
-            RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()),
-            root.to_str().unwrap(),
-            Some(WriteParams {
-                mode,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap()
-    };
-    let mut dataset = write(WriteMode::Create).await;
-    dataset
-        .create_index(
-            &["tags"],
-            IndexType::Inverted,
-            Some("attrfts_tags_idx".into()),
-            &InvertedIndexParams::default()
-                .with_position(false)
-                .document_granularity(DocumentGranularity::ListElement),
-            false,
-        )
-        .await
-        .unwrap();
-    for _ in 1..segments {
-        dataset = write(WriteMode::Append).await;
-        dataset
-            .optimize_indices(&OptimizeOptions::append())
-            .await
-            .unwrap();
-    }
-    let query = FtsQuery::Match(
-        MatchQuery::new("alpha".into())
-            .with_column(Some("tags".into()))
-            .with_operator(Operator::And),
-    );
-    let scan = contains_scan(&dataset, query, true, 1).await;
+    .await;
+    let scan = contains_scan(&dataset, tags_match("alpha"), true, 1).await;
     assert_eq!(
         scan.segments,
         vec![(1, (rows * elements) as u64); usize::try_from(segments).unwrap()]
@@ -3561,73 +3531,14 @@ async fn a_contains_claims_for_each_segment_of_its_index() {
 /// grants, not for 64 times the limit.
 #[tokio::test]
 async fn a_contains_of_many_segments_claims_their_documents() {
-    use arrow_array::{ListArray, RecordBatchIterator};
-    use arrow_buffer::OffsetBuffer;
-    use arrow_schema::{DataType, Field, Schema};
-    use lance::dataset::{WriteMode, WriteParams};
-    use lance::index::DatasetIndexExt;
-    use lance_index::optimize::OptimizeOptions;
-    use lance_index::scalar::{
-        InvertedIndexParams,
-        inverted::DocumentGranularity,
-        inverted::query::{FtsQuery, MatchQuery, Operator},
-    };
     let (segments, rows) = (64u64, 4_688usize);
-    let item = Arc::new(Field::new("item", DataType::Utf8, false));
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "tags",
-        DataType::List(item.clone()),
-        false,
-    )]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(ListArray::new(
-            item,
-            OffsetBuffer::from_lengths(vec![1; rows]),
-            Arc::new(StringArray::from(vec!["alpha"; rows])),
-            None,
-        ))],
+    let (_root, dataset) = tags_list_dataset(
+        "contains-many-segments",
+        &vec![vec!["alpha"]; rows],
+        segments,
     )
-    .unwrap();
-    let root = crate::test_support::TempDir::lance_pin("contains-many-segments");
-    let write = async |mode: WriteMode| {
-        Dataset::write(
-            RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()),
-            root.to_str().unwrap(),
-            Some(WriteParams {
-                mode,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap()
-    };
-    let mut dataset = write(WriteMode::Create).await;
-    dataset
-        .create_index(
-            &["tags"],
-            IndexType::Inverted,
-            Some("attrfts_tags_idx".into()),
-            &InvertedIndexParams::default()
-                .with_position(false)
-                .document_granularity(DocumentGranularity::ListElement),
-            false,
-        )
-        .await
-        .unwrap();
-    for _ in 1..segments {
-        dataset = write(WriteMode::Append).await;
-        dataset
-            .optimize_indices(&OptimizeOptions::append())
-            .await
-            .unwrap();
-    }
-    let query = FtsQuery::Match(
-        MatchQuery::new("alpha".into())
-            .with_column(Some("tags".into()))
-            .with_operator(Operator::And),
-    );
-    let scan = contains_scan(&dataset, query, true, 1).await;
+    .await;
+    let scan = contains_scan(&dataset, tags_match("alpha"), true, 1).await;
     assert_eq!(scan.segments.len(), 64);
     let all = segments * rows as u64;
     let selected = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
@@ -3648,10 +3559,7 @@ async fn a_contains_claims_for_each_term_of_its_query() {
     use arrow_array::RecordBatchIterator;
     use arrow_schema::{DataType, Field, Schema};
     use lance::index::DatasetIndexExt;
-    use lance_index::scalar::{
-        InvertedIndexParams,
-        inverted::query::{FtsQuery, MatchQuery, Operator},
-    };
+    use lance_index::scalar::InvertedIndexParams;
     let rows = 32_768u64;
     let text = (0..128)
         .map(|i| format!("token{i}"))
@@ -3690,11 +3598,7 @@ async fn a_contains_claims_for_each_term_of_its_query() {
         )
         .await
         .unwrap();
-    let query = FtsQuery::Match(
-        MatchQuery::new(text.clone())
-            .with_column(Some("tags".into()))
-            .with_operator(Operator::And),
-    );
+    let query = tags_match(text);
     let selected = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(0..rows));
     let fixed = 16 * 1024 * 1024;
     // Room for one term per match, not for 128.

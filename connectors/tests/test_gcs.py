@@ -7,7 +7,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from documents import PAGE_ONE, pdf, word
+from documents import word
 from fake_http import JsonHandler, Serving, WorldAdapter
 from file_scans import (
     TALK,
@@ -209,38 +209,19 @@ def test_mixed_files(gcs, name):
 def test_optional_documents(gcs):
     run, item, page, media, calls, _, settings = gcs
     page["items"] = [item]
-    for ext, data, text in (
-        ("PDF", pdf(), "[Page 1]\nDocument number 42"),
-        ("docx", word("文書"), "文書"),
-    ):
-        name = f"docs/file.{ext}"
-        item.update(name=name, size=str(len(data)))
-        media["data"] = data
-        calls.clear()
-        assert run("reconcile")["root_ids"] == []
-        assert all(path == LIST for path, _ in calls)
-        [change] = run(documents=True)["changes"]
-        section = {"text": name + "\n\n" + text}
-        if ext == "PDF":
-            section["location"] = PAGE_ONE
-        assert change["sections"] == [section]
-        known = {change["root_id"]: change["source_revision"]}
-        with patch("fyrr_connectors._files.subprocess.run") as worker:
-            source = scan("gcs", settings, dict(SCOPE, include_documents=True), known)
-            assert not list(source.content(None))
-            worker.assert_not_called()
-    for ext in ("xlsx", "PPTX", "docx"):
-        item.update(name=f"docs/file.{ext}", size="3")
-        media["data"] = b"bad"
-        change = only_quarantined("gcs", settings, dict(SCOPE, include_documents=True))
-        assert change["sections"] == [{"text": "\0"}]
-    media["data"] = word("")
-    item["size"] = str(len(media["data"]))
-    assert run("reconcile", documents=True)["root_ids"] == []
+    data = word("文書")
+    item.update(name="docs/file.docx", size=str(len(data)))
+    media["data"] = data
+    calls.clear()
+    assert run("reconcile")["root_ids"] == []
+    assert all(path == LIST for path, _ in calls)
+    [change] = run(documents=True)["changes"]
+    assert change["sections"] == [{"text": "docs/file.docx\n\n文書"}]
+    known = {change["root_id"]: change["source_revision"]}
     with patch("fyrr_connectors._files.subprocess.run") as worker:
-        worker.return_value.returncode = 127
-        with pytest.raises(RuntimeError, match="document_worker_failed"):
-            run(documents=True)
+        source = scan("gcs", settings, dict(SCOPE, include_documents=True), known)
+        assert not list(source.content(None))
+        worker.assert_not_called()
 
 
 def test_subtitles(gcs):

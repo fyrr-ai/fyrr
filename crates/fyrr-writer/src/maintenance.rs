@@ -1421,15 +1421,7 @@ mod purge_tests {
         revoke.previous = None;
         revoke.cursor.start = None;
         revoke.cursor.end = "c1".into();
-        revoke.envelope_id = fyrr_core::envelope::leased_envelope_id(
-            &revoke.namespace,
-            &revoke.source_id,
-            revoke.kind,
-            revoke.sequence,
-            revoke.rejection_generation,
-            revoke.cursor.start.as_deref(),
-            revoke.lease_generation,
-        );
+        revoke.envelope_id = revoke.derived_id();
         if let fyrr_core::envelope::EnvelopePayload::Permissions(payload) = &mut revoke.payload {
             payload.complete_read = true;
             payload.container_grants.clear();
@@ -1547,7 +1539,6 @@ mod purge_tests {
         assert!(apply::state(&batch, 0).unwrap().content_purged);
 
         lease.release().await.unwrap();
-        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -1972,7 +1963,7 @@ mod merge_run_tests {
     #[tokio::test]
     async fn full_run_stays_full_when_due_run_clears_mid_flight() {
         use super::{Due, Run};
-        let (config, root) = crate::lease::tests::created("sticky-full").await;
+        let (config, _root) = crate::lease::tests::created("sticky-full").await;
         let head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         let mut run = Run::default();
         run.note(&Due {
@@ -2002,7 +1993,6 @@ mod merge_run_tests {
             incarnation: "other-incarnation".into(),
         });
         assert!(run.step_only());
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// At the `turn_held` level, an incomplete cleanup phase (`Deadline` or
@@ -2248,6 +2238,5 @@ mod merge_run_tests {
         assert!(finished_manifest.maintenance_completed_at.is_some());
 
         let _ = fresh_lease.release().await;
-        let _ = std::fs::remove_dir_all(root);
     }
 }

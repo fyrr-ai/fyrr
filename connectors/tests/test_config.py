@@ -3,7 +3,7 @@
 import pytest
 from sample_provider import Scope, Settings
 
-from fyrr_connectors import ConfigError, Secret
+from fyrr_connectors import ConfigError, Secret, testkit
 from fyrr_connectors.config import SECRET_MARK
 
 SENTINEL = "SENTINEL-cfg-41d9"
@@ -160,3 +160,134 @@ def test_a_default_factory_with_state_advertises_one_default() -> None:
 
     assert Counted.json_schema() == Counted.json_schema()
     assert Counted.json_schema()["properties"]["include"]["default"] == ["pattern-1"]
+
+
+def test_anchored_patterns_reject_trailing_newlines_and_schema_helpers() -> None:
+    from fyrr_connectors import _profiles
+    from fyrr_connectors._files import SubtreeScope
+    from fyrr_connectors.config import ORIGIN, ConfigModel, secret, setting
+
+    class App(ConfigModel):
+        client_secret: Secret = secret(description="Secret")
+
+    class DemoSettings(_profiles.ProfiledSettings):
+        profiles: list[_profiles.AccessToken] = _profiles.profiles()
+        access_token: Secret | None = secret(description="Token", required=False)
+        app: App | None = setting(description="App", default=None)
+        api_endpoint: str = setting(
+            description="Endpoint", default="https://api.example.test", pattern=ORIGIN
+        )
+
+        def __post_init__(self):
+            _profiles.check_app_auth(self, endpoint_error="use the default endpoint with app")
+
+    class DemoScope(
+        SubtreeScope,
+        schema={"dependentRequired": {"extra": ["folder_id"]}},
+    ):
+        _folder_field = "folder_id"
+        folder_id: str | None = setting(description="Folder", pattern=r"^[a-z]+$", default=None)
+        tags: list[str] | None = setting(
+            description="Tags", unique_items=True, item_pattern=r"^[a-z]+$", default=None
+        )
+        day: str | None = setting(description="Day", fmt="date", default=None)
+        extra: str | None = setting(description="Extra", default=None)
+
+    # $-anchored patterns refuse trailing newlines with "unexpected whitespace".
+    with pytest.raises(ConfigError, match=r"api_endpoint: unexpected whitespace"):
+        DemoSettings.parse(
+            {"access_token": {"env": "TOK"}, "api_endpoint": "https://api.example.test\n"},
+            "settings",
+        )
+    with pytest.raises(ConfigError, match=r"user_id: unexpected whitespace"):
+        DemoSettings.parse(
+            {
+                "access_token": {"env": "TOK"},
+                "profiles": [{"user_id": "alice\n", "access_token": {"env": "A"}}],
+            },
+            "settings",
+        )
+    # ProfiledSettings + check_app_auth validate duplicate user_id, shared secrets, and XOR auth.
+    with pytest.raises(ConfigError, match="duplicate user ID"):
+        DemoSettings.parse(
+            {
+                "access_token": {"env": "TOK"},
+                "profiles": [
+                    {"user_id": "alice", "access_token": {"env": "A"}},
+                    {"user_id": "alice", "access_token": {"env": "B"}},
+                ],
+            }
+        )
+    for bad_profiles in (
+        [{"user_id": "alice", "access_token": {"env": "TOK"}}],
+        [
+            {"user_id": "alice", "access_token": {"env": "A"}},
+            {"user_id": "bob", "access_token": {"env": "A"}},
+        ],
+    ):
+        with pytest.raises(ConfigError, match="dedicated token"):
+            DemoSettings.parse({"access_token": {"env": "TOK"}, "profiles": bad_profiles})
+    with pytest.raises(ConfigError, match="dedicated token"):
+        DemoSettings.parse(
+            {
+                "app": {"client_secret": {"env": "SEC"}},
+                "profiles": [{"user_id": "alice", "access_token": {"env": "SEC"}}],
+            }
+        )
+    for bad_auth in ({}, {"access_token": {"env": "TOK"}, "app": {"client_secret": {"env": "S"}}}):
+        with pytest.raises(ConfigError, match="set exactly one of access_token or app"):
+            DemoSettings.parse(bad_auth)
+    with pytest.raises(ConfigError, match="use the default endpoint with app"):
+        DemoSettings.parse(
+            {"app": {"client_secret": {"env": "S"}}, "api_endpoint": "https://other.test"}
+        )
+
+    # SubtreeScope, unique_items, item_pattern, fmt, and schema extras.
+    schema = DemoScope.json_schema()
+    assert schema["else"] == {"required": ["folder_id"]}
+    assert schema["dependentRequired"] == {"extra": ["folder_id"]}
+    assert schema["properties"]["tags"]["uniqueItems"] is True
+    assert schema["properties"]["tags"]["items"]["pattern"] == r"^[a-z]+$"
+    assert schema["properties"]["day"]["format"] == "date"
+    with pytest.raises(ConfigError, match="required unless include_subfolders is true"):
+        DemoScope.parse({})
+    assert DemoScope.parse({"include_subfolders": True}).folder_id is None
+    with pytest.raises(ConfigError, match="duplicate entry"):
+        DemoScope.parse({"folder_id": "docs", "tags": ["a", "a"]})
+    with pytest.raises(ConfigError, match="unexpected whitespace"):
+        DemoScope.parse({"folder_id": "docs", "tags": ["a\n"]})
+
+
+def test_delegated_snapshot_rejects_shared_runtime_secrets(monkeypatch) -> None:
+    from fyrr_connectors import _delegated, _profiles
+    from fyrr_connectors.config import NoConfig, secret
+    from fyrr_connectors.connector import SourceContext
+
+    class DemoSettings(_profiles.ProfiledSettings):
+        profiles: list[_profiles.Token] = _profiles.profiles()
+        token: Secret = secret(description="Primary token")
+
+    class DemoSource(_delegated.DelegatedSnapshot[DemoSettings, NoConfig]):
+        Settings = DemoSettings
+        Scope = NoConfig
+
+        def documents(self):
+            return iter(())
+
+    monkeypatch.setenv("PRIMARY_TOK", "shared-secret")
+    monkeypatch.setenv("ALICE_TOK", " shared-secret ")
+    ctx = SourceContext(
+        source_id="demo",
+        permissions="sync",
+        readers=(),
+        settings=DemoSettings.parse(
+            {
+                "token": {"env": "PRIMARY_TOK"},
+                "profiles": [{"user_id": "alice", "token": {"env": "ALICE_TOK"}}],
+            }
+        ),
+        scope=NoConfig.parse({}),
+        limits=testkit.DEFAULT_LIMITS,
+    )
+    with pytest.raises(ConfigError, match="dedicated token"):
+        DemoSource(ctx).access()

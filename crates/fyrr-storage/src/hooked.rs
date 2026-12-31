@@ -17,11 +17,21 @@ type Get = dyn Fn(Arc<dyn ObjectStore>, Path, GetOptions) -> BoxFuture<'static, 
 type Put = dyn Fn(Arc<dyn ObjectStore>, Path, PutPayload, PutOptions) -> BoxFuture<'static, Result<PutResult>>
     + Send
     + Sync;
+type PutMultipart = dyn Fn(
+        Arc<dyn ObjectStore>,
+        Path,
+        PutMultipartOptions,
+    ) -> BoxFuture<'static, Result<Box<dyn MultipartUpload>>>
+    + Send
+    + Sync;
 type Delete = dyn Fn(Arc<dyn ObjectStore>, Path) -> BoxFuture<'static, Result<Path>> + Send + Sync;
 type DeleteStream = dyn Fn(Arc<dyn ObjectStore>, BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>>
     + Send
     + Sync;
 type List = dyn Fn(Arc<dyn ObjectStore>, Option<Path>) -> BoxFuture<'static, Result<Vec<ObjectMeta>>>
+    + Send
+    + Sync;
+type ListWithOffset = dyn Fn(Arc<dyn ObjectStore>, Option<Path>, Path) -> BoxStream<'static, Result<ObjectMeta>>
     + Send
     + Sync;
 type ListWithDelimiter = dyn Fn(Arc<dyn ObjectStore>, Option<Path>) -> BoxFuture<'static, Result<ListResult>>
@@ -32,9 +42,11 @@ pub struct Hooked {
     inner: Arc<dyn ObjectStore>,
     get: Option<Box<Get>>,
     put: Option<Box<Put>>,
+    put_multipart: Option<Box<PutMultipart>>,
     delete: Option<Arc<Delete>>,
     delete_stream: Option<Box<DeleteStream>>,
     list: Option<Box<List>>,
+    list_with_offset: Option<Box<ListWithOffset>>,
     list_with_delimiter: Option<Box<ListWithDelimiter>>,
 }
 
@@ -44,9 +56,11 @@ impl Hooked {
             inner,
             get: None,
             put: None,
+            put_multipart: None,
             delete: None,
             delete_stream: None,
             list: None,
+            list_with_offset: None,
             list_with_delimiter: None,
         }
     }
@@ -73,6 +87,19 @@ impl Hooked {
     {
         self.put = Some(Box::new(move |inner, location, payload, options| {
             Box::pin(hook(inner, location, payload, options))
+        }));
+        self
+    }
+    #[must_use]
+    pub fn on_put_multipart<F>(
+        mut self,
+        hook: impl Fn(Arc<dyn ObjectStore>, Path, PutMultipartOptions) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<Box<dyn MultipartUpload>>> + Send + 'static,
+    {
+        self.put_multipart = Some(Box::new(move |inner, location, options| {
+            Box::pin(hook(inner, location, options))
         }));
         self
     }
@@ -117,6 +144,22 @@ impl Hooked {
         F: Future<Output = Result<Vec<ObjectMeta>>> + Send + 'static,
     {
         self.list = Some(Box::new(move |inner, prefix| Box::pin(hook(inner, prefix))));
+        self
+    }
+    /// A `list_with_offset` goes through `hook`.
+    #[must_use]
+    pub fn on_list_with_offset(
+        mut self,
+        hook: impl Fn(
+            Arc<dyn ObjectStore>,
+            Option<Path>,
+            Path,
+        ) -> BoxStream<'static, Result<ObjectMeta>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.list_with_offset = Some(Box::new(hook));
         self
     }
     /// A `list_with_delimiter` goes through `hook`.
@@ -169,7 +212,10 @@ impl ObjectStore for Hooked {
         location: &Path,
         options: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
+        match &self.put_multipart {
+            Some(hook) => hook(self.inner.clone(), location.clone(), options).await,
+            None => self.inner.put_multipart_opts(location, options).await,
+        }
     }
     fn delete_stream(
         &self,
@@ -196,6 +242,16 @@ impl ObjectStore for Hooked {
                 .try_flatten()
                 .boxed(),
             None => self.inner.list(prefix),
+        }
+    }
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, Result<ObjectMeta>> {
+        match &self.list_with_offset {
+            Some(hook) => hook(self.inner.clone(), prefix.cloned(), offset.clone()),
+            None => self.inner.list_with_offset(prefix, offset),
         }
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {

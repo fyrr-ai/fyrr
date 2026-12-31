@@ -4,11 +4,6 @@
 # (`changed_rows_invalid`). The branch rejects it before it reads either file:
 # the same rejection, 8 fewer GETs.
 
-[[expect]]
-match = '^commit of a fragment naming another file \| request(s by kind)? GET '
-why = "main reads the bound file, the named one (not found) and two index pages before it rejects; the branch rejects on the fragment's metadata"
-required = true
-
 [fixture]
 documents = 8
 

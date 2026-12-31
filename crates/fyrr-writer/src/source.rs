@@ -409,7 +409,7 @@ mod tests {
             } else {
                 "purge-race-unconfigured"
             };
-            let (mut config, root) = crate::lease::tests::created(label).await;
+            let (mut config, _root) = crate::lease::tests::created(label).await;
             let source = "docs";
             if configured {
                 let extra = fyrr_core::config::parse(
@@ -534,7 +534,6 @@ mod tests {
                     "{label}: initial cursor must be deleted by purge"
                 );
             }
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -542,7 +541,7 @@ mod tests {
     /// already is retired again as before.
     #[tokio::test]
     async fn a_source_past_the_last_retired_one_is_refused() {
-        let (config, root) = crate::lease::tests::created("retired-limit").await;
+        let (config, _root) = crate::lease::tests::created("retired-limit").await;
         let lease = LeaseGuard::acquire(&config).await.unwrap();
         let (store, namespace) = namespace_store(&config).unwrap();
         let head = lease.head().await.unwrap();
@@ -568,7 +567,6 @@ mod tests {
         );
         assert!(!mark(&config, &lease, "s0", false).await.unwrap());
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// An unreadable envelope is the source's when its chain names it or its

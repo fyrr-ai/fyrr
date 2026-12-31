@@ -9,6 +9,10 @@ use fyrr_core::config::{Config, StorageBackend};
 use object_store::{ObjectStore, path::Path};
 use std::sync::Arc;
 
+fn local_namespace_path(store: &local::LocalStore, namespace: &str) -> Path {
+    store.root().clone().join("namespaces").join(namespace)
+}
+
 /// Persist immutable native files before publishing a contract that names them.
 /// S3 already completes each upload before returning; local Lance rename does
 /// not flush file contents or parent directory entries.
@@ -36,12 +40,7 @@ pub async fn persist_native_files(
     let namespace = config.namespace.name.clone();
     tokio::task::spawn_blocking(move || {
         let store = open_local(&root)?;
-        let dataset = store
-            .root()
-            .clone()
-            .join("namespaces")
-            .join(namespace.as_str())
-            .join("dataset.lance");
+        let dataset = local_namespace_path(&store, &namespace).join("dataset.lance");
         store
             .persist_native(&dataset, &files)
             .map_err(|_| StorageError::StorageUnavailable)
@@ -78,11 +77,7 @@ pub fn observed_durability(config: &Config) -> Result<ObservedDurability, Storag
         return Ok(ObservedDurability(None));
     };
     let store = open_local(&root)?;
-    let namespace = store
-        .root()
-        .clone()
-        .join("namespaces")
-        .join(config.namespace.name.as_str());
+    let namespace = local_namespace_path(&store, &config.namespace.name);
     Ok(ObservedDurability(Some((store, namespace))))
 }
 
@@ -109,11 +104,7 @@ pub fn cleanup_namespace_store(
 ) -> Result<(Arc<dyn ObjectStore>, Path, CleanupDurability), StorageError> {
     if let Some(StorageBackend::Local { root }) = config.storage.backend() {
         let local = open_local(&root)?.cleanup_batch();
-        let root = local
-            .root()
-            .clone()
-            .join("namespaces")
-            .join(config.namespace.name.as_str());
+        let root = local_namespace_path(&local, &config.namespace.name);
         let store: Arc<dyn ObjectStore> = Arc::new(local.clone());
         #[cfg(feature = "test-store")]
         let store = test_store::boundary::wrap(store);
@@ -159,11 +150,7 @@ pub async fn sync_removed(config: &Config, file: &str) -> object_store::Result<(
                     store: "fyrr namespace",
                     source: "the local storage root did not open".into(),
                 })?;
-            let path = store
-                .root()
-                .clone()
-                .join("namespaces")
-                .join(config.namespace.name.as_str());
+            let path = local_namespace_path(&store, &config.namespace.name);
             store
                 .sync_absent(file.split('/').fold(path, Path::join))
                 .await
@@ -184,11 +171,7 @@ pub async fn settle_directories(config: &Config) -> object_store::Result<()> {
                     store: "fyrr namespace",
                     source: "the local storage root did not open".into(),
                 })?;
-            let path = store
-                .root()
-                .clone()
-                .join("namespaces")
-                .join(config.namespace.name.as_str());
+            let path = local_namespace_path(&store, &config.namespace.name);
             store.settle_directories(path).await
         }
         _ => Ok(()),
@@ -211,11 +194,7 @@ pub async fn delete_if_match(
     match config.storage.backend() {
         Some(StorageBackend::Local { root }) => {
             let store = local::LocalStore::open(&root).map_err(|_| failure())?;
-            let path = store
-                .root()
-                .clone()
-                .join("namespaces")
-                .join(config.namespace.name.as_str());
+            let path = local_namespace_path(&store, &config.namespace.name);
             let path = file.split('/').fold(path, Path::join);
             let deletion = diagnostics::observe(
                 "DELETE_CONDITIONAL",

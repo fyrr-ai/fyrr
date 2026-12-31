@@ -1,11 +1,4 @@
-"""Bundled GitBook provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["GitBook"]
-
-
-def __getattr__(name):
-    if name == "GitBook":
-        from .connector import GitBook
-
-        return GitBook
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

@@ -1,7 +1,7 @@
 """One Azure DevOps project and one explicit resource selection."""
 
 from .._graph import App
-from .._profiles import Principal, profiles
+from .._profiles import Principal, check_app_auth, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 _ORIGIN = "https://dev.azure.com"
@@ -25,22 +25,11 @@ class Settings(ConfigModel):
     app: App | None = setting(description="Microsoft Entra app registration", default=None)
 
     def __post_init__(self):
-        if (self.personal_access_token is None) == (self.app is None):
-            raise ConfigError("settings", "set exactly one of personal_access_token or app")
-        if self.app and self.api_endpoint != _ORIGIN:
-            raise ConfigError(
-                "settings.api_endpoint", "use the default Azure DevOps endpoint with app"
-            )
-        if self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
-        if any(p.user_id != p.user_id.strip() for p in self.profiles):
-            raise ConfigError("settings.profiles.user_id", "unexpected whitespace")
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        content = self.app.client_secret if self.app else self.personal_access_token
-        tokens = [content, *(p.personal_access_token for p in self.profiles)]
-        if len(set(tokens)) != len(tokens):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
+        check_app_auth(
+            self,
+            "personal_access_token",
+            endpoint_error="use the default Azure DevOps endpoint with app",
+        )
 
 
 class Scope(ConfigModel):
@@ -64,10 +53,8 @@ class Scope(ConfigModel):
     )
 
     def __post_init__(self):
-        for name in ("organization", "project", "wiki_id", "repository_id"):
-            value = getattr(self, name)
-            if value and value != value.strip():
-                raise ConfigError(f"scope.{name}", "unexpected whitespace")
+        if self.project != self.project.strip():
+            raise ConfigError("scope.project", "unexpected whitespace")
         if self.work_item_ids is not None:
             ids = self.work_item_ids
             if (

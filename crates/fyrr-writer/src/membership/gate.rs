@@ -451,15 +451,7 @@ mod tests {
             envelope.sequence = (second + at as i64) as u64;
             envelope.created_at += chrono::Duration::seconds(second + at as i64);
             envelope.cursor.start = start.map(str::to_owned);
-            envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
-                &envelope.namespace,
-                source,
-                envelope.kind,
-                envelope.sequence,
-                envelope.rejection_generation,
-                start,
-                envelope.lease_generation,
-            );
+            envelope.envelope_id = envelope.derived_id();
             envelope.previous = read.last().map(|e| e.envelope_id.clone());
             envelope.payload = EnvelopePayload::Permissions(PermissionsPayload {
                 complete_read: grants.is_none(),

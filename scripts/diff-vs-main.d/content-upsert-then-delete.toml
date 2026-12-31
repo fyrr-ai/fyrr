@@ -5,14 +5,6 @@
 
 storage = ["local"]
 
-[[expect]]
-match = '^commit the (read|permissions) \| '
-why = "the delete the source sent last is published and `a` is gone; main refuses it (`revision_conflict`) and keeps serving r2"
-
-[[expect]]
-match = '^permissions read again \| request (GET|HEAD) ok (dataset\.lance/_versions/\d+\.manifest|policy/\d+-\{hex\}\.json): '
-why = "the same reads of the head's manifest and policy, under the numbers the publications above leave"
-
 [fixture]
 documents = 8
 # A provider that declares it states no revision order: the read's last change wins.
@@ -53,7 +45,3 @@ snapshot = false
 name = "commit the permissions"
 host = "commit"
 run = ["writer", "commit"]
-
-[[expect]]
-match = '^(commit a \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit a \| requests by kind GET dataset\.lance: 90 -> 89)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

@@ -1,11 +1,4 @@
-"""Bundled Gmail provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Gmail"]
-
-
-def __getattr__(name):
-    if name == "Gmail":
-        from .connector import Gmail
-
-        return Gmail
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

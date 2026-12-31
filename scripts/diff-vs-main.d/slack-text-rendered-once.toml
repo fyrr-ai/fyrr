@@ -25,14 +25,6 @@ api_endpoint = "{endpoint}"
 include = ["*"]
 """
 
-[[expect]]
-match = '^commit the listing \| state\.rows\.slack/slack:T001:C001:window:1767225601000000: '
-why = "the window holding typed entities and a typed mention is indexed as typed, after the listing too"
-
-[[expect]]
-match = '^(first|second) sync \| report\[0\]: '
-why = "the window's text is longer as typed than rendered twice (text bytes)"
-
 [[step]]
 name = "a window of typed entities, a plain window"
 snapshot = false
@@ -85,7 +77,3 @@ host = "commit"
 run = ["writer", "commit"]
 # The reader warms the index in the background: its reads depend on timing.
 ignore_requests = ['auxiliary\.idx$']
-
-[[expect]]
-match = '^(commit the first sync \| request GET ok dataset\.lance/data/\{hex\}\.lance: 20 -> 19|commit the first sync \| requests by kind GET dataset\.lance: 64 -> 63|commit the second sync \| request GET ok dataset\.lance/data/\{hex\}\.lance: 24 -> 23|commit the second sync \| requests by kind GET dataset\.lance: 75 -> 74)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

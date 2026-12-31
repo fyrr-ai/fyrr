@@ -1,11 +1,4 @@
-"""Bundled Outlook Calendar provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["OutlookCalendar"]
-
-
-def __getattr__(name):
-    if name == "OutlookCalendar":
-        from .connector import OutlookCalendar
-
-        return OutlookCalendar
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

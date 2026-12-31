@@ -1,11 +1,4 @@
-"""Bundled Snowflake provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Snowflake"]
-
-
-def __getattr__(name):
-    if name == "Snowflake":
-        from .connector import Snowflake
-
-        return Snowflake
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

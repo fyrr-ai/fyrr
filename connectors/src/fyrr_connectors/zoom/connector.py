@@ -15,8 +15,8 @@ from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
 from .._http import MAX_ENTRIES, MAX_RESPONSE, entries
 from .._item_scan import ItemError, ItemScan
 from .._profiles import Principal
-from .._snapshot import MAX_KNOWN, Document
-from .._snapshot_http import OAuthToken, client
+from .._snapshot import Document
+from .._snapshot_http import OAuthToken, client, parse_iso_utc
 from ..arrow import Upsert
 from ..connector import ListingBatch, SourceContext
 from . import config
@@ -179,13 +179,7 @@ def _documents(
     client, scan: "Zoom", meeting: dict, part: str, first: str, last: str
 ) -> Iterator[Document]:
     error = ValueError("zoom_meeting_invalid")
-    try:
-        start = datetime.fromisoformat(meeting["start_time"])
-        if start.tzinfo is None:
-            raise error
-        start = start.astimezone(UTC)
-    except (ValueError, KeyError, TypeError, OverflowError):
-        raise error from None
+    start = parse_iso_utc(meeting.get("start_time"), error="zoom_meeting_invalid")
     topic, uuid = meeting.get("topic"), meeting["uuid"]
     valid_topic = isinstance(topic, str) and bool(topic.strip()) and "\0" not in topic
     files = entries(meeting.get("recording_files"), error)
@@ -349,17 +343,8 @@ class Zoom(
             (v for v in ("forbidden", "not_found", "transient_failure") if v in reasons), None
         )
 
-    def _confirm_roots(self, known: dict[str, str], missing: set[str]) -> set[str]:
-        self._known = known
-        return super()._confirm_roots(known, missing)
-
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
-        roots = self._roots({}) | self._roots({})
-        if self._unread_parts:
-            self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
-            roots.update(root for root in self._known if self._unread_reason(root))
-        complete = not self._unread_parts or self.context.next_revisions is not None
-        yield from self.listing_batches(cursor, sorted(roots), lambda: complete)
+        yield from self._partial_listing(cursor)
 
     def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
         if self._legacy:

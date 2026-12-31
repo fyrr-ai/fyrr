@@ -33,18 +33,6 @@ listen = "127.0.0.1:{port2}"
 public_url = "http://127.0.0.1:{port2}/mcp"
 """
 
-[[expect]]
-match = '^stop the reader \| messages\[1\]: "authorization_cache subjects=1 estimated_private_bytes=890 accounted_bytes=2534 capacity_subjects=1024 capacity_bytes=134217728" -> "reader_refresh status=ready content_sequence=2"$'
-why = "Every dense query here has a narrow filter. The grant keeps its mask without a second cache insertion for partition maps."
-
-[[expect]]
-match = '^stop the reader \| messages\[2\]: "reader_refresh status=ready content_sequence=2" -> -$'
-why = "The same refresh is now the preceding message."
-
-[[expect]]
-match = '^write-only key: empty group \| (answer\.error: "body_invalid" -> "forbidden"|status: 400 -> 403)$'
-why = "A key without `admin` is refused a filter write before the filter is read, whatever it holds: main read it first and refused one that is no filter as body_invalid."
-
 [[step]]
 name = "publish the keys"
 run = ["writer", "keys"]
@@ -174,7 +162,3 @@ name = "stop the writer"
 stop = "writer"
 requests = false
 snapshot_parts = ["settings", "rows", "history"]
-
-[[expect]]
-match = '^(seed|nested row reference) \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 3 -> 2$'
-why = "The committer already read the same policy generation under this lease."

@@ -683,8 +683,7 @@ async fn incremental_local_files_follow_their_configured_roots_on_storage() {
     let configure = |current: &mut String, paths: &[&Path]| {
         let next = roots_source(paths, "");
         for config in [&worker, &commit] {
-            let text = std::fs::read_to_string(config).unwrap();
-            std::fs::write(config, text.replace_exactly(current.as_str(), &next, 1)).unwrap();
+            crate::dense_path::patch_file(config, &[(current.as_str(), &next)]);
         }
         *current = next;
     };
@@ -808,8 +807,7 @@ async fn incremental_local_files_need_room_to_change_their_paths_at_the_row_limi
     let after = roots_source(&[&a, &empty], limited);
     let swap = |from: &str, to: &str| {
         for config in [&worker, &commit] {
-            let text = std::fs::read_to_string(config).unwrap();
-            std::fs::write(config, text.replace_exactly(from, to, 1)).unwrap();
+            crate::dense_path::patch_file(config, &[(from, to)]);
         }
     };
     swap(&before, &after);

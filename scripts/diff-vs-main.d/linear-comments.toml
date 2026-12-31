@@ -34,16 +34,8 @@ api_key = { env = "FYRR_LINEAR_READER" }
 [[step]]
 name = "check the team before sync"
 run = ["writer", "check", "linear"]
-want = { head = 0 }
+want = 0
 snapshot = false
-
-[[expect]]
-match = '^check the team before sync \| (exit: 2 -> 0|report: \[\] -> -|report\[0\]: - -> "Credential accepted\. Scope: 1 team\.")$'
-why = "The new command succeeds and reports the matching team."
-
-[[expect]]
-match = '^check the team before sync \| messages\[\d+\]: .* -> (-|"warning: sources\[\d+\]\.permissions: fixed connection: .*")$'
-why = "Configuration warnings replace the old command usage on stderr."
 
 [[step]]
 name = "read both issues"
@@ -61,14 +53,6 @@ want = 0
 name = "rescan unchanged issues"
 run = ["writer", "sync", "linear", "--kind", "content", "--kind", "reconcile"]
 want = 0
-
-[[expect]]
-match = '^read both issues \| report\[0\]: .*"sections": 2, "text_bytes": 43, "upserts": 2.* -> .*"sections": 2, "text_bytes": 216, "upserts": 2'
-why = "The comment and reply add 173 bytes to the first issue."
-
-[[expect]]
-match = '^(publish both issues|rescan unchanged issues) \| state\.rows\.linear/linear:issue:33333333-3333-4333-8333-333333333333: \["sha256:.* -> \["sha256:'
-why = "Only the issue with comments has a new revision and text."
 
 [[step]]
 name = "verify the discussion with a reader key"

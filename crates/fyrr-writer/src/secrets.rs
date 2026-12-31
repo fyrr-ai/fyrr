@@ -151,15 +151,8 @@ fn open_validated(
         .map_err(|_| WriterError::EncryptedInputInvalid)?
         .try_into()
         .map_err(|_| WriterError::EncryptedInputInvalid)?;
-    // A validated ciphertext has an even number of lowercase hex digits.
-    // Decode without checking the alphabet again for each pair.
-    let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
-    let (pairs, _) = envelope.ciphertext.as_bytes().as_chunks::<2>();
     let mut bytes = SecretBytes(
-        pairs
-            .iter()
-            .map(|&[hi, lo]| digit(hi) << 4 | digit(lo))
-            .collect::<Vec<_>>(),
+        hex::decode(&envelope.ciphertext).map_err(|_| WriterError::EncryptedInputInvalid)?,
     );
     let plaintext = key
         .open_in_place(

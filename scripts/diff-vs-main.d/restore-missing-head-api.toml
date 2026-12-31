@@ -1,10 +1,6 @@
 # Opus's probe on #905 (c79a6063): in a write API namespace, an acknowledged delete whose
 # publication manifest goes; then `writer restore --missing-head` and a commit.
 
-[[expect]]
-match = '^(restore missing head|verify after restore|commit after restore|verify after commit) \| '
-why = "main has no `--missing-head` and stays stuck; here the head's version, the acknowledged delete included, is published again, and nothing comes back"
-
 [fixture]
 sources = false
 env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
@@ -91,7 +87,3 @@ snapshot = false
 name = "verify after commit"
 host = "commit"
 run = ["writer", "verify"]
-
-[[expect]]
-match = '^(seed \| request GET ok dataset\.lance/data/\{hex\}\.lance: 19 -> 13|seed \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|seed \| requests by kind GET dataset\.lance: 80 -> 74|seed \| requests by kind PUT dataset\.lance: 64 -> 63)$'
-why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

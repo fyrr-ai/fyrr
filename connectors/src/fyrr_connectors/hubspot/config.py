@@ -3,15 +3,12 @@
 import re
 from typing import Literal
 
-from .._profiles import Principal, profiles
+from .._profiles import AccessToken as Profile
+from .._profiles import check_profiles, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 _PROPERTIES = "Internal property names in display order, title first"
 POSITIVE_ID = re.compile(r"[1-9][0-9]{0,19}")
-
-
-class Profile(Principal):
-    access_token: Secret = secret(description="User-level OAuth token for this HubSpot user")
 
 
 class Settings(ConfigModel):
@@ -26,11 +23,7 @@ class Settings(ConfigModel):
     def __post_init__(self):
         if any(not POSITIVE_ID.fullmatch(p.user_id) for p in self.profiles):
             raise ConfigError("settings.profiles", "expected a numeric HubSpot user ID")
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        references = {self.access_token, *(p.access_token for p in self.profiles)}
-        if len(references) != 1 + len(self.profiles):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
+        check_profiles(self)
 
 
 def _check_properties(names: list[str], path: str) -> None:
@@ -48,7 +41,17 @@ class Object(ConfigModel):
         _check_properties(self.properties, "scope.objects.properties")
 
 
-class Scope(ConfigModel):
+class Scope(
+    ConfigModel,
+    schema={
+        "oneOf": [{"required": ["objects"]}, {"required": ["record_ids"]}],
+        "dependentRequired": {
+            "object_type": ["record_ids"],
+            "properties": ["record_ids"],
+            "record_ids": ["object_type", "properties"],
+        },
+    },
+):
     objects: list[Object] | None = setting(
         description="Read all records of each selected type", default=None, min_items=1, max_items=4
     )
@@ -61,21 +64,6 @@ class Scope(ConfigModel):
     properties: list[str] | None = setting(
         description=_PROPERTIES, default=None, min_items=1, max_items=64
     )
-
-    @classmethod
-    def json_schema(cls) -> dict:
-        return {
-            **super().json_schema(),
-            "oneOf": [
-                {"required": ["objects"]},
-                {"required": ["record_ids"]},
-            ],
-            "dependentRequired": {
-                "object_type": ["record_ids"],
-                "properties": ["record_ids"],
-                "record_ids": ["object_type", "properties"],
-            },
-        }
 
     def __post_init__(self):
         if self.objects:

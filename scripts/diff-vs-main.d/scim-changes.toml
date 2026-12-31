@@ -163,32 +163,3 @@ name = "stop the service"
 stop = "writer"
 # Only main refused the second deletion. Compare all other diagnostics.
 ignore_messages = ['^writer_busy holder=', '^writer_service event=scim_failed status=503 code=committer_busy resource=users$']
-
-[[expect]]
-match = '^delete a user while the lease is held \| status: 503 -> 204$'
-required = true
-why = "The deletion waits for the group change and succeeds without a retry."
-
-[[expect]]
-match = '^delete a user while the lease is held \| answer(?:: - -> ""|\.detail: "Request could not be applied" -> -|\.schemas: \["urn:ietf:params:scim:api:messages:2.0:Error"\] -> -|\.status: "503" -> -)$'
-why = "A successful DELETE has an empty body."
-
-[[expect]]
-match = '^delete a group without If-Match \| request ((GET ok (directory/(state-)?11|identity/8)|PUT ok (directory/(state-)?12|identity/9))-\{hex\}\.json: 0 -> 1|GET ok members/incremental-1-\{hex\}\.json: 1 -> 2)$'
-why = "The second deletion reads the first deletion's snapshot, state and identity and the current source members once, then publishes once."
-
-[[expect]]
-match = '^delete a group without If-Match \| requests by kind ((GET|PUT) directory: 2 -> 4|GET identity: 0 -> 1|GET members: 1 -> 2|PUT identity: 1 -> 2)$'
-why = "Two deletions publish in this interval. Each writes one snapshot, one state and one identity."
-
-[[expect]]
-match = '^(delete a user while the lease is held|stop the service) \| state\.objects: (.*"directory/11-\{hex\}\.json")(.*"directory/state-11-\{hex\}\.json")(.*"identity/8-\{hex\}\.json")(.*) -> \2, "directory/12-\{hex\}\.json"\3, "directory/state-12-\{hex\}\.json"\4, "identity/9-\{hex\}\.json"\5$'
-why = "Only the second deletion's three objects are added."
-
-[[expect]]
-match = '^(delete a user while the lease is held|stop the service) \| state\.status\.directory\.(identity_generation: 8 -> 9|principals: 3 -> 2|tokens: 7 -> 6)$'
-why = "One more generation removes the second user and their token."
-
-[[expect]]
-match = '^the waiting deletion did not restore the group \| request GET ok ((directory/(state-)?11|identity/8)-\{hex\}\.json: 1 -> 0|(directory/(state-)?12|identity/9)-\{hex\}\.json: 0 -> 1)$'
-why = "The group is still absent when read through the new generation."

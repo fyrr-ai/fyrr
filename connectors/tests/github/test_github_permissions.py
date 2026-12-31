@@ -374,7 +374,8 @@ def test_permission_and_member_contract_goldens(github, index, monkeypatch):
     from pathlib import Path
 
     from fyrr_connectors import testkit
-    from fyrr_connectors.github import GitHub, connector
+    from fyrr_connectors.github import connector
+    from fyrr_connectors.github.connector import GitHub
     from fyrr_connectors.provider import provider_info
 
     monkeypatch.setattr(connector.time, "time_ns", lambda: 123)

@@ -3,14 +3,13 @@
 import re
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import datetime
 
 from .. import _snapshot
 from .._delegated import DelegatedSnapshot
 from .._http import entries
 from .._profiles import Principal
-from .._snapshot import MAX_KNOWN, Document, Grant
-from .._snapshot_http import client
+from .._snapshot import Document, Grant
+from .._snapshot_http import bearer_client, parse_iso_utc
 from ..connector import ContentBatcher, ListingBatch
 from ..validate import MAX_ID_BYTES, MAX_URI_BYTES, check_text
 from .config import GID, Scope, Settings
@@ -35,12 +34,7 @@ def _task(item, project: str, workspace: str | None) -> Document:
             pass
         case _:
             raise ValueError("asana_task_invalid")
-    try:
-        updated = datetime.fromisoformat(modified)
-    except ValueError:
-        raise ValueError("asana_timestamp_invalid") from None
-    if updated.tzinfo is None:
-        raise ValueError("asana_timestamp_invalid")
+    updated = parse_iso_utc(modified, error="asana_timestamp_invalid")
     return Document(
         root_id=f"asana:task:{gid}",
         source_type="asana-task",
@@ -111,8 +105,7 @@ class Asana(DelegatedSnapshot[Settings, Scope]):
     _unverified: set[str] | None = None
 
     def _client(self):
-        settings = self.context.settings
-        return client(settings.api_endpoint, {"Authorization": f"Bearer {settings.token.reveal()}"})
+        return bearer_client(self.context.settings)
 
     def _projects(self, api) -> list[str]:
         scope = self.context.scope
@@ -323,9 +316,6 @@ class Asana(DelegatedSnapshot[Settings, Scope]):
         if self.context.scope.project_gid:
             yield from super().listing(cursor)
             return
-        roots = self._roots({}) | self._roots({})
-        if self._unread_parts:
-            known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
-            roots.update(self._retain(known.keys() - roots))
-        complete = not self._unread_parts or self.context.next_revisions is not None
-        yield from self.listing_batches(cursor, sorted(roots), lambda: complete)
+        yield from self._partial_listing(
+            cursor, lambda known, roots: self._retain(known.keys() - roots)
+        )

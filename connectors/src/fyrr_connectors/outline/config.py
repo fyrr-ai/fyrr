@@ -14,12 +14,14 @@ class Settings(ConfigModel):
         "for sync"
     )
 
-    def __post_init__(self):
-        if self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
 
-
-class Scope(ConfigModel):
+class Scope(
+    ConfigModel,
+    schema={
+        "oneOf": [{"required": ["collection_id"]}, {"required": ["collections"]}],
+        "dependentRequired": {"exclude": ["collections"]},
+    },
+):
     collection_id: str | None = setting(
         description="One Outline collection UUID", pattern=UUID, default=None
     )
@@ -27,14 +29,6 @@ class Scope(ConfigModel):
         description="Collection UUIDs or * for all eligible collections", default=None, min_items=1
     )
     exclude: tuple[str, ...] | None = setting(description="Collection UUIDs to omit", default=None)
-
-    @classmethod
-    def json_schema(cls) -> dict:
-        return {
-            **super().json_schema(),
-            "oneOf": [{"required": ["collection_id"]}, {"required": ["collections"]}],
-            "dependentRequired": {"exclude": ["collections"]},
-        }
 
     def __post_init__(self):
         if (self.collection_id is None) == (self.collections is None):

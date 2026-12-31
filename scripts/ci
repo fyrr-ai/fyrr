@@ -278,7 +278,7 @@ cases_start() {
     fi
     selected_rows=("$CASE_ROW")
   else
-    # A shard (`<title> k/n`, scripts/ci-shards.json) runs when its own step
+    # A shard (`<title> k/n`, hash-sharded from scripts/ci-cases.json) runs when its own step
     # or its row's title is selected.
     while IFS=$'\t' read -r row count group; do
       name="$(row_name "$row")"

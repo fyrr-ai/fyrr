@@ -1,11 +1,4 @@
-"""Public RSS and Atom feeds. Discovery loads only the configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["RSS"]
-
-
-def __getattr__(name):
-    if name == "RSS":
-        from .connector import RSS
-
-        return RSS
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

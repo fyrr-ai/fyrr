@@ -20,14 +20,6 @@ listen = "127.0.0.1:{port}"
 public_url = "http://127.0.0.1:{port}/mcp"
 """
 
-[[expect]]
-match = '^(start before the first commit|readyz before the first commit|query before the first commit|readyz after the first commit|query through the waiting reader|stop the waiting reader) \| '
-why = "main exits before the first publication; the branch waits for it, answers 503 publication_unavailable meanwhile, then serves (#926)"
-
-[[expect]]
-match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=687 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=679 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=791 accounted_bytes=2296 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=783 accounted_bytes=2296 capacity_subjects=1024 capacity_bytes=134217728")$'
-why = "A complete admission stores its row count as u64, saving 8 bytes per cached subject. The reservation is unchanged."
-
 [[step]]
 name = "initial"
 input = { epoch = 1, content = [[
@@ -110,19 +102,3 @@ snapshot = false
 name = "stop the reader"
 stop = "reader"
 snapshot = false
-
-[[expect]]
-match = '^commit \| (?:state\.(?:head\.content|status)\.lance_version: 20 -> 10|state\.history: \["#1 v20( [^"]*")\] -> \["#1 v10\1\]|report\[0\]: (?P<ids>\{"envelope_ids": \[.*\], "lance_version": )20(?P<pub>, "publication_id": "pub-\{hex\}"\}) -> (?P=ids)10(?P=pub))$'
-why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
-
-[[expect]]
-match = '^commit \| request (?:(?:GET|HEAD|PUT) ok|HEAD not_found) dataset\.lance/_(?:versions/\d+\.manifest|transactions/\d+-\{uuid\}\.txn): \d+ -> \d+$'
-why = "Only the version in the object key moves. The per-method totals are checked separately."
-
-[[expect]]
-match = '^commit \| request (?:(?:GET|PUT) ok dataset\.lance/_versions/latest_version_hint\.json: 20 -> 10|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 39 -> 19)$'
-why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."
-
-[[expect]]
-match = '^commit \| requests by kind (?:GET dataset\.lance: 183 -> 143|HEAD dataset\.lance: 99 -> 50|PUT dataset\.lance: 91 -> 61)$'
-why = "A first connector publication uses two built-in index commits instead of twelve. Later versions move back by ten."

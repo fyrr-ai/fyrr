@@ -79,11 +79,3 @@ name = "stop the writer"
 stop = "writer"
 requests = false
 snapshot_parts = ["settings", "rows"]
-
-[[expect]]
-match = '^patch all \| request GET ok dataset\.lance/data/\{hex\}\.lance: (18|15) -> 14$'
-why = "Reading 33 patched rows together saves four local data reads or one S3 read."
-
-[[expect]]
-match = '^patch all \| requests by kind GET dataset\.lance: (54 -> 50|44 -> 43)$'
-why = "The GET total falls by the same number of data reads."

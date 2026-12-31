@@ -1,11 +1,4 @@
-"""Confluence Cloud configuration discovery does not load the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Confluence"]
-
-
-def __getattr__(name):
-    if name == "Confluence":
-        from .connector import Confluence
-
-        return Confluence
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

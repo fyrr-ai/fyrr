@@ -3,14 +3,6 @@
 
 storage = ["local"]
 
-[[expect]]
-match = '^(restore crashed after its manifest|restore again|writer status after) \| '
-why = "main has no `--missing-head` and stays stuck; here the first restore dies after its manifest write, writes no version, and the second publishes the head's version"
-
-[[expect]]
-match = '^restore crashed after its manifest \| events\[0\]: - -> '
-why = "main refuses the flag before any request, so the crash never fires there"
-
 [fixture]
 documents = 8
 publish = true
@@ -51,7 +43,3 @@ snapshot = false
 name = "writer status after"
 host = "commit"
 run = ["writer", "status"]
-
-[[expect]]
-match = '^(commit whose manifest goes \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit whose manifest goes \| requests by kind GET dataset\.lance: 65 -> 64)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
