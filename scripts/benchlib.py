@@ -14,10 +14,19 @@ import time
 from pathlib import Path
 
 
+def free_addresses(count):
+    """Keep the loopback ports bound until all addresses have been chosen."""
+    with contextlib.ExitStack() as stack:
+        addresses = []
+        for _ in range(count):
+            probe = stack.enter_context(socket.socket())
+            probe.bind(("127.0.0.1", 0))
+            addresses.append(f"127.0.0.1:{probe.getsockname()[1]}")
+        return addresses
+
+
 def free_address():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return f"127.0.0.1:{probe.getsockname()[1]}"
+    return free_addresses(1)[0]
 
 
 def percentile(ordered, fraction):

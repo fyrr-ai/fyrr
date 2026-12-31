@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from benchlib import Server, free_address
+from benchlib import Server, free_addresses
 
 ROOT = Path(__file__).resolve().parent.parent
 PATH = "/v1/namespaces/eval/"
@@ -159,7 +159,7 @@ def serve(base, env, role, address):
 
 
 def configure(binary, work, *, accounts=None):
-    writer, reader = free_address(), free_address()
+    writer, reader = free_addresses(2)
     env = dict(
         os.environ,
         VIRTUAL_ENV=str(ROOT / "connectors/.venv"),

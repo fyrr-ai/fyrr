@@ -122,7 +122,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python3 -I omits it
-from benchlib import Server, free_address, machine, percentile, storage_counters
+from benchlib import Server, free_addresses, machine, percentile, storage_counters
 
 CLUSTERS = 1000
 SPREAD = 1.0  # noise around a cluster centre, against centres of unit spread
@@ -488,13 +488,11 @@ class Run:
         self.env = dict(os.environ, VIRTUAL_ENV=str(ROOT / "connectors/.venv"))
         for name, value in secrets_["env"].items():
             self.env[name] = value
-        self.writer_address = free_address()
-        self.reader_address = free_address()
-        self.metrics_address = free_address()
         self.children = []  # every process started and not yet reaped
         self.provider = None
         if args.provider_delay is not None:
             self.provider = Provider(args.provider_delay / 1000, secrets_["dimensions"])
+        self.writer_address, self.reader_address, self.metrics_address = free_addresses(3)
 
     def base(self, memory_max_bytes):
         config = write_config(

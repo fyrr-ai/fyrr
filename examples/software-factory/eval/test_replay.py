@@ -1,19 +1,45 @@
 """Integration and integrity checks for the paired replay."""
 
+import errno
 import json
 import os
+import socket
+import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 import replay
 
 
 class ReplayTest(unittest.TestCase):
-    def test_pairs(self):
+    def setUp(self):
         default = replay.HERE.parents[2] / "target/ci-build/full/fyrr"
-        binary = Path(os.environ.get("FYRR_EVAL_BINARY", default))
-        result = replay.replay(binary.resolve(), 711)
+        self.binary = Path(os.environ.get("FYRR_EVAL_BINARY", default)).resolve()
+
+    def test_listener_addresses(self):
+        first = None
+
+        class ReusePort(socket.socket):
+            def bind(self, address):
+                nonlocal first
+                # Prefer the first ephemeral port as soon as it is released.
+                if first is not None:
+                    try:
+                        return super().bind(first)
+                    except OSError as error:
+                        if error.errno != errno.EADDRINUSE:
+                            raise
+                super().bind(address)
+                first = self.getsockname()
+
+        with tempfile.TemporaryDirectory() as work, patch("socket.socket", ReusePort):
+            _, _, writer, reader = replay.fixture["configure"](self.binary, Path(work))
+        self.assertNotEqual(writer, reader)
+
+    def test_pairs(self):
+        result = replay.replay(self.binary, 711)
         rows = result["sessions"]
         self.assertEqual(len(rows), 70)
         for arm, totals in result["arms"].items():
@@ -39,7 +65,7 @@ class ReplayTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid acceptance"):
             replay.validate(timeout)
 
-        supplement = replay.replay(binary.resolve(), 711, native_handoff=True)
+        supplement = replay.replay(self.binary, 711, native_handoff=True)
         self.assertEqual(len(supplement["sessions"]), 42)
         self.assertEqual(set(supplement["paired_acceptance_95"]), {"N+E vs N", "S+E vs N+E"})
         self.assertEqual(supplement["arms"]["N"], result["arms"]["N"])

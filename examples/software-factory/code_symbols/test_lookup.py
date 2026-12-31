@@ -16,12 +16,12 @@ from lookup import BUDGET, attributes, documents, encode, lookup
 
 ROOT = Path(__file__).resolve().parents[3]
 ev = runpy.run_path(str(ROOT / "scripts/eval-retrieval"))
-from benchlib import Diagnostics, free_address  # noqa: E402
+from benchlib import Diagnostics, free_addresses  # noqa: E402
 
 
 def configure(work, readers=("ann", "ben"), source=""):
     work.mkdir()
-    writer, reader = free_address(), free_address()
+    writer, reader = free_addresses(2)
     env = dict(
         os.environ,
         VIRTUAL_ENV=str(ROOT / "connectors/.venv"),
