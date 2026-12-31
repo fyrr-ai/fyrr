@@ -1,16 +1,20 @@
-"""One Outlook calendar through the installed provider, loopback Graph and Arrow."""
+"""Outlook calendars through the installed provider, loopback Graph and Arrow."""
 
 from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from itertools import product
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import requests
 from fake_http import JsonHandler, Serving
+from file_scans import scan
 from test_onedrive import graph_object
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.outlook_calendar.config import Scope
+from fyrr_connectors.validate import MAX_ID_BYTES, MAX_URI_BYTES
 
 OWNER = "33333333-3333-4333-8333-333333333333"
 USERS = {
@@ -53,6 +57,7 @@ def graph(monkeypatch):
 
     class Handler(JsonHandler):
         def do_GET(self):
+            views.setdefault("calls", []).append(self.path)
             url = urlsplit(self.path)
             token = self.headers.get("Authorization", "")
             who = token.removeprefix("Bearer ")
@@ -114,7 +119,7 @@ def midnight(day):
 
 
 def test_calendar_view(graph):
-    run, items, last, *_ = graph
+    run, items, last, _, views = graph
     for change in (
         {"sensitivity": "private"},
         {"sensitivity": "personal"},
@@ -144,6 +149,11 @@ def test_calendar_view(graph):
     first, second = run("content")["changes"]
     roots = [f"outlook-calendar:{OWNER}:AAMk+/A=:{event}" for event in ("E1", "e1")]
     assert [first["root_id"], second["root_id"]] == roots
+    assert len(views["calls"]) == 2
+    assert (
+        first["source_revision"]
+        == "5aa36e6766a3d76e36b6e1fa0c8baae12aee33ddc2ac04d6d8350fd64619979b"
+    )
     assert first["readers"] == ["grp:ops"]
     assert first["metadata"] == {
         "source_type": "outlook-calendar-event",
@@ -254,3 +264,228 @@ def test_calendar_access(graph):
         )
         assert grant.readers == expected
         assert grant.permission_revision.startswith(f"fyrr:proof:v1:{revision}:") == bool(expected)
+
+
+def test_team_calendars(monkeypatch, request):
+    from test_graph_access import APP
+
+    scope = {"group_id": OWNER}
+    settings = {"app": APP}
+    known, views, calls = {}, {}, []
+    alice, bob = USERS.values()
+    members = [
+        graph_object(
+            "user", id=uid, accountEnabled=True, userType="Member", mail=f"{name}@example.org"
+        )
+        for name, uid in USERS.items()
+    ]
+    members.extend(
+        graph_object(kind) for kind in ("group", "device", "servicePrincipal", "orgContact")
+    )
+    members.extend(
+        [members[0] | {"userType": "Guest"}, members[0] | {"userPrincipalName": "x#EXT#@org"}]
+    )
+    groups = iter(())
+    today = datetime.now(UTC).date()
+    event = EVENT | {
+        "start": midnight(today),
+        "end": midnight(today + timedelta(days=1)),
+        "subject": "東京\ud800",
+        "body": {"content": "Zlín\udfff"},
+    }
+
+    class Graph(JsonHandler):
+        def do_POST(self):
+            self.send_json(views.pop("login", 200), {"access_token": "app", "expires_in": 3600})
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            if url.path == f"/v1.0/groups/{OWNER}/members":
+                return self.send_json(200, {"value": next(groups, members)})
+            uid = url.path.split("/")[3]
+            if "$skip" in parse_qs(url.query):
+                return self.send_json(403, {})
+            view = views.get(uid, {"value": [event]})
+            if isinstance(view, list):
+                view = view.pop(0)
+            if view == "refuse_refresh":
+                views["login"] = 400
+                return self.send_json(401, {})
+            if isinstance(view, int):
+                return self.send_json(view, {})
+            self.send_json(200, view)
+
+    server = Serving(Graph)
+    request.addfinalizer(server.close)
+    send = requests.Session.send
+
+    def loopback(session, req, **kwargs):
+        url = urlsplit(req.url)
+        calls.append(url.path)
+        if req.method == "POST":
+            assert (
+                req.url == f"https://login.microsoftonline.com/{APP['tenant_id']}/oauth2/v2.0/token"
+            )
+            assert "Authorization" not in req.headers
+        else:
+            assert (
+                url.netloc == "graph.microsoft.com" and req.headers["Authorization"] == "Bearer app"
+            )
+            if url.path != f"/v1.0/groups/{OWNER}/members":
+                uid = url.path.split("/")[3]
+                assert url.path == f"/v1.0/users/{uid}/calendar/calendarView"
+                query = parse_qs(url.query)
+                if "$skip" not in query:
+                    for field, days in [
+                        ("startDateTime", -scope.get("since_days", 90)),
+                        ("endDateTime", 365),
+                    ]:
+                        expected = datetime.now(UTC) + timedelta(days=days)
+                        actual = datetime.fromisoformat(query[field][0])
+                        assert abs((actual - expected).total_seconds()) < 10
+        req.url = server.endpoint + req.path_url
+        kwargs["proxies"] = {}
+        return send(session, req, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "send", loopback)
+    monkeypatch.setattr(_http.time, "sleep", lambda _: None)
+    monkeypatch.setenv("FYRR_TEST_APP", "synthetic")
+
+    def source(readers=()):
+        return scan("outlook-calendar", settings, scope, known, readers=readers)
+
+    def changes(reader=None):
+        return [
+            r for batch in (reader or source()).content(None) for r in batch.changes.to_pylist()
+        ]
+
+    def grants():
+        return {
+            g.root_id: g.readers for batch in source().permissions(None) for g in batch.documents
+        }
+
+    def listing():
+        return {root for batch in source().listing(None) for root in batch.root_ids}
+
+    for invalid in (
+        {"group_id": "bad"},
+        {"since_days": 0},
+        {"since_days": 366},
+        *({k: v} for k, v in SCOPE.items()),
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse(scope | invalid)
+    with pytest.raises(ConfigError):
+        Scope.parse(SCOPE | {"since_days": 1})
+    with pytest.raises(ConfigError, match="sync"):
+        list(source(("grp:all",)).content(None))
+    with pytest.raises(ConfigError, match="app"):
+        scan("outlook-calendar", {"access_token": {"env": "TOKEN"}}, scope, {}, readers=())
+    assert not calls
+    a, b = [f"outlook-calendar:{uid}:primary:E1" for uid in (alice, bob)]
+    ar, br = [(f"usr:graph:graph.microsoft.com:{uid}",) for uid in (alice, bob)]
+    rows = changes()
+    assert len(calls) == 5
+    for row in rows:
+        assert not row["readers"] and row["sections"][0]["text"].startswith("東京?\n")
+        assert row["sections"][0]["text"].endswith("Zlín?")
+        known[row["root_id"]] = row["source_revision"]
+    assert known.keys() == listing() == {a, b}
+    calls.clear()
+    assert grants() == {a: ar, b: br} and len(calls) == 7
+    assert not changes()
+    # One successful walk cannot prove access after a refusal on the other.
+    for pair in ([403, {"value": [event]}], [{"value": [event]}, 403]):
+        views[alice] = pair
+        assert grants() == {a: (), b: br}
+    views[alice] = {"value": [event | {"changeKey": "v2"}]}
+    assert grants() == {a: (), b: br}
+    assert [r["root_id"] for r in changes()] == [a]
+    views.clear()
+    assert {u.id for u in next(source().members(None)).users} == {ar[0][4:], br[0][4:]}
+    for run in (changes, grants, listing):
+        groups = iter([members, []])
+        with pytest.raises(ValueError, match="outlook_group_changed"):
+            run()
+    scope["since_days"] = 7
+    for change in (
+        {"sensitivity": "private"},
+        {"sensitivity": "personal"},
+        {"sensitivity": "confidential"},
+        {"isDraft": True},
+        {"isCancelled": True},
+        {"start": midnight(today - timedelta(days=9)), "end": midnight(today - timedelta(days=8))},
+        {
+            "start": midnight(today + timedelta(days=366)),
+            "end": midnight(today + timedelta(days=367)),
+        },
+    ):
+        views[alice] = {"value": [event | change]}
+        assert grants() == {a: (), b: br}
+        assert [(r["op"], r["root_id"]) for r in changes()] == [("delete", a)]
+    views.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_PAGES", 5)
+        with pytest.raises(ValueError, match="request_limit"):
+            grants()
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_ENTRIES", len(members))
+        # Exceed the shared limit on Bob's calendar, then on Alice's first page alone.
+        for count in (len(members), len(members) + 1):
+            patch.setitem(views, alice, {"value": [event | {"id": str(i)} for i in range(count)]})
+            with pytest.raises(ValueError, match="document_limit"):
+                changes()
+    departed = f"outlook-calendar:{OWNER}:primary:E1"
+    known[departed] = "old"
+
+    def partial(uid):
+        link = f"https://graph.microsoft.com/v1.0/users/{uid}/calendar/calendarView?$skip=1"
+        return {"value": [event], "@odata.nextLink": link}
+
+    bad = event | {"id": "bad"}
+    for failure in (
+        401,
+        403,
+        404,
+        500,
+        "refuse_refresh",
+        {"value": [event, bad | {"webLink": None}]},
+        {"value": [event, bad | {"subject": "bad\0title"}]},
+        {"value": [event, event | {"id": "x" * MAX_ID_BYTES}]},
+        {"value": [event, bad | {"webLink": event["webLink"] + "x" * MAX_URI_BYTES}]},
+        {"value": [event, bad | {"isDraft": 0}]},
+        {"value": [event, bad | {"sensitivity": None}]},
+        {"value": [event | {"changeKey": "\ud800"}]},
+        {"value": [event], "@odata.count": 2},
+        partial(alice),
+        partial(bob),
+    ):
+        views[alice] = failure
+        calls.clear()
+        assert grants() == {a: (), b: br, departed: ()}
+        if failure == partial(bob):
+            assert calls.count(f"/v1.0/users/{bob}/calendar/calendarView") == 2
+        assert listing() == {a, b}
+        assert [r["root_id"] for r in changes()] == [departed]
+    views[bob] = {"value": [event | {"changeKey": "v2"}]}
+    reader = source()
+    assert [r["root_id"] for r in changes(reader)] == [b, departed]
+    assert reader._unread_counts() == {"unreadable": 1}
+    views.clear()
+    with monkeypatch.context() as patch:
+        complete = members[0].copy()
+        patch.delitem(members[0], "userType")
+        calls.clear()
+        assert grants() == {a: (), b: br, departed: ()} and listing() == {a, b}
+        assert [r["root_id"] for r in changes()] == [departed]
+        assert f"/v1.0/users/{alice}/calendar/calendarView" not in calls
+        groups = iter([[complete, *members[1:]], members])
+        with pytest.raises(ValueError, match="outlook_group_changed"):
+            grants()
+    for key, value in (("accountEnabled", None), ("userType", None), ("userType", "unknown")):
+        with monkeypatch.context() as patch:
+            patch.setitem(members[0], key, value)
+            assert grants() == {a: (), b: br, departed: ()} and listing() == {a, b}
+    members.pop(0)
+    members[0]["accountEnabled"] = False
+    assert grants() == {a: (), b: (), departed: ()} and not listing()

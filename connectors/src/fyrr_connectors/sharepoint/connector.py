@@ -3,7 +3,7 @@
 import hashlib
 import re
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from fnmatch import fnmatchcase
@@ -15,10 +15,10 @@ from .._graph import pages
 from .._html import text
 from .._http import entries
 from .._item_scan import ItemError
-from .._snapshot import Document, File
+from .._snapshot import MAX_KNOWN, Document, File
 from ..arrow import Upsert
 from ..config import ConfigError
-from ..connector import ListingBatch
+from ..connector import ContentBatch, ListingBatch
 from ..onedrive.connector import GraphFiles, delta_items
 from .config import GUID, HOST, Library, Scope, Settings, valid_site
 
@@ -206,8 +206,8 @@ class SharePoint(GraphFiles[Scope]):
             # Indexed roots carry an ID, not a path. Check each missing site once
             # without requiring tenant-wide discovery for a named scope.
             self._named_sites[site] = None
-            with self._part(site), self._client() as api:
-                info = api.get(
+            with self._part(site):
+                info = self._api.get(
                     f"/v1.0/sites/{site}", params={"$select": "id,webUrl,isPersonalSite"}
                 )
                 if _site_id(info) != site:
@@ -218,17 +218,51 @@ class SharePoint(GraphFiles[Scope]):
                     )
         if site in self._uncertain or self._named_sites.get(site) in self._failed_paths:
             return "transient_failure"
-        return self._unread_parts.get(site) or self._unread_parts.get(root.rsplit(":", 1)[0])
+        return (
+            self._unread_parts.get("sites")
+            or self._unread_parts.get(site)
+            or self._unread_parts.get(root.rsplit(":", 1)[0])
+            or (self._unread_parts.get(f"drives:{site}") if self._of_files(root) else None)
+        )
+
+    def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        if not self.context.scope.sites:
+            yield from super().content(cursor)
+            return
+        # Both walks, retries and lookups of missing roots spend one request budget.
+        with self._client() as self._api:
+            yield from super().content(cursor)
 
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
-        if self.context.scope.sites and self.context.next_revisions is None:
-            # Without indexed roots the SDK cannot fill in unread sites and libraries.
-            walked: dict[str, str] = {}
-            roots = self._roots(walked) | self._roots(walked)
-            complete = all(key.startswith("skipped:") for key in self._unread_parts)
-            yield from self.listing_batches(cursor, sorted(roots), lambda: complete)
+        if not self.context.scope.sites:
+            yield from super().listing(cursor)
             return
-        yield from super().listing(cursor)
+        known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        indexed_only = self.context.next_revisions is not None and not self.context.full
+        walked = known if indexed_only else {}
+        self._listing_blanks = set()
+
+        def walk() -> set[str]:
+            return self._walk(lambda: walked, indexed_only=indexed_only)
+
+        with self._client() as self._api:
+            roots = walk() | walk()
+            if self.context.next_revisions is None:
+                complete = all(key.startswith("skipped:") for key in self._unread_parts)
+            else:
+                held_empty = False
+                confirmed = False
+                for root in known.keys() - roots:
+                    if reason := self._unread_reason(root):
+                        roots.add(root)
+                        held_empty |= reason == "empty"
+                    else:
+                        confirmed = True
+                # Only reconcile through an empty part to apply verified removals
+                # elsewhere, with all uncertain roots restored from the index.
+                complete = confirmed or not held_empty
+        self._listing_blanks.difference_update(roots)
+        yield from self.listing_batches(cursor, sorted(roots), lambda: complete)
 
     @contextmanager
     def _part(self, key: str) -> Iterator[None]:
@@ -276,6 +310,10 @@ class SharePoint(GraphFiles[Scope]):
                     public.add(site)
                 continue
             failed = True
+
+        if not seen:
+            for site in candidates:
+                self._unread_parts.setdefault(site, "empty")
 
         # A failed public lookup could own any otherwise eligible site, except
         # one whose non-public owner we can establish on this walk.
@@ -352,6 +390,9 @@ class SharePoint(GraphFiles[Scope]):
             selected[site] = path
 
         if discover:
+            if not seen and patterns == {"*"}:
+                self._unread_parts["sites"] = "empty"
+                return selected
             if patterns - matched:
                 raise ValueError("sharepoint_site_invalid")
             eligible = {site for site, path in selected.items() if path.lower() not in exact}
@@ -365,7 +406,7 @@ class SharePoint(GraphFiles[Scope]):
         library = scope.library
         if scope.include_documents or (library and library.include_documents):
             require_documents()
-        with self._session(self._client()) as api:
+        with nullcontext(self._api) if scope.sites else self._session(self._client()) as api:
             if scope.site_id:
                 site = scope.site_id.lower()
                 base = f"/v1.0/sites/{site}"
@@ -395,7 +436,9 @@ class SharePoint(GraphFiles[Scope]):
 
     def _libraries(self, api, site: str, prefix: str) -> Iterator[File]:
         seen = set()
+        empty = True
         for drive in _drives(api, site):
+            empty = False
             if "error" in drive or not isinstance(drive.get("driveType"), str):
                 raise ValueError("sharepoint_library_invalid")
             if drive["driveType"] != "documentLibrary":
@@ -416,6 +459,8 @@ class SharePoint(GraphFiles[Scope]):
                 if not items:
                     self._unread_parts.setdefault(key, "empty")
                 yield from self._library(api, site, prefix, library, items)
+        if empty:
+            self._unread_parts.setdefault("drives:" + site, "empty")
 
     def _pages(self, api, site: str, prefix: str) -> Iterator[Document | File]:
         base = f"/v1.0/sites/{site}"

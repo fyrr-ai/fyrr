@@ -167,7 +167,7 @@ supports `fixed`.
 
 | Connector | `type` | Reads | Rights with `sync` | Tested |
 | --- | --- | --- | --- | --- |
-| [Discord](discord.md) | `discord` | Messages in one text channel | Accounts you list | Daily |
+| [Discord](discord.md) | `discord` | One text channel, or multiple channels with forum posts and public threads (needs v0.3.0) | Accounts you list | Daily |
 | [Gmail](gmail.md) | `gmail` | One label in one mailbox or a Workspace group (team mail needs v0.3.0) | Profiles or mailbox owners | Simulated |
 | [Google Calendar](google-calendar.md) | `google-calendar` | Events on one calendar | Profiles | Daily |
 | [Google Chat](google-chat.md) | `google-chat` | Text messages in one named space | Profiles | Simulated |
@@ -176,7 +176,7 @@ supports `fixed`.
 | [Mattermost](mattermost.md) (needs v0.3.0) | `mattermost` | Threads and conversations in selected team channels | Fixed readers only | Reads daily |
 | [Microsoft Teams](teams.md) | `teams` | One channel or all standard channels of a team (needs v0.3.0) | Profiles for one channel | Simulated |
 | [Outlook](outlook.md) | `outlook` | One folder in one mailbox or an Entra group (team mail needs v0.3.0) | Profiles or mailbox owners | Simulated |
-| [Outlook Calendar](outlook-calendar.md) | `outlook-calendar` | Events in one calendar and date range | Profiles | Simulated |
+| [Outlook Calendar](outlook-calendar.md) | `outlook-calendar` | One calendar or an Entra group (team calendars need v0.3.0) | Profiles or calendar owners | Simulated |
 | [Slack](slack.md) | `slack` | Conversations and threads in public and private channels | Imported | Simulated |
 | [Zoom](zoom.md) | `zoom` | Transcripts of cloud recordings of one host | Profiles | Simulated |
 | [Zulip](zulip.md) | `zulip` | Messages in one channel | Imported | Daily |
@@ -215,9 +215,10 @@ To run SharePoint, OneDrive, Teams, Outlook or Outlook Calendar unattended, use 
 The writer gets a Graph token and renews it before it expires, even during a scan.
 App-only renewal has not been tested against a real Microsoft tenant.
 
-1. For [Outlook team mail](outlook.md#team-mailboxes-needs-v030), choose
-   `permissions = "sync"`. [OneDrive team drives](onedrive.md#team-drives-needs-v030)
-   also require `sync`. For other app sources, choose
+1. For [Outlook team mail](outlook.md#team-mailboxes-needs-v030),
+   [team calendars](outlook-calendar.md#team-calendars-needs-v030) and
+   [OneDrive team drives](onedrive.md#team-drives-needs-v030), choose
+   `permissions = "sync"`. For other app sources, choose
    `permissions = "fixed"`. Every listed reader can see everything the
    source indexes. The app does not check each person's Microsoft rights.
    For other sources with `sync`, keep using [delegated tokens](access.md#microsoft-accounts).

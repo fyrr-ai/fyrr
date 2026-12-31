@@ -33,7 +33,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The writer can index local files on Apple silicon Macs. See [worker limits on macOS](docs/security.md#worker-limits-on-apple-silicon-needs-v030) (needs v0.3.0).
 - The [offline setup](docs/network.md#run-offline) indexes and searches local notes with preloaded images and a model file.
 - The [context matrix](examples/software-factory/parity/MATRIX.md) checks calls and function references in C, C++, Go, JavaScript and JSX against compiler output. Both reader builds also replay check recovery, private findings, conflicting reviews, decision revalidation, evidence-backed learning, addressed handoffs and deletion of cached copies.
-- The [software factory exercise](docs/software-factory.md) uses two reader identities and a failed payment check to show what survives a lost sandbox (needs v0.3.0).
+- [Replay a payment ticket](docs/software-factory.md#what-the-examples-verify) from a lost sandbox through an authorized retry and independent review with one local command (needs v0.3.0).
 - [`fyrr context read`](docs/cli.md#read-the-evidence) opens a cited record or pages through a source URI with fresh permission checks (needs v0.3.0).
 - [`fyrr context`](docs/cli.md#fyrr-context) gives a worker up to 8 KiB of cited evidence from a shared reader (needs v0.3.0).
 - [`fyrr search`](docs/cli.md#fyrr-search), in short `fyrr s`, searches from the command line. Without a query it [searches as you type](docs/cli.md#search-as-you-type) and shows the time of each search (needs v0.3.0).
@@ -73,6 +73,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Microsoft 365 sources](docs/connectors/README.md#microsoft-365-app-registration-needs-v030) with fixed readers can renew Graph tokens during a scan using an app registration, except for OneNote.
 - [Outlook](docs/connectors/outlook.md#search-attachments-needs-v030) can search text in attachments with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - [Outlook](docs/connectors/outlook.md#team-mailboxes-needs-v030) can index an Entra group with one app. Only the mailbox owner can search each copy (needs v0.3.0).
+- [Outlook Calendar](docs/connectors/outlook-calendar.md#team-calendars-needs-v030) can read the default calendars of an Entra group. Each owner finds only their own copy of a meeting (needs v0.3.0).
 - [Gmail](docs/connectors/gmail.md#team-mailboxes-needs-v030) can index one Workspace group with a single service account. Only each mailbox owner can search their copy (needs v0.3.0).
 - [Gmail](docs/connectors/gmail.md#search-attachments-needs-v030) can search attachment text with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - The [JSON Lines connector](docs/connectors/jsonl.md) imports exported documents from one file with fixed readers and links hits to the original pages.
@@ -91,7 +92,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Confluence Data Center](docs/connectors/confluence-dc.md#choose-spaces-needs-v030) can follow all current global spaces or a list of space keys, with optional exclusions (needs v0.3.0).
 - [Confluence Cloud](docs/connectors/confluence.md#attachments-needs-v030) can index attached files with their page's readers and report why it skipped a file.
 - [Confluence Cloud](docs/connectors/confluence.md#footer-comments-needs-v030) can index footer comments and replies with their page.
-- Find [Python definitions](examples/software-factory/code_index/README.md) in selected GitHub `.pyw` files with the optional `code` extra (needs v0.3.0). In Jupyter `.ipynb` code cells, only single-line Python definitions whose UTF-8 bytes match one unescaped JSON run get spans. Multiline or escaped definitions and cells with magics or syntax errors make extraction `partial`.
+- Find [Python definitions](examples/software-factory/code_index/README.md) in selected GitHub `.pyw` and Jupyter `.ipynb` files with the optional `code` extra (needs v0.3.0). Notebook cells with syntax errors or magics leave exact single-line definitions in other cells available. Multiline, escaped or split definitions stay text and make extraction `partial`.
 - Find [YAML keys, workflow jobs, Kubernetes resources, Markdown headings and embedded SQL tables](examples/software-factory/code_index/README.md) in selected GitHub files with the optional `code` extra (needs v0.3.0).
 - Find [definitions in GitHub files](examples/software-factory/code_index/README.md) in Vue, Svelte, Astro, SQL, Terraform, HCL, Makefiles and Dockerfiles with the optional `code` extra (needs v0.3.0).
 - Find [GitHub code definitions](examples/software-factory/code_index/README.md) in C, C++, Scala, Swift, Ruby, Lua and shell scripts with the optional `code` extra (needs v0.3.0).
@@ -112,6 +113,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [sizing guide](docs/sizing.md) covers source limits, revoked access, first import time, memory, disk and monthly costs for a company of 150 people.
 - Search [Granola](docs/connectors/granola.md) meeting summaries and transcripts with fixed readers and open the original note (needs v0.3.0).
 - [Private MediaWiki](docs/connectors/mediawiki.md#private-wikis-needs-v030) pages and namespaces can be indexed with a bot password for fixed readers (needs v0.3.0).
+- One [Discord](docs/connectors/discord.md#select-channels-needs-v030) source can select multiple channels and index forum posts and public threads (needs v0.3.0).
 - [Mattermost](docs/connectors/mattermost.md) indexes threads and conversations in public and explicitly named private channels with fixed readers (needs v0.3.0).
 - [Paperless-ngx](docs/connectors/paperless-ngx.md) makes scanned documents searchable by their latest OCR text, correspondent, type, tags and date with fixed readers (needs v0.3.0).
 - [Gitea](docs/connectors/gitea.md) and [Forgejo](docs/connectors/forgejo.md) index issues, pull requests, comments, reviews and repository files with fixed readers (needs v0.3.0).
@@ -122,6 +124,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Search hits and fetched records link directly to the [Jira comment](docs/connectors/jira.md#documents) you can read (needs v0.3.0).
 - Search hits and fetched records open the exact [GitHub issue comment, pull request comment or submitted review](docs/connectors/github.md#documents), including inline comments (needs v0.3.0).
 - HTTP search can show the [matching field and spelling](docs/http-search.md#matching-field) with `fields.snippet`, including fuzzy matches and array positions (needs v0.3.0).
+- HTTP search can match [whole code identifiers](docs/http-search.md#one-code-identifier) with exact case using `query_match: "identifier"` (needs v0.3.0).
 - [Search hits](docs/mcp-tools.md) show `excerpt.head_only` when no query word matches and the record continues beyond the opening passage, so assistants know to call `fetch` (needs v0.3.0).
 - One [Slack source](docs/connectors/slack.md) can read 300 channels. `writer status --sources` shows how many still need their first read.
 - [File connectors](docs/connectors/README.md#html-files-needs-v030) read HTML as text split at headings, without tags, scripts or styles. The upgrade alone keeps the text of already indexed local files (needs v0.3.0).

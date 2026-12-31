@@ -1,10 +1,11 @@
-"""One Coda doc through the installed provider, local HTTP and Arrow."""
+"""Coda documents through the installed provider, local HTTP and Arrow."""
 
 from dataclasses import asdict
 from itertools import product
 
 import pytest
 from fake_http import JsonHandler, Serving
+from jsonschema import Draft202012Validator
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.coda.config import Scope
@@ -17,6 +18,9 @@ MORE_LINES = CONTENT + "?pageToken=l%2F2"
 ORIGIN = "https://coda.io"
 PRIMARY = "Bearer test-token"
 SCOPE = {"doc_id": "Ab-C_1"}
+DOCS = {"doc_ids": ["Ab-C_1", "other", "private"], "exclude": ["private"]}
+OTHER = "/apis/v1/docs/other/pages"
+OTHER_CONTENT = OTHER + "/canvas-A/content"
 
 
 def page(key, **extra):
@@ -88,9 +92,9 @@ def coda(monkeypatch):
         yield settings, views, calls
 
 
-def fixed(settings, kind):
+def fixed(settings, kind, scope=SCOPE):
     return testkit.run_sync(
-        "coda", kind, settings=settings, scope=SCOPE, readers=["grp:docs"]
+        "coda", kind, settings=settings, scope=scope, readers=["grp:docs"]
     ).documents[0]["body"]
 
 
@@ -113,7 +117,13 @@ def test_visible_canvases(coda):
         "updated_at": "2026-01-02T03:04:05Z",
     }
     assert empty["sections"][0]["text"] == "Guide F"
+    legacy = calls.copy()
+    calls.clear()
+    assert fixed(settings, "content", {"doc_ids": ["Ab-C_1"]})["changes"] == [guide, empty]
+    assert calls == legacy
+    calls.clear()
     listing = fixed(settings, "reconcile")
+    assert calls == legacy * 2
     assert listing["complete"] and listing["root_ids"] == [guide["root_id"], "coda:Ab-C_1:canvas-F"]
 
 
@@ -201,13 +211,37 @@ def test_unusable_page_id(coda):
     assert [path for _, path in calls] == [PAGES, MORE_PAGES, PAGES + "/canvas-F/content"] * 2
 
 
-def test_doc_id_is_one_path_segment():
-    for doc in ("one/pages/../two", "one\n"):
-        with pytest.raises(ConfigError, match="doc_id"):
-            Scope.parse({"doc_id": doc})
+def test_document_scope():
+    schema = Draft202012Validator(Scope.json_schema())
+    for scope in (SCOPE, DOCS, {"doc_ids": [str(i) for i in range(256)]}):
+        schema.validate(scope)
+        Scope.parse(scope)
+    for scope in (
+        {},
+        {**SCOPE, **DOCS},
+        {**SCOPE, "exclude": ["other"]},
+        {"doc_ids": []},
+        {"doc_ids": ["*", "other"]},
+        {"doc_ids": ["other", "other"]},
+        {"doc_ids": [str(i) for i in range(257)]},
+        {**DOCS, "exclude": ["other", "other"]},
+        {**DOCS, "exclude": []},
+        *(
+            scope
+            for doc in ("*", "", "one/pages/../two", "one\n", "a b", 42)
+            for scope in ({"doc_id": doc}, {"doc_ids": [doc]}, {**DOCS, "exclude": [doc]})
+        ),
+    ):
+        assert not schema.is_valid(scope)
+        with pytest.raises(ConfigError):
+            Scope.parse(scope)
+    for excluded in (["typo"], DOCS["doc_ids"]):
+        with pytest.raises(ConfigError, match="exclude"):
+            Scope.parse({**DOCS, "exclude": excluded})
 
 
-def test_delegated_canvases(coda, monkeypatch):
+@pytest.fixture
+def delegated(coda, monkeypatch):
     settings, views, calls = coda
     profiles = []
     for user in ("alice", "bob"):
@@ -220,16 +254,24 @@ def test_delegated_canvases(coda, monkeypatch):
         "provider": "coda",
         "permissions": "sync",
         "settings": settings,
-        "scope": SCOPE,
         "limits": asdict(testkit.DEFAULT_LIMITS),
     }
 
-    def scan(known):
+    def scan(known, scope=SCOPE):
         chunks = iter([list(known.items())])
         return runtime.open_connector(
-            source, revision_view=(lambda roots: known, lambda: next(chunks, []))
+            {**source, "scope": scope},
+            revision_view=(
+                lambda roots: {r: known[r] for r in roots if r in known},
+                lambda: next(chunks, []),
+            ),
         )
 
+    return scan, views, calls, profiles
+
+
+def test_delegated_canvases(delegated, monkeypatch):
+    scan, views, calls, profiles = delegated
     full = views[PRIMARY]
     first = full[PAGES]["items"][0]
     states = {
@@ -334,3 +376,141 @@ def test_profile_bindings(coda, monkeypatch):
     with pytest.raises(ConfigError, match="dedicated token"):
         permissions()
     assert not calls
+
+
+@pytest.fixture
+def documents(delegated):
+    scan, views, calls, _ = delegated
+    data = views[PRIMARY]
+    data[OTHER] = {
+        "items": [
+            page("A", href=ORIGIN + OTHER + "/canvas-A", browserLink=ORIGIN + "/d/_dother/Guide_sA")
+        ]
+    }
+    data[OTHER_CONTENT] = {"href": ORIGIN + OTHER_CONTENT, "items": [line(1, "Druhý")]}
+    return scan, views, calls
+
+
+def test_documents(documents):
+    scan, views, calls = documents
+    [first] = scan({}, {"doc_ids": ["Ab-C_1"]}).content(None)
+    known = {r["root_id"]: r["source_revision"] for r in first.changes.to_pylist()}
+    calls.clear()
+    [added] = scan(known, DOCS).content(first.cursor)
+    [row] = added.changes.to_pylist()
+    assert (row["root_id"], row["project"]) == ("coda:other:canvas-A", "other")
+    assert [path for _, path in calls] == [
+        PAGES,
+        CONTENT,
+        MORE_LINES,
+        MORE_PAGES,
+        PAGES + "/canvas-F/content",
+        OTHER,
+        OTHER_CONTENT,
+    ]
+    [both] = scan({}, DOCS).content(None)
+    assert {r["root_id"]: r["project"] for r in both.changes.to_pylist()} == {
+        "coda:Ab-C_1:canvas-A": "Ab-C_1",
+        "coda:Ab-C_1:canvas-F": "Ab-C_1",
+        "coda:other:canvas-A": "other",
+    }
+    # Even the last page can disappear between the listing and the body request.
+    views[PRIMARY][OTHER_CONTENT] = (404, {})
+    only = {"doc_ids": ["other"]}
+    indexed = {row["root_id"]: row["source_revision"]}
+    assert not list(scan(indexed, only).content(None))
+    views[PRIMARY][OTHER] = {"items": []}
+    [deleted] = scan(indexed, only).content(None)
+    [change] = deleted.changes.to_pylist()
+    assert (change["op"], change["root_id"]) == ("delete", row["root_id"])
+
+
+@pytest.mark.parametrize(
+    "path,status,reason",
+    [
+        (PAGES, 400, "transient_failure"),
+        (PAGES, 403, "forbidden"),
+        (PAGES, 404, "not_found"),
+        (MORE_PAGES, 500, "transient_failure"),
+        (CONTENT, 503, "transient_failure"),
+    ],
+)
+def test_unread_document(documents, monkeypatch, path, status, reason):
+    monkeypatch.setattr("fyrr_connectors._http.time.sleep", lambda _: None)
+    scan, views, _ = documents
+    data = views[PRIMARY]
+    [first] = scan({}, DOCS).content(None)
+    known = {r["root_id"]: r["source_revision"] for r in first.changes.to_pylist()}
+    views["Bearer bob"] = data
+    views["Bearer alice"] = {**data, path: (status, {})}
+    other = "coda:other:canvas-A"
+    [grants] = scan(known, DOCS).permissions(None)
+    bob = ("usr:profile:docs:bob",)
+    both = ("usr:profile:docs:alice", *bob)
+    assert {d.root_id: d.readers for d in grants.documents} == {
+        root: both if root == other else bob for root in known
+    }
+    [members] = scan(known, DOCS).members(None)
+    assert [u.id for u in members.users] == ["profile:docs:alice", "profile:docs:bob"]
+
+    data[path] = (status, {})
+    views["Bearer alice"][OTHER] = {"items": []}
+    [grants] = scan(known, DOCS).permissions(None)
+    expected = {other: bob}
+    if reason != "transient_failure":
+        expected.update({root: () for root in known if root != other})
+    assert {d.root_id: d.readers for d in grants.documents} == expected
+    data[OTHER_CONTENT]["items"] = [line(1, "Updated")]
+    source = scan(known, DOCS)
+    [updated] = source.content(first.cursor)
+    [row] = updated.changes.to_pylist()
+    assert (row["op"], row["root_id"]) == ("upsert", other)
+    assert source._unread_counts() == {reason: 1}
+    [listing] = scan(known, DOCS).listing(None)
+    assert listing.complete and set(listing.root_ids) == known.keys()
+    data[OTHER] = {"items": []}
+    [deleted] = scan(known, DOCS).content(first.cursor)
+    [row] = deleted.changes.to_pylist()
+    assert (row["op"], row["root_id"]) == ("delete", other)
+
+
+def test_reader_revision(documents):
+    scan, views, _ = documents
+    data = views[PRIMARY]
+    [first] = scan({}, DOCS).content(None)
+    known = {r["root_id"]: r["source_revision"] for r in first.changes.to_pylist()}
+    views["Bearer bob"] = data
+    views["Bearer alice"] = {**data, OTHER_CONTENT: {**data[OTHER_CONTENT], "items": []}}
+    [grants] = scan(known, DOCS).permissions(None)
+    bob = ("usr:profile:docs:bob",)
+    assert {d.root_id: d.readers for d in grants.documents} == {
+        root: bob if root == "coda:other:canvas-A" else ("usr:profile:docs:alice", *bob)
+        for root in known
+    }
+
+
+def test_partial_listing(coda, monkeypatch):
+    settings, views, _ = coda
+    # Without a revision view, a failed doc cannot contribute its previous IDs.
+    assert not fixed(settings, "reconcile", DOCS)["complete"]
+    data = views[PRIMARY]
+    for failure, code in (
+        ((401, {}), "http_failure"),
+        ((429, {}), "rate_header_invalid"),
+        ({"partial": True}, "coda_pagination_invalid"),
+    ):
+        data[OTHER] = failure
+        with pytest.raises(ValueError, match=code):
+            fixed(settings, "reconcile", DOCS)
+    monkeypatch.setattr("fyrr_connectors._http.MAX_PAGES", 5)
+    with pytest.raises(ValueError, match="request_limit"):
+        fixed(settings, "content", DOCS)
+
+
+def test_reader_request_limit(documents, monkeypatch):
+    scan, views, _ = documents
+    data = views[PRIMARY]
+    views["Bearer alice"] = {**data, OTHER_CONTENT: {**data[OTHER_CONTENT], "nextPageToken": "x"}}
+    monkeypatch.setattr("fyrr_connectors._http.MAX_PAGES", 7)
+    with pytest.raises(ValueError, match="request_limit"):
+        next(scan({}, DOCS).permissions(None))

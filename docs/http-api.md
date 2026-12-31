@@ -543,7 +543,7 @@ Wait for the seconds in `Retry-After` first: 60 after `429` and 1 after `503`.
 | `invalid_argument` | `404` | `{namespace}` is not a [namespace name](#routes). | Correct the name. |
 | `invalid_argument` | `413` | The body is over 1 MiB. | Send a smaller body. |
 | `invalid_argument` | `403` | The request has an `Origin` header, as browsers send it. | Call the reader from a server, not from a web page. |
-| `scan_limit_exceeded` | `400` | An [aggregate](http-search.md#aggregate) matches more than `reader.filter_count_max_rows` rows. | Narrow its filter. The same request fails again. |
+| `scan_limit_exceeded` | `400` | An [aggregate](http-search.md#aggregate) exceeds `reader.filter_count_max_rows`, or an [identifier lookup](http-search.md#one-code-identifier) cannot establish a match within its scan bound. | Narrow the filter, for example to one source. The identifier limit is fixed. |
 | `too_many_namespaces` | `400` | A [list](#listing-namespaces) without pages matches more than 10,000 names. | Narrow `prefix`, or use [pages](#namespace-pages). |
 | `unauthorized` | `401` | The token is missing or not valid, or the namespace does not know the key. | Check the key and [the name](#namespaces-that-do-not-exist). `WWW-Authenticate` comes with it. |
 | `forbidden` | `403` | The key lacks the role, or may not act in this namespace. | Use a key with the [role](#routes) and a prefix that fits. |

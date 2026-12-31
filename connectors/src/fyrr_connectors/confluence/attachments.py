@@ -1,6 +1,7 @@
 """Versioned files belonging to a Confluence Cloud page."""
 
 import re
+from dataclasses import dataclass
 from functools import partial
 
 from .. import _http
@@ -16,6 +17,15 @@ def _download(api, path, size, *, _retry):
         if response.status_code == 302:
             api.count_request()
         return download(response, _retry, size, ValueError("confluence_attachment_invalid"))
+
+
+@dataclass(frozen=True)
+class _Attachment(File):
+    space_id: str | None
+
+    def stamp(self, readers, limits) -> str:
+        stamp = super().stamp(readers, limits)
+        return f"{stamp}-{self.space_id}" if self.space_id else stamp
 
 
 def attachment(api, parent, row) -> File | None:
@@ -48,11 +58,12 @@ def attachment(api, parent, row) -> File | None:
         f"/child/attachment/{identity}/download?version={version}"
     )
     kind = media.partition(";")[0].lower()
-    return File(
+    return _Attachment(
         f"confluence:{cloud}:attachment:{identity}",
         "confluence-attachment",
         parent.source_uri,
         f"{_fit(parent.title, MAX_METADATA_VALUE_BYTES // 2)} · {title}",
+        space_id=parent.space_id,
         project=parent.space_name or parent.project,
         status="current",
         version=f"{version}:{kind}",

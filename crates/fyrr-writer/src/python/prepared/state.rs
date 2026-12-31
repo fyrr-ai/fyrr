@@ -972,6 +972,7 @@ mod tests {
         for (provider, key, required) in [
             ("gitlab", "group_id", true),
             ("gitlab", "project_id", false),
+            ("outlook-calendar", "group_id", false),
             ("outlook", "group_id", false),
             ("gmail", "group", false),
             ("onedrive", "group_id", false),

@@ -336,6 +336,19 @@ pub(crate) fn google_endpoint(provider: &str) -> Option<&'static str> {
     }
 }
 
+fn calendar_window(scope: &Map<String, Value>) -> bool {
+    let date = |key: &str| {
+        let raw = scope.get(key)?.as_str()?;
+        // Python dates start at year 1.
+        raw.parse::<chrono::NaiveDate>()
+            .ok()
+            .filter(|_| !raw.starts_with("0000"))
+    };
+    date("start_date")
+        .zip(date("end_date"))
+        .is_some_and(|(start, end)| (1..=366).contains(&(end - start).num_days()))
+}
+
 /// What only `fyrr config check` reports: a source that its connector refuses
 /// at every sync, and one whose people nobody, or only one person, in the
 /// directory can match. A sync does not ask, so one such source does not stop
@@ -422,9 +435,27 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     format!("set exactly one of {token} or app"),
                 ));
             }
-            let team = source.provider == "outlook" && source.scope.contains_key("group_id");
-            if source.provider == "outlook" {
-                if team == source.scope.contains_key("mailbox_id") {
+            let calendar = source.provider == "outlook-calendar";
+            let outlook = source.provider == "outlook" || calendar;
+            let team = outlook && source.scope.contains_key("group_id");
+            if outlook {
+                if calendar {
+                    let fields = ["owner_id", "calendar_id", "start_date", "end_date"];
+                    if fields
+                        .iter()
+                        .any(|key| source.scope.contains_key(*key) == team)
+                    {
+                        issues.push(Issue::error(
+                            at("scope"),
+                            "set group_id or all of owner_id, calendar_id, start_date and end_date",
+                        ));
+                    } else if !team && !calendar_window(&source.scope) {
+                        issues.push(Issue::error(
+                            at("scope"),
+                            "expected a range of 1 to 366 UTC days",
+                        ));
+                    }
+                } else if team == source.scope.contains_key("mailbox_id") {
                     issues.push(Issue::error(
                         at("scope"),
                         "set exactly one of mailbox_id or group_id",
@@ -435,7 +466,12 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                         issues.push(Issue::error(at("settings.app"), "required with group_id"));
                     }
                     if !sync {
-                        issues.push(Issue::error(at("permissions"), "team mail requires sync"));
+                        let reason = if calendar {
+                            "team calendars require sync"
+                        } else {
+                            "team mail requires sync"
+                        };
+                        issues.push(Issue::error(at("permissions"), reason));
                     }
                 } else if source.scope.contains_key("since_days") {
                     issues.push(Issue::error(at("scope.since_days"), "requires group_id"));
@@ -639,6 +675,13 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                 at("intervals.members"),
                 "not set: people who are linked through the directory find nothing in this source",
             ));
+        }
+        if sync && source.provider == "zendesk" && source.scope.contains_key("tickets") {
+            issues.push(Issue::error(
+                at("scope.tickets"),
+                "requires permissions = \"fixed\"",
+            ));
+            continue;
         }
         // The connectors that read as an anonymous visitor (`_delegated.py`).
         let public = match source.provider.as_str() {
@@ -1294,6 +1337,45 @@ mod tests {
         ] {
             assert!(all.contains(wanted), "{wanted} missing from:\n{all}");
         }
+        let app = json!({"app": {"client_secret": {"env": "KEY"}}});
+        let token = json!({"access_token": {"env": "TOKEN"}});
+        let group = json!({"group_id": "id", "since_days": 90});
+        let single = json!({
+            "owner_id": "id", "calendar_id": "cal",
+            "start_date": "2026-03-01", "end_date": "2026-04-01"
+        });
+        let check_calendar = |auth: &Value, scope: &Value, mode, valid| {
+            let mut config = source(auth.clone(), scope.clone(), mode);
+            config.sources[0].provider = "outlook-calendar".into();
+            let issues = check_use(&config, &found);
+            let error = issues
+                .iter()
+                .any(|i| i.severity == fyrr_core::config::Severity::Error);
+            assert_eq!(!error, valid, "{scope} {mode} {issues:?}");
+        };
+        check_calendar(&app, &group, "sync", true);
+        check_calendar(&app, &group, "fixed", false);
+        check_calendar(&token, &group, "sync", false);
+        check_calendar(&app, &single, "fixed", true);
+        check_calendar(&token, &single, "sync", true);
+        check_calendar(&app, &single, "sync", false);
+        for key in ["owner_id", "calendar_id", "start_date", "end_date"] {
+            let mut mixed = group.clone();
+            mixed[key] = single[key].clone();
+            check_calendar(&app, &mixed, "sync", false);
+            let mut incomplete = single.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            check_calendar(&token, &incomplete, "sync", false);
+        }
+        for end in ["2026-03-01", "2026-03-32", "2027-03-03"] {
+            let mut invalid = single.clone();
+            invalid["end_date"] = json!(end);
+            check_calendar(&token, &invalid, "sync", false);
+        }
+        let mut window = single;
+        window["since_days"] = json!(7);
+        check_calendar(&token, &window, "sync", false);
+
         let mut unknown = valid.clone();
         unknown.sources[0].provider = "jira".into();
         assert!(

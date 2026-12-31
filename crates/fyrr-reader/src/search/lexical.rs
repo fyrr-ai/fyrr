@@ -604,6 +604,27 @@ impl PreparedReader {
     /// (the pin test records it); lift it when a newer Lance does.
     /// The terms of `queries` that take edits are bounded, over all attributes.
     pub(super) fn text_match(&self, args: &QueryRequest, queries: &[&str]) -> Result<TextMatch> {
+        if args.members.query_match == Some(TermMatch::Identifier) {
+            // Only simple token boundaries agree with the whole-name check.
+            let analyzer = &self.published().settings().analyzer;
+            if analyzer.tokenizer != Tokenizer::Simple
+                || rerank::configured(self, args.members.rerank.as_ref()).is_some()
+            {
+                return Err(InvalidArgument);
+            }
+            let tokenizer = self
+                .generation
+                .publication
+                .tokenizers
+                .get(analyzer)
+                .map_err(|_| ConfigurationInvalid)?;
+            if crate::excerpt::search_tokens(tokenizer.as_ref(), queries[0])
+                .map_err(|_| InvalidArgument)?
+                == 0
+            {
+                return Err(InvalidArgument);
+            }
+        }
         let mut attributes = Vec::new();
         let fields = args.members.query_attributes.as_deref().unwrap_or_default();
         for named in fields {
@@ -628,7 +649,10 @@ impl PreparedReader {
             return Err(InvalidArgument);
         }
         let mut text = TextMatch {
-            all_terms: args.members.query_match == Some(TermMatch::All),
+            all_terms: matches!(
+                args.members.query_match,
+                Some(TermMatch::All | TermMatch::Identifier)
+            ),
             attributes,
             fuzzy: None,
         };
@@ -1417,5 +1441,77 @@ impl PreparedReader {
                 distance: None,
             })
             .collect())
+    }
+}
+
+/// A maximum of 1 MiB of record text (64 × 16 KiB), in BM25 and key order.
+pub(super) const IDENTIFIER_ROWS: usize = 64;
+
+impl PreparedReader {
+    /// Check admitted records in rank order before grouping. One extra key
+    /// distinguishes exhaustion from a bounded miss without taking its text.
+    pub(super) async fn identifier_hits(
+        &self,
+        rows: &mut Vec<Candidate>,
+        args: &QueryRequest,
+        unresolved_tie: bool,
+        degraded: &mut Vec<Lane>,
+    ) -> Result<Vec<(String, Excerpt)>> {
+        let query = args.search.query.as_deref().ok_or(InvalidArgument)?;
+        let cap = args
+            .search
+            .excerpt_chars
+            .unwrap_or(fyrr_core::limits::mcp::EXCERPT_CODEPOINTS);
+        let limit = args.effective_limit() as usize;
+        let candidates = std::mem::take(rows);
+        // A tie beyond the index's fetch bound cannot prove which keys come first.
+        let mut count = candidates.len().min(IDENTIFIER_ROWS);
+        if unresolved_tie && let Some(last) = candidates.last() {
+            count = candidates
+                .partition_point(|r| r.score > last.score)
+                .min(count);
+        }
+        let mut seen = HashSet::new();
+        let mut matches = Vec::new();
+        let mut start = 0;
+        for stop in [4, 16, IDENTIFIER_ROWS] {
+            let end = stop.min(count);
+            if start == end {
+                break;
+            }
+            let page = &candidates[start..end];
+            let ids_to_read: Vec<_> = page.iter().map(|r| r.row_id).collect();
+            let batch = self
+                .rows_by_id(&ids_to_read, &[TextMatch::TEXT], PublicationInvalid)
+                .await?;
+            if ids(&batch)?.values().as_ref() != ids_to_read {
+                return Err(StorageUnavailable);
+            }
+            let texts = strings(&batch, TextMatch::TEXT)?;
+            for (i, row) in page.iter().enumerate() {
+                let text = texts.value(i);
+                if let Some(excerpt) = crate::excerpt::identifier(text, query, cap)
+                    && (args.members.group_documents == Some(false)
+                        || seen.insert((&row.source, &row.root)))
+                {
+                    rows.push(Candidate {
+                        lexical: Some(row.score),
+                        ..row.clone()
+                    });
+                    matches.push((text.to_owned(), excerpt));
+                    if matches.len() == limit {
+                        return Ok(matches);
+                    }
+                }
+            }
+            start = end;
+        }
+        if candidates.len() > count || unresolved_tie {
+            if matches.is_empty() {
+                return Err(ScanLimitExceeded);
+            }
+            degraded.push(Lane::Lexical);
+        }
+        Ok(matches)
     }
 }

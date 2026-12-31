@@ -456,7 +456,10 @@ def test_team_drives(monkeypatch, subtests):
     app = {"tenant_id": group, "client_id": group, "client_secret": {"env": "APP_KEY"}}
     settings = {"app": app}
     members = [
-        graph_object("user", id=u, accountEnabled=True, mail=f"{u[0]}@example.org") for u in (a, b)
+        graph_object(
+            "user", id=u, accountEnabled=True, userType="Member", mail=f"{u[0]}@example.org"
+        )
+        for u in (a, b)
     ]
     listing = f"/v1.0/groups/{group}/members"
     replies = {listing: {"value": members}}
@@ -713,8 +716,10 @@ def test_team_drives(monkeypatch, subtests):
         patch.setattr(_http, "MAX_PAGES", 1)
         with pytest.raises(ValueError, match="request_limit"):
             grants()
-    del members[0]["accountEnabled"]
-    assert grants() == {left: (), right: both[right]} and listed() == known.keys()
+    for key in ("accountEnabled", "userType"):
+        with monkeypatch.context() as patch:
+            patch.delitem(members[0], key)
+            assert grants() == {left: (), right: both[right]} and listed() == known.keys()
     members.pop(0)
     members[0]["accountEnabled"] = False
     assert grants() == {left: (), right: ()} and not listed()

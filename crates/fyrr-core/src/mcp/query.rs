@@ -28,9 +28,9 @@ pub struct QueryMembers {
     /// Choose a single lane for `query` or `queries`. Omit for hybrid text search or a vector alone. With `sub_queries`, choose per entry instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retrieval: Option<Retrieval>,
-    /// With `query` or `queries`: `all` requires every term in the lexical lane only. Default `any`.
+    /// With `query` or `queries`: `all` requires every term in the lexical lane only. Default `any`. For a whole, case-sensitive code name use `identifier` with one lexical query and excerpt output. Checks at most 64 admitted records in BM25 order.
     pub query_match: Option<TermMatch>,
-    /// With `query` or `queries`: the edits of a character (insert, delete, substitute) a term of the text ranking may differ by from a word of a document; default 0. `auto` is 0 up to 2 characters of the term, 1 up to 5, 2 above. The first character is always exact. Not with `query_match` `all`, also not `0`.
+    /// With `query` or `queries`: the edits of a character (insert, delete, substitute) a term of the text ranking may differ by from a word of a document; default 0. `auto` is 0 up to 2 characters of the term, 1 up to 5, 2 above. The first character is always exact. Not with `query_match` `all` or `identifier`, also not `0`.
     pub query_fuzziness: Option<Fuzziness>,
     /// With `query` or `queries`: 1-8 attributes with a full-text index that the text ranking scores, each with a weight; default `searchable_text`. A string array attribute stands alone.
     #[schemars(length(min = 1, max = MAX_QUERY_ATTRIBUTES))]
@@ -58,13 +58,13 @@ pub enum Retrieval {
     Vector,
 }
 
-/// The `query_match` member of a JSON `query` request: whether a document
-/// needs every term of the text query or any one of them. Default `any`.
+/// Match any term (default), all terms, or a whole case-sensitive identifier within all-term candidates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TermMatch {
     All,
     Any,
+    Identifier,
 }
 
 /// The `query_fuzziness` member of a JSON `query` request: how many edits of a

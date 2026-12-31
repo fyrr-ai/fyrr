@@ -28,9 +28,27 @@ key and a frozen tree. Try these calls inside the live deployment.
 | `ask(path="nested.py")` | Partial outline including the import and inner function |
 | `ask(qualified="B.run")` | Both overloads with signatures |
 | `ask(name="π", body=80)` | Declaration and up to 80 more UTF-8 bytes |
+| `ask(identifier="žluť")` | One case-sensitive occurrence from the reader, with its record revision |
 | `ask(literal="ghost", path="a.py")` | Literal ranges including strings and comments |
 | `ask(pattern={"kind":"method","signature":"*int*"})` | Globs on fields of the same syntax node |
 | `ask(words="needle")` | Keyword excerpt. Add `hybrid=True` with an approved embedding configuration |
+
+[Identifier lookup](../../../docs/http-search.md#one-code-identifier) asks
+for one whole name with strong consistency. Use `literal` for substrings.
+The helper keeps the reader's excerpt and gives two ways to reopen it.
+
+- Within the record, `start` and `end` count Unicode codepoints. Pass this
+  half-open range with `record_id` and `record_revision` to `fetch`.
+- If the exact excerpt occurs once in the verified Git blob, `start_byte`
+  and `end_byte` locate its UTF-8 bytes. Read `start_line` through `end_line`
+  in the pinned file for the complete lines, including any indentation
+  stored in a preceding record. This requires access to the whole file.
+
+Repeated text gives `partial` with the record citation and no file
+coordinates. An excerpt absent from the pinned blob gives `changed`.
+The query adapter passes through `scan_limit_exceeded` so the helper
+reports `partial`. A complete empty page gives `missing`. Other reader
+failures give `unavailable`.
 
 The reader filters grants first. The replay assumes uniform file grants
 and one trusted tree per publication. It checks the Git blob ID before
@@ -60,7 +78,9 @@ YAML and Markdown check a workflow job and a heading outside a code fence.
 Python and shell check SQL table names inside literal arguments. The
 interpolated SQL example uses manual labels only. Each case includes a
 duplicate path, CRLF, Unicode, decoys and an unfinished edit. Syntax errors
-drop symbols but keep the text. An open Markdown fence hides headings
+drop symbols but keep the text. In notebooks this applies only to the
+broken cell. The replay checks duplicate names on either side of the edit
+and the corrected cell after sync. An open Markdown fence hides headings
 through the end of the file. Zig exercises text fallback.
 
 The [matrix](../parity/MATRIX.md) checks 56 syntax paths. Both builds

@@ -16,12 +16,12 @@ from lookup import BUDGET, attributes, documents, encode, lookup
 
 ROOT = Path(__file__).resolve().parents[3]
 ev = runpy.run_path(str(ROOT / "scripts/eval-retrieval"))
-from benchlib import Diagnostics, free_address  # noqa: E402
+from benchlib import Diagnostics, free_addresses  # noqa: E402
 
 
 def configure(work, readers=("ann", "ben"), source=""):
     work.mkdir()
-    writer, reader = free_address(), free_address()
+    writer, reader = free_addresses(2)
     env = dict(
         os.environ,
         VIRTUAL_ENV=str(ROOT / "connectors/.venv"),
@@ -114,7 +114,11 @@ def deployment(work, sections, files, revision, vectors=False, reader_binary=Non
             def query(user="ANN", **kwargs):
                 nonlocal calls, response_bytes
                 calls += 1
-                result = ev["post"](r, env["EVAL_" + user], "query", **kwargs)
+                status, result, _ = r.call(
+                    "POST", ev["PATH"] + "query", env["EVAL_" + user], encode(kwargs)
+                )
+                if status != 200 and (status, result) != (400, {"error": "scan_limit_exceeded"}):
+                    raise RuntimeError(f"query HTTP {status} {result}")
                 response_bytes += len(encode(result))
                 return result
 
@@ -190,6 +194,28 @@ def check_languages(ask, pin):
 
 
 def check_matches(ask, pin):
+    reply = ask(identifier="žluť")
+    assert reply["state"] == "ok"
+    (match,) = reply["items"]
+    assert match["path"] == "lib.rs" and match["excerpt"] == "fn žluť() {}"
+    assert match["record_id"] and match["record_revision"]
+    assert match["end"] - match["start"] == len(match["excerpt"])
+    src = pin.blobs["demo", "lib.rs"]
+    assert src[match["start_byte"] : match["end_byte"]] == match["excerpt"].encode()
+    assert match["start_line"] == match["end_line"] == 2
+    assert ask(identifier="ŽLUŤ") == {"state": "missing", "items": []}
+
+    # The preceding record holds the indentation of the nested declaration.
+    (inner,) = ask(identifier="inner")["items"]
+    assert inner["start"] == 0 and inner["excerpt"] == "def inner(): pass"
+    src = pin.blobs["demo", "nested.py"]
+    assert src.splitlines()[inner["start_line"] - 1] == b"    def inner(): pass"
+    repeated = ask(identifier="čaj")
+    assert repeated["state"] == "partial"
+    (hit,) = repeated["items"]
+    assert hit["excerpt"] == "  // čaj" and hit["record_id"] and hit["record_revision"]
+    assert not {"start_byte", "end_byte", "start_line", "end_line"}.intersection(hit)
+
     for name in NAMES:
         hits = ask(words=name)["items"]
         filtered = ask(words=name, name=name)["items"]
@@ -305,6 +331,8 @@ def test_candidate_limit(tmp_path, sections):
     fact = symbol("python", "run", "def run():", (0, len(data)))
     files = [File(f"{i}.py", data, [fact], repo="demo" if i < 249 else "other") for i in range(251)]
     with deployment(tmp_path / "limit", sections, files, "a" * 40) as (ask, *_):
+        assert ask(identifier="RUN") == {"state": "partial", "items": []}
+        assert ask(identifier="RUN", path="0.py") == {"state": "missing", "items": []}
         for field in ("name", "qualified"):
             query = {field: "run"}
             assert ask(repo="demo", **query)["state"] == "ambiguous"

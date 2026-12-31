@@ -911,6 +911,7 @@ impl PreparedReader {
                 .map(|(rank, candidate)| crate::search::SelectedHit {
                     candidate,
                     defer_root: false,
+                    identifier: None,
                     query: "",
                     query_index: None,
                     output: if rank

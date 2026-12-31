@@ -8,15 +8,16 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "connectors/tests/github")]
-from benchlib import Server, free_address  # noqa: E402
-from fake_github import FakeGitHub, FakeServer  # noqa: E402
+from benchlib import Server, free_addresses  # type: ignore[import-not-found]  # noqa: E402
+from fake_github import FakeGitHub, FakeServer  # type: ignore[import-not-found]  # noqa: E402
 
-FILES = {
+FILES: dict[str, str | bytes] = {
     "src/a.rs": "struct Mug;\nimpl Mug { fn tealeaves(&self) {} }\n",
     "src/b.py": "# 🍵\ndef refill():\n    return 'čaj cinderwalnut'\n",
     "src/c.ts": "export class Kettle { simmer() { return '茶' } }",
@@ -33,8 +34,8 @@ FILES = {
 
 
 @contextmanager
-def instance(folder, source=""):
-    port, admin = free_address(), free_address()
+def instance(folder, source="", *, binary=None, calls=None):
+    port, admin, second_port = free_addresses(3)
     env = dict(os.environ, VIRTUAL_ENV=str(ROOT / "connectors/.venv"))
     for name in ("HASH", "ENC", "ADMIN", "WRITE", "A", "B"):
         env[name] = ("fyrr_key_" if name in ("WRITE", "A", "B") else "") + secrets.token_hex(32)
@@ -73,18 +74,36 @@ public_url='http://{port}/mcp'
 user_requests_per_minute=10000
 {source}
 """)
-    command = [Path(sys.argv[1]).resolve(), "--config", config]
-    processes = []
+    command = [Path(binary or sys.argv[1]).resolve(), "--config", config]
+    processes = ExitStack()
 
     def cli(*args):
         return subprocess.check_output([*command, "writer", *args], env=env, text=True)
 
-    def start(role):
-        args = [role, "serve"] + (["--jobs", "1"] if role == "writer" else [])
-        processes.append(subprocess.Popen([*command, *args], env=env, stdout=subprocess.DEVNULL))
+    def stop(process):
+        process.terminate()
+        try:
+            process.wait(30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
-    def post(route, body, key="A"):
-        server = Server(admin if key == "WRITE" else port)
+    def start(role, reader_binary=None):
+        cmd, address = command, port
+        if reader_binary:
+            address = second_port
+            second = folder / "second.toml"
+            second.write_text(
+                config.read_text().replace(port, address).replace("/mirror'", "/second'")
+            )
+            cmd = [Path(reader_binary).resolve(), "--config", second]
+        args = [role, "serve"] + (["--jobs", "1"] if role == "writer" else [])
+        process = subprocess.Popen([*cmd, *args], env=env, stdout=subprocess.DEVNULL)
+        processes.callback(stop, process)
+        return partial(post, address=address)
+
+    def post(route, body, key="A", *, address=port):
+        server = Server(admin if key == "WRITE" else address)
         for _ in range(150):
             try:
                 status, result, _ = server.call(
@@ -93,6 +112,8 @@ user_requests_per_minute=10000
                     env[key],
                     json.dumps(body).encode() if body is not None else None,
                 )
+                if calls is not None:
+                    calls[route] += 1
                 if status != 503:
                     assert status == 200, (status, result)
                     return result
@@ -101,14 +122,10 @@ user_requests_per_minute=10000
             time.sleep(0.1)
         raise TimeoutError(route)
 
-    try:
+    with processes:
         cli("keys")
         cli("namespace", "create")
         yield cli, start, post
-    finally:
-        for process in processes:
-            process.terminate()
-            process.wait(30)
 
 
 def lifecycle(folder, world):
@@ -182,18 +199,20 @@ prose=false
         [hit] = hits("cinderwalnut")
         root = hit["root_id"]
         [doc] = fetch(root)["documents"]
+        original = files["src/b.py"]
+        assert isinstance(original, str)
         record = doc["connector_map"]["sections"][1]
         span = record["code_symbol"]["source_span"]
         assert (span["start_line"], span["end_line"]) == (2, 3)
         assert (
-            files["src/b.py"].encode()[span["start_byte"] : span["end_byte"]].decode()
+            original.encode()[span["start_byte"] : span["end_byte"]].decode()
             == doc["records"][1]["text"].rstrip()
         )
         assert "čaj" in doc["records"][1]["text"]
         assert not hits("excludedterm") and not hits("cinderwalnut", "B")
         world._tick += 1
         assert sync("idle", 0, (0, 0), "content") == initial
-        files["src/b.py"] = files["src/b.py"].replace("cinderwalnut", "olivewillow")
+        files["src/b.py"] = original.replace("cinderwalnut", "olivewillow")
         world.branch(1, files)
         sync("edit", 1, (1, 0), "content")
         assert not hits("cinderwalnut") and hits("olivewillow")

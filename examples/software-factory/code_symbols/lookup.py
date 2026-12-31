@@ -91,6 +91,7 @@ def lookup(
     repo=None,
     pattern=None,
     literal=None,
+    identifier=None,
     words=None,
     hybrid=False,
     body=0,
@@ -116,19 +117,29 @@ def lookup(
         if v is not None and not (path and not words and k in KEYS)
     ]
     order: dict = {"order_by": [{"field": "root_id", "direction": "asc"}]}
-    if words:
+    if identifier is not None:
+        if any(v is not None for v in (name, qualified, pattern, literal, words)) or hybrid or body:
+            raise ValueError("identifier takes only repository and path filters")
+        order = {
+            "query": identifier,
+            "retrieval": "lexical",
+            "query_match": "identifier",
+            "excerpt_chars": 512,
+            "text_hits": 1,
+        }
+    elif words:
         order = {"query": words, "output": "excerpt", "excerpt_chars": 120}
         if not hybrid:
             order["retrieval"] = "lexical"
     else:
         order["output"] = "metadata"
-    limit = LIMIT if words else 250
+    limit = 1 if identifier is not None else LIMIT if words else 250
     try:
         result = query(
             filter={"and": conditions},
             fields={
                 "include": [*BASE, "generated"]
-                if words or literal is not None
+                if words or literal is not None or identifier is not None
                 else [*BASE, "generated", "facts"]
             },
             limit=limit,
@@ -137,10 +148,14 @@ def lookup(
         )
     except (OSError, RuntimeError):
         return {"state": "unavailable"}
+    if identifier is not None and result.get("error") == "scan_limit_exceeded":
+        return {"state": "partial", "items": []}
     meta = result["metadata"]
     if meta["publication_id"] != pin.publication or meta["stale_version"]:
         return {"state": "changed"}
-    partial = bool(meta["degraded"] or len(result["hits"]) == limit)
+    partial = bool(meta["degraded"] or (identifier is None and len(result["hits"]) == limit))
+    if identifier is not None and result.get("truncated"):
+        return {"state": "partial", "items": []}
     items, seen = [], set()
     for hit in result["hits"]:
         attrs = hit["attributes"].copy()
@@ -151,13 +166,27 @@ def lookup(
         if blob_sha(data) != attrs["blob_sha"]:
             return {"state": "changed"}
         attrs["revision"] = pin.revisions[key[0]]
-        if words:
-            excerpt = hit["excerpt"]["text"]
-            raw = excerpt.encode()
+        if words or identifier is not None:
+            excerpt = hit["excerpt"]
+            raw = excerpt["text"].encode()
             start = data.find(raw)
+            if identifier is not None:
+                if not raw or start < 0:
+                    return {"state": "changed"}
+                # The record citation stays valid even when the file location is ambiguous.
+                attrs.update(
+                    source_id=hit["source_id"],
+                    root_id=hit["root_id"],
+                    record_id=hit["record_id"],
+                    record_revision=hit["revision"],
+                    start=excerpt["start"],
+                    end=excerpt["end"],
+                )
             if start >= 0 and start == data.rfind(raw):
                 attrs.update(location(data, start, start + len(raw)))
-            items.append(dict(attrs, match_source="text", excerpt=excerpt))
+            elif identifier is not None:
+                partial = True
+            items.append(dict(attrs, match_source="text", excerpt=excerpt["text"]))
         elif literal is not None:
             if key in seen or not literal:
                 continue
@@ -204,7 +233,7 @@ def lookup(
                         truncated=len(prefix) < len(text.encode()),
                     )
                 items.append(item)
-    if not words:
+    if not words and identifier is None:
         items.sort(
             key=lambda i: (
                 i["repo"],

@@ -140,7 +140,7 @@ A request is one of four kinds. This table shows which fields each kind accepts:
 | `exact` | Yes | Yes | No | No |
 | [`order: "updated_at"`](mcp-tools.md#search) | Yes | No | No | Yes |
 | [`order_by`, `offset`](mcp-tools.md#ordering-a-listing) | No | No | No | Yes |
-| `query_match`, `query_fuzziness`, `query_attributes` | With `query` | Yes | No | No |
+| `query_match`, `query_fuzziness`, `query_attributes` | With `query` | Except `identifier` | No | No |
 | `contains`, `phrase` | Yes | Yes | No | No |
 | `boosts` | Yes | Without `fusion` | No | No |
 | `caps`, `group_documents: false` | Yes | No | No | No |
@@ -413,6 +413,7 @@ one token. Your query goes through the same analyzer.
 | What must match | Use |
 | --- | --- |
 | At least one word (default) | Nothing to set |
+| One case-sensitive identifier occurrence | [`query_match: "identifier"`](#one-code-identifier) |
 | Every word of the query | [`query_match: "all"`](#all-words) |
 | Words in a certain attribute | [`contains`](#words-in-an-attribute) |
 | Words next to one another | [`phrase`](#a-phrase) |
@@ -425,6 +426,45 @@ one token. Your query goes through the same analyzer.
 meets them, also one that the vector found. `query_match`, `query_fuzziness` and
 `query_attributes` change the lexical lane alone. Next to them, the dense lane can still
 return a document that has none of the words. Add `retrieval: "lexical"` to prevent that.
+
+### One code identifier
+
+Needs v0.3.0.
+
+```json
+{"query":"load_entry","retrieval":"lexical","query_match":"identifier","limit":1,"text_hits":1,"excerpt_chars":512,"consistency":"strong"}
+```
+
+Use this for whole names in code, including references and comments.
+The query starts with a letter or underscore, contains letters, numbers or
+underscores and has at least one letter or number. The spelling and case
+must match. A neighboring Unicode letter, number or underscore disqualifies
+an occurrence. The reader treats record edges as boundaries.
+
+Send one `query` with lexical retrieval, relevance order and excerpt output.
+The usual consistency and limit defaults apply. The namespace must use the
+`simple` tokenizer and the query must yield at least one indexed term.
+The excerpt must fit the query in Unicode codepoints and `text_hits` must
+be positive. Disable any configured reranker. Boosts, caps,
+`query_attributes` and `query_fuzziness` are incompatible.
+
+After permissions and filters, the reader takes candidates as for `all`
+on `searchable_text`. It checks up to 64 records in BM25 and key order
+before grouping matching records by document. Use `group_documents: false`
+to keep separate matches from one document. Both `score` and the optional
+`lexical_score` keep the raw BM25 score. Neither the excerpt size nor
+the page size changes which record wins.
+
+When candidates remain after 64 checks or the index cannot resolve a tie
+within its fetch bound, a short page has `lexical` in `metadata.degraded`.
+With no proven hit the reader returns HTTP 400 `scan_limit_exceeded` instead.
+Narrow the filter to search fewer records. The limit is independent of
+`reader.filter_count_max_rows`. Check response truncation separately.
+
+Each excerpt shows the first matching line that fits, excluding LF or CRLF.
+If none fits, the reader returns a window containing the name. Ingest whole
+lines to preserve physical source lines. Use the record ID, revision and
+excerpt offsets with `fetch` to read the same passage.
 
 ### All words
 
