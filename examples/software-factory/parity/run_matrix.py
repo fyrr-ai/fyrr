@@ -452,10 +452,10 @@ def walks(rows, original, changed, python, web):
         *labelled("a.js", (49, 53)),
     ]
     builds = [
-        ("a/", original, [alias, *rust], []),
-        ("b/", changed, [replace(alias, target=direct.target), *rust], []),
-        ("", python, api, [("service.py", (112, 117)), ("wildcard.py", (138, 142))]),
-        ("", web, client, [("caller.ts", (60, 63)), ("rebound.js", (119, 122)), BINDING]),
+        ("a/", original, [alias, *rust]),
+        ("b/", changed, [replace(alias, target=direct.target), *rust]),
+        ("", python, api),
+        ("", web, client),
     ]
     site = PROJECT, "src/lib.rs", (136, 137)
     uncertain = all(
@@ -464,18 +464,16 @@ def walks(rows, original, changed, python, web):
         for view in (original, changed)
     )
     for name, incoming in (("callers", True), ("callees", False)):
-        checks = {}
-        for prefix, view, expected, empty in builds:
-            seeds: dict[tuple, Counter] = {}
+        checks: dict[str, bool] = {}
+        for prefix, view, expected in builds:
+            seeds: dict[tuple, Counter] = {seed: Counter() for seed in view.definitions}
             for edge in expected:
                 seed = edge.target if incoming else edge.caller
                 if seed is not None:
                     seeds.setdefault(seed, Counter())[edge] += 1
-            if not incoming:
-                for path, span in empty:
-                    seeds[PROJECT, path, span] = Counter()
-                    checks[path] = True
             for seed, delta in seeds.items():
+                if not incoming:
+                    checks.setdefault(prefix + seed[1], True)
                 delta.subtract(view.walk(seed, incoming=incoming))
                 # Incoming walks can share a target across dialects.
                 for edge, count in delta.items():

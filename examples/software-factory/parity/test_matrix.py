@@ -275,6 +275,13 @@ def test_release_controls(rows, monkeypatch, tmp_path):
         edges = walk(view, start, incoming=incoming)
         if incoming != callers or start[1] != seed:
             return edges
+        if fault == "invent":
+            if start[2] != (458, 467):
+                return edges
+            use = (matrix.PROJECT, seed, (650, 659))
+            return [matrix.graph.Edge(None if incoming else start, use, start, "confirmed_call")]
+        if not edges:
+            return edges
         if fault == "drop":
             return [e for e in edges if e.use[1] != "panel.jsx"]
         if fault == "duplicate":
@@ -290,6 +297,8 @@ def test_release_controls(rows, monkeypatch, tmp_path):
             (False, "form.tsx", "duplicate", "form.tsx"),
             (False, "api/m.py", "target", "api/m.py"),
             (True, "rebound.py", "site", "rebound.py"),
+            (True, "rebound.py", "invent", "rebound.py"),
+            (False, "rebound.py", "invent", "rebound.py"),
         ):
             changed = matrix.task_rows()
             matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)

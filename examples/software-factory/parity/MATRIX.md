@@ -151,9 +151,10 @@ three windows have no structural labels. Null means unmeasured.
   | `a.js` | `worker.js` | 1/2 | 1 | 2/2 | 2/2 |
   | `a.jsx` | `panel.jsx` | 1/2 | 1 | 2/2 | 2/2 |
 
-- For `callers` and `callees`, compare every direct result per definition
-  by caller, call token and target, including file and UTF-8 byte ranges.
-  Each direction reports failures by call site file. Both Rust builds have
+- For `callers` and `callees`, walk every definition in both directions,
+  including those with no expected calls. Compare the caller, call token
+  and target by file and UTF-8 byte range for each direct result. Report
+  failures by call site file. Both Rust builds have
   four calls. Changing the import moves only `rerun` to `b::retry`.
   Two TypeScript calls and one each in TSX, JSX and JavaScript reach
   `generated.ts` through the re-export. Python has three calls from functions,
