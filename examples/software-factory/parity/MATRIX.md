@@ -61,8 +61,9 @@ HTTP errors by status.
 - [Engram study](https://engineering.atlassian.com/blog/engram-memory-for-coding-agents)
   (2026-12-17) and [EAP plugin](https://github.com/atlassian-labs/atlassian-agent-plugins-beta/blob/d1356c9b621901ae4564c0fc712f5211a89a6043/docs/plugins/memory/README.md)
   0.1.1 (2026-12-09), TWG 1.3.7 upload and recall on connected GitHub or
-  Bitbucket. Gemini automation is unconfirmed. Both alternatives and all
-  live clients are disabled and untested. Target Claude Code 2.1.358,
+  Bitbucket. Gemini automation is unconfirmed. The release replay leaves both
+  alternatives and live clients untested. The [optional Loom replay](LOOM.md)
+  reports offline discovery and literal lookup separately. Target Claude Code 2.1.358,
   Codex 0.180.0 and Gemini CLI 0.74.1. No vendor scores enter the matrix.
 
 ## What counts
