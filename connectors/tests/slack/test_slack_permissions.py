@@ -10,8 +10,8 @@ import pytest
 from fyrr_connectors import ContractViolation, provider_info, testkit
 from fyrr_connectors.connector import EmailVerification, SyncKind
 from fyrr_connectors.runtime import encode, header_bytes
-from fyrr_connectors.slack import Slack
 from fyrr_connectors.slack.client import ApiError
+from fyrr_connectors.slack.connector import Slack
 
 GROUP = "grp:slack.com:T001:workspace"
 CONTAINER = "slack:T001:channel:C001"

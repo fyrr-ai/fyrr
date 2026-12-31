@@ -1,11 +1,4 @@
-"""Bundled Asana provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Asana"]
-
-
-def __getattr__(name):
-    if name == "Asana":
-        from .connector import Asana
-
-        return Asana
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

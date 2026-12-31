@@ -2,7 +2,8 @@
 
 from uuid import UUID
 
-from .._profiles import Principal, profiles
+from .._profiles import AccessToken as Profile
+from .._profiles import check_profiles, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 MAX_ACCOUNTS = 64
@@ -18,10 +19,6 @@ def valid_guid(value: object) -> bool:
     return guid.int != 0 and str(guid) == value
 
 
-class Profile(Principal):
-    access_token: Secret = secret(description="Personal Microsoft Entra access token")
-
-
 class Settings(ConfigModel):
     profiles: list[Profile] = profiles()
     api_endpoint: str = setting(
@@ -31,12 +28,11 @@ class Settings(ConfigModel):
     access_token: Secret = secret(description="Microsoft Entra access token for this environment")
 
     def __post_init__(self):
-        users = {p.user_id for p in self.profiles}
-        if len(users) != len(self.profiles) or not all(map(valid_guid, users)):
+        if len({p.user_id for p in self.profiles}) != len(self.profiles) or not all(
+            valid_guid(p.user_id) for p in self.profiles
+        ):
             raise ConfigError("settings.profiles", "use unique lowercase Dataverse user GUIDs")
-        tokens = {self.access_token, *(p.access_token for p in self.profiles)}
-        if len(tokens) != len(self.profiles) + 1:
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
+        check_profiles(self)
 
 
 class Scope(ConfigModel):

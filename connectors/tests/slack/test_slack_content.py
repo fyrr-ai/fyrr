@@ -10,9 +10,9 @@ from slack_kit import Index
 from fyrr_connectors import testkit
 from fyrr_connectors.arrow import rows_to_json
 from fyrr_connectors.provider import provider_info
-from fyrr_connectors.slack import Slack, connector
+from fyrr_connectors.slack import connector
 from fyrr_connectors.slack.client import ApiError
-from fyrr_connectors.slack.connector import root
+from fyrr_connectors.slack.connector import Slack, root
 from fyrr_connectors.slack.feeds import TARGET, timestamp
 from fyrr_connectors.slack.windows import Message, build
 

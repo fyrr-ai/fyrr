@@ -2,15 +2,12 @@
 
 import re
 
-from .._profiles import Principal, profiles
+from .._profiles import AccessToken as Profile
+from .._profiles import ProfiledSettings, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
-class Profile(Principal):
-    access_token: Secret = secret(description="Reader's personal Bitbucket bearer token")
-
-
-class Settings(ConfigModel):
+class Settings(ProfiledSettings):
     profiles: list[Profile] = profiles()
     access_token: Secret = secret(
         description="Bitbucket bearer token with pull request read access"
@@ -20,17 +17,6 @@ class Settings(ConfigModel):
         default="https://api.bitbucket.org",
         pattern=ORIGIN,
     )
-
-    def __post_init__(self):
-        if self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
-        if any(p.user_id != p.user_id.strip() for p in self.profiles):
-            raise ConfigError("settings.profiles.user_id", "unexpected whitespace")
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        tokens = {self.access_token, *(p.access_token for p in self.profiles)}
-        if len(tokens) != 1 + len(self.profiles):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
 
 
 SLUG = r"^[a-z0-9_.-]{1,100}$"

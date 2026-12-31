@@ -2,7 +2,7 @@
 
 import re
 
-from .._profiles import Principal, profiles
+from .._profiles import Principal, check_profiles, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 # Match one path segment in both Python and the writer's JSON Schema engine.
@@ -23,17 +23,11 @@ class Settings(ConfigModel):
     token_secret: Secret = secret(description="BookStack API token secret")
 
     def __post_init__(self):
-        if self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
-        if any(p.user_id != p.user_id.strip() for p in self.profiles):
-            raise ConfigError("settings.profiles.user_id", "unexpected whitespace")
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        parts = [self.token_id, self.token_secret]
-        for profile in self.profiles:
-            parts.extend((profile.token_id, profile.token_secret))
-        if len(set(parts)) != len(parts):
-            raise ConfigError("settings", "use separate token IDs and secrets for each account")
+        check_profiles(
+            self,
+            message="use separate token IDs and secrets for each account",
+            path="settings",
+        )
 
 
 class Scope(ConfigModel):

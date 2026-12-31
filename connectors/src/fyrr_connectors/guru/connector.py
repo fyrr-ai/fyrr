@@ -11,7 +11,7 @@ from .. import _http
 from .._delegated import DelegatedSnapshot
 from .._html import text
 from .._profiles import Principal
-from .._snapshot import MAX_KNOWN, Document, Grant
+from .._snapshot import Document, Grant
 from .._snapshot_http import client
 from ..arrow import Upsert
 from ..config import ConfigError
@@ -215,20 +215,11 @@ class Guru(DelegatedSnapshot[Settings, Scope]):
         # A legacy revision cannot identify its collection during a partial walk.
         return "forbidden"
 
-    def _confirm_roots(self, known: dict[str, str], missing: set[str]) -> set[str]:
-        self._known = known
-        return super()._confirm_roots(known, missing)
-
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
         if self.context.scope.collection_id:
             yield from super().listing(cursor)
             return
-        roots = self._roots({}) | self._roots({})
-        if self._unread_parts:
-            self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
-            roots.update(root for root in self._known if self._unread_reason(root))
-        complete = not self._unread_parts or self.context.next_revisions is not None
-        yield from self.listing_batches(cursor, sorted(roots), lambda: complete)
+        yield from self._partial_listing(cursor)
 
     def _cards(self, api, collection: str) -> Iterator[dict]:
         if self.context.scope.collection_id:

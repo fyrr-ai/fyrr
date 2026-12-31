@@ -1,11 +1,4 @@
-"""Bundled Airtable provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Airtable"]
-
-
-def __getattr__(name):
-    if name == "Airtable":
-        from .connector import Airtable
-
-        return Airtable
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

@@ -12,8 +12,9 @@ import io
 import json
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, ClassVar
 
 import requests
 from requests.adapters import BaseAdapter
@@ -158,3 +159,80 @@ class KeepAliveHandler(JsonHandler):
     protocol_version = "HTTP/1.1"
     # Headers and body are two writes; Nagle would hold the second for 40 ms.
     disable_nagle_algorithm = True
+
+
+@dataclass
+class BaseIndex:
+    """Shared worker-style revision view and acknowledgment harness for stateful fakes."""
+
+    _provider: ClassVar[type[Any]]
+    _settings_cls: ClassVar[type[Any]]
+    _scope_cls: ClassVar[type[Any]]
+    _source_id: ClassVar[str]
+
+    world: object
+    mode: str = "fixed"
+    readers: tuple[str, ...] = ("grp:staff",)
+    settings: dict[str, Any] = field(default_factory=dict)
+    scope: dict[str, Any] = field(default_factory=dict)
+    revisions: dict[str, str] = field(default_factory=dict)
+    published: dict[str, dict[str, Any]] = field(default_factory=dict)
+    cursor: str | None = None
+    limits: Any = None
+
+    def __post_init__(self) -> None:
+        if self.limits is None:
+            from fyrr_connectors.connector import Limits
+
+            self.limits = Limits(max_rows=100, max_bytes=1 << 20, document_max_bytes=1 << 16)
+
+    def connector(self):
+        from fyrr_connectors.connector import SourceContext
+
+        pages = iter([list(self.revisions.items())])
+        return self._provider(
+            SourceContext(
+                source_id=self._source_id,
+                permissions=self.mode,
+                readers=self.readers,
+                settings=self._settings_cls.parse(self.settings),
+                scope=self._scope_cls.parse(self.scope),
+                limits=self.limits,
+                lookup_revisions=lambda roots: {
+                    root: self.revisions[root] for root in roots if root in self.revisions
+                },
+                next_revisions=lambda: next(pages, []),
+            )
+        )
+
+    def run(self, kind: str = "content", cursor: str | None = None):
+        return self.connector().run(kind, cursor)
+
+    def _apply_change(self, change: dict[str, Any]) -> None:
+        root = change["root_id"]
+        if change["op"] == "delete":
+            self.revisions.pop(root, None)
+            self.published.pop(root, None)
+        elif not any("\0" in section["text"] for section in change["sections"]):
+            self.revisions[root] = change["source_revision"]
+            self.published[root] = change
+
+    def apply(self, batch):
+        from fyrr_connectors.arrow import rows_to_json
+
+        changes = rows_to_json(batch.changes)
+        for change in changes:
+            self._apply_change(change)
+        self.cursor = batch.cursor
+        return changes
+
+    def sync(self):
+        changes = {}
+        for batch in self.run(cursor=self.cursor):
+            changes.update((change["root_id"], change) for change in self.apply(batch))
+        return changes
+
+    def listing(self):
+        parts = list(self.run("reconcile"))
+        assert parts[-1].complete
+        return {root for part in parts for root in part.root_ids}

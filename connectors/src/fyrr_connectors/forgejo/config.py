@@ -1,7 +1,7 @@
 """One Forgejo repository per source."""
 
 from ..config import ORIGIN, ConfigModel, Secret, secret, setting
-from ..gitea.config import SLUG_PATTERN, check_scope, check_settings
+from ..gitea.config import Scope
 
 
 class Settings(ConfigModel):
@@ -14,27 +14,5 @@ class Settings(ConfigModel):
         pattern=ORIGIN,
     )
 
-    def __post_init__(self):
-        check_settings(self)
 
-
-class Scope(ConfigModel):
-    owner: str = setting(
-        description="User or organization owning the repository", pattern=SLUG_PATTERN
-    )
-    repository: str = setting(description="Repository name", pattern=SLUG_PATTERN)
-    issues: bool = setting(description="Include issues", default=True)
-    pull_requests: bool = setting(description="Include pull requests", default=True)
-    comments: bool = setting(
-        description="Include issue comments and pull request reviews", default=True
-    )
-    prose: bool = setting(description="Include Markdown and text files", default=True)
-    code: bool = setting(description="Include source code files", default=False)
-    branch: str | None = setting(
-        description="Repository branch (defaults to the repository default branch)",
-        default=None,
-        pattern=r"^[^\s\x00]+$",
-    )
-
-    def __post_init__(self):
-        check_scope(self)
+__all__ = ["Scope", "Settings"]

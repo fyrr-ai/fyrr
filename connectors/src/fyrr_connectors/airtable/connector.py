@@ -10,7 +10,7 @@ from .._delegated import DelegatedSnapshot
 from .._http import entries
 from .._profiles import Principal
 from .._snapshot import Document, Grant
-from .._snapshot_http import client
+from .._snapshot_http import bearer_client
 from .config import FIELD_ID, TABLE_ID, Scope, Settings
 
 PAGE_SIZE = 100
@@ -175,8 +175,7 @@ class Airtable(DelegatedSnapshot[Settings, Scope]):
         return None
 
     def _client(self):
-        settings = self.context.settings
-        return client(settings.api_endpoint, {"Authorization": f"Bearer {settings.token.reveal()}"})
+        return bearer_client(self.context.settings)
 
     def access(self) -> dict[str, Grant]:
         # Without profiles the delegated scan would clear grants without checking the schema.

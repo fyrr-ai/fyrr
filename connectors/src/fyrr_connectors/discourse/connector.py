@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import datetime
 from http.cookiejar import DefaultCookiePolicy
 from typing import TypeVar
 
@@ -10,7 +10,7 @@ from .._delegated import PublicSnapshot
 from .._html import text
 from .._http import MAX_ENTRIES, entries
 from .._snapshot import Document, Snapshot
-from .._snapshot_http import client
+from .._snapshot_http import client, parse_iso_utc
 from ..arrow import Delete
 from ..connector import ListingBatch
 from .categories import categories, positive_id, uncategorized
@@ -220,13 +220,7 @@ def _topic(client, topic: int, seen: set[int]) -> Iterator[Document | None]:
 
 
 def _timestamp(value) -> datetime:
-    try:
-        stamp = datetime.fromisoformat(value)
-        if stamp.tzinfo is not None:
-            return stamp.astimezone(UTC)
-    except (TypeError, ValueError, OverflowError):
-        pass
-    raise ValueError("discourse_post_invalid")
+    return parse_iso_utc(value, error="discourse_post_invalid")
 
 
 def _documents(

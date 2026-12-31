@@ -1,11 +1,4 @@
-"""Discover Azure Blob settings without importing the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["AzureBlob"]
-
-
-def __getattr__(name):
-    if name == "AzureBlob":
-        from .connector import AzureBlob
-
-        return AzureBlob
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

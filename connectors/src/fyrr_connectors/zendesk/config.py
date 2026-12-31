@@ -2,15 +2,12 @@
 
 from typing import Literal
 
-from .._profiles import Principal, profiles
+from .._profiles import AccessToken as Profile
+from .._profiles import ProfiledSettings, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
-class Profile(Principal):
-    access_token: Secret = secret(description="Reader's Zendesk OAuth access token")
-
-
-class Settings(ConfigModel):
+class Settings(ProfiledSettings):
     profiles: list[Profile] = profiles()
     api_endpoint: str = setting(
         description="Brand-specific Zendesk HTTPS origin without a path",
@@ -20,15 +17,6 @@ class Settings(ConfigModel):
         description="Agent OAuth token with tickets:read for ticket sources",
         required=False,
     )
-
-    def __post_init__(self):
-        if self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        tokens = {self.access_token, *(p.access_token for p in self.profiles)}
-        if len(tokens) != 1 + len(self.profiles):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
 
 
 class Scope(ConfigModel):

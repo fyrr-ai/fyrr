@@ -1,9 +1,11 @@
 """Count requests across retries and delegated scans of folders with stable file IDs."""
 
 import json
+import sys
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from documents import PAGE_ONE, pdf, word
 from fake_http import KeepAliveHandler, Serving
 from file_scans import TALK, check_blank_retry, scan, talk_sections
 from test_box import FILE as BOX
@@ -11,8 +13,8 @@ from test_dropbox import DOWNLOAD, FOLDER, LIST, file, metadata
 from test_sharepoint import DRIVE, DRIVES, ITEM, LIBRARY, SITE, SITE_PATH, URL, USERS, library_files
 from test_sharepoint import LIST as PAGES
 
-from fyrr_connectors import _delegated, _http, _snapshot
-from fyrr_connectors.arrow import rows_to_json
+from fyrr_connectors import _delegated, _http, _snapshot, testkit
+from fyrr_connectors.arrow import Location, rows_to_json
 from fyrr_connectors.validate import MAX_CURSOR_BYTES
 
 SCOPES = {
@@ -173,6 +175,51 @@ def folder(request, monkeypatch):
             return scan(provider, settings, scope, known, readers=readers, **kwargs)
 
         yield provider, populate, source, known, calls, denied
+
+
+def test_file_documents_matrix(monkeypatch):
+    """File.render across PDF/DOCX/XLSX/PPTX extraction, blank removal, quarantine and errors."""
+    limits = testkit.DEFAULT_LIMITS
+    for name, data, expected, location in (
+        ("Manual.PDF", pdf(), "Manual.PDF\n\n[Page 1]\nDocument number 42", PAGE_ONE),
+        ("Guide.docx", word("Příliš 東京"), "Guide.docx\n\nPříliš 東京", None),
+        ("Empty.docx", word(""), None, None),
+        ("Bad.docx", b"broken", "\0", None),
+        ("Bad.XlSx", b"broken", "\0", None),
+        ("Bad.pptx", b"broken", "\0", None),
+    ):
+        item = _snapshot.File(
+            "demo:1",
+            "demo-file",
+            "https://example.test/1",
+            name,
+            version="1",
+            size=len(data),
+            read=lambda d=data: d,
+        )
+        rendered = item.render(("grp:staff",), limits)
+        if expected is None:
+            assert rendered is None
+        else:
+            assert rendered is not None
+            assert rendered.sections[0].text == expected
+            if location is not None:
+                assert rendered.sections[0].location == Location(**location)
+            if expected == "\0":
+                assert rendered.source_revision.startswith("invalid:")
+    item = _snapshot.File(
+        "demo:1",
+        "demo-file",
+        "https://example.test/1",
+        "Manual.pdf",
+        version="1",
+        size=len(pdf()),
+        read=pdf,
+    )
+    for executable in ("/bin/false", "/missing/fyrr-doc-worker"):
+        monkeypatch.setattr(sys, "executable", executable)
+        with pytest.raises(RuntimeError, match="document_worker_failed"):
+            item.render(("grp:staff",), limits)
 
 
 def test_subtitles(folder):

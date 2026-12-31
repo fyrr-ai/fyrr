@@ -2,7 +2,7 @@
 
 import re
 
-from .._profiles import Principal, profiles
+from .._profiles import Principal, check_app_auth, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 SYS_ID = re.compile(r"[0-9a-f]{32}")
@@ -30,27 +30,11 @@ class Settings(ConfigModel):
     app: App | None = setting(description="ServiceNow OAuth client credentials", default=None)
 
     def __post_init__(self):
-        if (self.access_token is None) == (self.app is None):
-            raise ConfigError("settings", "set exactly one of access_token or app")
-        if self.app and not re.fullmatch(
-            r"https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.service-now\.com",
-            self.api_endpoint,
-        ):
-            raise ConfigError(
-                "settings.api_endpoint", "use a ServiceNow instance endpoint with app"
-            )
-        if self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
-        if any(not SYS_ID.fullmatch(p.user_id) for p in self.profiles):
-            raise ConfigError(
-                "settings.profiles.user_id", "expected a lowercase hexadecimal sys_id"
-            )
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        content = self.app.client_secret if self.app else self.access_token
-        tokens = {content, *(p.access_token for p in self.profiles)}
-        if len(tokens) != 1 + len(self.profiles):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
+        check_app_auth(
+            self,
+            endpoint_error="use a ServiceNow instance endpoint with app",
+            endpoint_pattern=r"https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.service-now\.com",
+        )
 
 
 class Scope(ConfigModel):
