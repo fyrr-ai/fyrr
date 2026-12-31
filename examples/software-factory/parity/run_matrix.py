@@ -920,7 +920,8 @@ def references(rows, files, read):
             rows[f"fyrr/{key}/call"] = calls(current, path, gold, {})
             continue
         rows[f"fyrr/{key}/call"] = calls(current, path, gold)
-        covered = current.coverage[PROJECT, path].semantic_coverage
+        coverage = current.coverage.get((PROJECT, path))
+        covered = coverage.semantic_coverage if coverage is not None else None
         resolved = calls(current, path, gold, USES.get(key, {}))
         resolved["metrics"]["coverage"] = covered
         if covered != (sum(bool(t) for t in gold.values()), len(gold)):
