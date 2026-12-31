@@ -2,7 +2,7 @@
 
 import json
 from base64 import urlsafe_b64encode
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Mapping
 from typing import Literal, NamedTuple, NotRequired, TypedDict
 
@@ -117,12 +117,23 @@ def impact(
     def cite(site: Site) -> dict[str, str]:
         return {"repo": site[0][0], "file": site[1], **records[site[:2]].cite(site)}
 
-    incoming: dict[Site, list[Edge]] = defaultdict(list)
+    incoming: dict[Site, dict[Site, Edge]] = defaultdict(dict)
+    uses: Counter[Site] = Counter()
     for edge in view.edges:
         if edge.target is None:
             gaps.add("unresolved_calls")
-        elif len(incoming[edge.target]) <= fanout:
-            incoming[edge.target].append(edge)
+            continue
+        # Keep the first fanout uses in order. A later call can improve the
+        # evidence for an admitted caller without admitting another caller.
+        uses[edge.target] += 1
+        callers = incoming[edge.target]
+        other = edge.caller or edge.use
+        previous = callers.get(other)
+        if previous is None:
+            if uses[edge.target] <= fanout:
+                callers[other] = edge
+        elif previous.kind != "confirmed_call" and edge.kind == "confirmed_call":
+            callers[other] = edge
 
     pre: list[Citation] = []
     code: list[Finding] = []
@@ -169,11 +180,9 @@ def impact(
         elif node != root:
             code.append({"path": path})
 
-        edges = incoming[node]
-        if len(edges) > fanout:
+        if uses[node] > fanout:
             gaps.update(("fanout_limit", "truncated"))
-        for edge in edges[:fanout]:
-            other = edge.caller or edge.use
+        for other, edge in incoming[node].items():
             if other in trail:
                 gaps.add("cycle")
                 continue

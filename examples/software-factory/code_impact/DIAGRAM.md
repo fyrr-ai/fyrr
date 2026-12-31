@@ -39,6 +39,12 @@ The full output also includes the crate definition at offset zero and a
 namesake controls. The diagram inherits those evidence classes. A test
 association alone draws no arrow. Coverage stays unknown.
 
+For each changed definition, the report shows one path per caller.
+When the same function imports or references a target and then calls it,
+the first confirmed call to that target supplies the evidence. The fanout
+limit still counts uses in order. A later call can improve an existing
+row without adding another caller or clearing the truncation warning.
+
 For each request, the trusted runner checks current grants and source bytes,
 runs [impact](__init__.py) with current build stamps and passes the result
 directly to [diagram](diagram.py). Each number indexes `evidence` from one.
