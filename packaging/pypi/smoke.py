@@ -2,10 +2,12 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 from select import select
 
@@ -30,7 +32,12 @@ def smoke(wheel: Path, sdk: Path, root: Path) -> None:
     ]
     env = dict(os.environ, XDG_STATE_HOME=str(root / "state"))
     with subprocess.Popen(
-        command, cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        command,
+        cwd=root,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        start_new_session=True,
     ) as server:
         assert server.stdin and server.stdout
         writer, reader = server.stdin, server.stdout
@@ -79,8 +86,12 @@ def smoke(wheel: Path, sdk: Path, root: Path) -> None:
             writer.close()
             try:
                 server.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                server.kill()
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                # wait() may have reaped uvx before raising KeyboardInterrupt.
+                if server.returncode is None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(server.pid, signal.SIGKILL)
+                    server.wait()
                 raise
         if server.returncode:
             raise RuntimeError(f"fyrr mcp exited with {server.returncode}")
