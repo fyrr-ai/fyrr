@@ -340,6 +340,7 @@ pub(super) async fn execute(
 ) -> Result<WriteResponse, ApiError> {
     let super::Admitted {
         key,
+        namespace_admin,
         schema,
         batches,
         room,
@@ -378,11 +379,16 @@ pub(super) async fn execute(
             .as_ref()
             .filter(|(h, _)| h.content.is_some())
             .ok_or(ApiError::KEY_INVALID)?;
-        let retry = Retry::bind(head, &subject, &key, payload, large)?;
+        let retry = Retry::bind(head, &subject, &key, payload, large && namespace_admin)?;
         if let Some(receipt) = retry.lookup(head)? {
             drop((turn, shared_turn, room, body));
             durable(config).await?;
             return Ok(receipt);
+        }
+        // An existing receipt needs only the usual write permission.
+        // A new large write also needs namespace admin on this attempt.
+        if large && !namespace_admin {
+            return Err(ApiError::ROW_TOO_LARGE);
         }
         Some(retry)
     } else {

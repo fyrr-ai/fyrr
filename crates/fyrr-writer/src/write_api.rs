@@ -513,9 +513,9 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     }
     // The key is checked as the request arrives; a key revoked afterwards does
     // not cancel a write that was already accepted.
-    let grant = api
+    let (grant, namespace_admin) = api
         .keys
-        .check(
+        .check_with_scope(
             config,
             request.headers(),
             &[ApiKeyRole::Write],
@@ -528,7 +528,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     let config = &config.named(namespace);
     if issue {
         let _permit = api.capacity.try_acquire().map_err(|_| ApiError::BUSY)?;
-        return retry::issue(config, &grant.subject).await;
+        return retry::issue(config, &grant.subject, namespace_admin).await;
     }
     let headers = request.headers();
     json_headers(headers)?;
@@ -540,7 +540,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     if length.is_some_and(|length| length > max) {
         return Err(ApiError::BODY_TOO_LARGE);
     }
-    let done = submit(api, config, request.into_body(), grant).await?;
+    let done = submit(api, config, request.into_body(), grant, namespace_admin).await?;
     Ok(Json(done).into_response())
 }
 
@@ -549,6 +549,7 @@ async fn submit(
     config: &Config,
     body: Body,
     grant: fyrr_core::identity::ApiKeyGrant,
+    namespace_admin: bool,
 ) -> Result<WriteResponse, ApiError> {
     let admin = grant.roles.contains(&ApiKeyRole::Admin);
     let upload = api.uploads.try_acquire().map_err(|_| ApiError::BUSY)?;
@@ -592,6 +593,7 @@ async fn submit(
     let removals = api.removals.clone();
     let held = Admitted {
         key,
+        namespace_admin,
         schema: api.schema.clone(),
         batches: api.batches.clone(),
         room,
@@ -651,6 +653,7 @@ fn parsed(bytes: &[u8], admin: bool) -> Result<Payload, ApiError> {
 
 /// What an admitted request holds, or may take, while it is prepared.
 struct Admitted {
+    namespace_admin: bool,
     key: Option<(String, String, String)>,
     schema: SchemaAccess,
     batches: Arc<Semaphore>,

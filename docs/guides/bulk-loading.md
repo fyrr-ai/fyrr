@@ -71,8 +71,10 @@ done
 ([request limits](../http-write.md#request-limits)). For a longer document, use
 [sections](../http-write.md#sections-needs-v030) in one row (needs v0.3.0).
 If a row exceeds that limit with section text included, first publish a small
-document in the namespace and declare all attributes. Get an idempotency key
-for the large batch. Omit settings and filter writes from that batch.
+document in the namespace and declare all attributes. An administrator with
+`write` and `admin` for the namespace and no `sources` restriction must get an
+idempotency key and submit the large batch with the same API key. Omit settings
+and filter writes from that batch.
 To load more documents, send several batches at the same time, and never the same `id`
 in two of them. The writer takes 8 requests at a time and answers a ninth with `503 busy`.
 

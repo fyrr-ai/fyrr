@@ -524,6 +524,7 @@ async fn identity_write_api_a_later_request_on_the_same_documents_is_published_a
     let book = |id| json!({"id":id,"sections":sections,"readers":["usr:x","usr:y"]});
     let never = json!({"field":"tag","op":"eq","value":"missing"});
     let key = super::lost_answers::write_key(&writer).await;
+    let pending = super::lost_answers::write_key(&writer).await;
     let calls = root.embedding.calls();
     let before = hosts::publication(&config).await.1.publication_id;
     let mut new_field = book("private");
@@ -627,6 +628,41 @@ async fn identity_write_api_a_later_request_on_the_same_documents_is_published_a
             .await
             .num_rows(),
         1
+    );
+
+    // Check issuance and use separately across a restart. A published
+    // answer is still available with write permission alone.
+    let keys = root.join("roles.toml");
+    let original = std::fs::read_to_string(&config).unwrap();
+    let post = async |body: &Value| writer.post(ADMIN_KEY, "dense-fixture", body).await;
+    let large = |key: &Value| json!({"idempotency_key":key,"upserts":[book("gone")]});
+    let too_large = (413, json!({"error":"row_too_large"}));
+    for roles in [
+        "roles=['write']",
+        "roles=['write','admin']\nsources=['_api']",
+    ] {
+        std::fs::write(
+            &keys,
+            original.replace_exactly("roles=['write','admin']", roles, 1),
+        )
+        .unwrap();
+        publish_keys(&keys);
+        assert_eq!(
+            post(&earlier).await,
+            (200, json!({"upserted":3,"deleted":0}))
+        );
+        assert_eq!(post(&large(&pending)).await, too_large);
+        let ordinary = super::lost_answers::write_key(&writer).await;
+        assert_eq!(post(&large(&ordinary)).await, too_large);
+        assert_eq!(root.embedding.calls(), calls);
+        publish_keys(&config);
+        assert_eq!(post(&large(&ordinary)).await, too_large);
+        let small = json!({"idempotency_key":ordinary,"upserts":[row("small","ok")]});
+        assert_eq!(post(&small).await.0, 200);
+    }
+    assert_eq!(
+        post(&large(&pending)).await,
+        (409, json!({"error":"idempotency_key_invalid"}))
     );
     // A second service can commit while this one is still embedding.
     let mut writer = writer;

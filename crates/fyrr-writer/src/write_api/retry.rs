@@ -17,7 +17,11 @@ fn token(head: &ServingHead, subject: &str, at: u64, nonce: &str) -> String {
     format!("{at}.{nonce}.{binding}")
 }
 
-pub(super) async fn issue(config: &Config, subject: &str) -> Result<Response, ApiError> {
+pub(super) async fn issue(
+    config: &Config,
+    subject: &str,
+    namespace_admin: bool,
+) -> Result<Response, ApiError> {
     let (existing, _) = resolve_namespace(config, None).await?;
     let (head, policy) = existing.ok_or(WriterError::NamespaceNotPublished)?;
     let content = head
@@ -27,13 +31,17 @@ pub(super) async fn issue(config: &Config, subject: &str) -> Result<Response, Ap
     if policy.read_only {
         return Err(WriterError::NamespaceReadOnly.into());
     }
-    // Keep the 36-byte nonce and its 128 random bits. Older writers can
-    // still validate this opaque key for ordinary writes.
-    let mut bytes = [0; 24];
-    bytes[..8].copy_from_slice(&content.sequence.to_be_bytes());
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes[8..])
-        .map_err(|_| WriterError::RuntimeUnavailable)?;
-    let nonce = format!("pub-{}", URL_SAFE_NO_PAD.encode(bytes));
+    let nonce = if namespace_admin {
+        // Keep the 36-byte nonce and its 128 random bits. Older writers
+        // can still validate this opaque key for ordinary writes.
+        let mut bytes = [0; 24];
+        bytes[..8].copy_from_slice(&content.sequence.to_be_bytes());
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes[8..])
+            .map_err(|_| WriterError::RuntimeUnavailable)?;
+        format!("pub-{}", URL_SAFE_NO_PAD.encode(bytes))
+    } else {
+        execute::new_id()?
+    };
     let idempotency_key = token(&head, subject, generation(&head), &nonce);
     Ok(Json(fyrr_core::http_api::WriteKey { idempotency_key }).into_response())
 }

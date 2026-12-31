@@ -235,13 +235,16 @@ staff can read the first page and operations can read both.
   vectors still count. The original request must fit the body limit.
 - If any upsert exceeds 1 MiB **including** section text, get an
   [idempotency key](#use-an-idempotency-key) from a v0.3.0 writer **before**
-  sending the request. To start a namespace, first publish a small document
+  sending the request. Use the same API key for both steps. It must have
+  `write` and `admin` for the namespace and **no** `sources` restriction at
+  both steps. A `namespace_prefix` can still limit the namespaces it serves.
+  To start a namespace, first publish a small document
   with its readers and declare the attributes you need. Settings alone do
   not enable keys.
 - Use only declared attributes throughout that batch. Omit `settings`,
   `delete_where` and `patch_where`. The writer returns `413 row_too_large` for
-  a missing key, a key from a pre-v0.3.0 writer or a filter write in that
-  batch. Keyed settings and schema changes give
+  a missing key, a key from a pre-v0.3.0 writer, insufficient scope for a
+  large upsert or a filter write in that batch. Keyed settings and schema changes give
   `409 idempotency_schema_change`.
 - After JSON decoding, all section texts together must fit
   [`writer.document_max_bytes`](reader-writer.md#document-size) (8 MiB by
@@ -620,7 +623,8 @@ the same API key. A fresh key would start a new write.
 - **If it was not committed,** it is judged like a first attempt, including the
   document check below for large rows. A namespace frozen meanwhile refuses it.
 - **Every attempt is authorized again.** The key still needs `write` for the namespace, and
-  `admin` for filters and conditions.
+  `admin` for filters and conditions. The [additional permissions for a large
+  upsert](#sections-needs-v030) apply only when there is no saved answer.
 - **Attempts at the same time** can each prepare rows and pay for embeddings. Only one is
   applied.
 - **A published write uses the key up,** also with zero matches or only skipped changes, and
@@ -720,7 +724,7 @@ that it [inferred](tuning.md#inferred-attributes).
 | `body_too_large` | `413` | The body is over its limit. | Split the request. |
 | `too_many_rows` | `413` | More than 50,000 upserts, patches and deletes. | Split the request. |
 | `request_too_large` | `413` | The records, or their readers and metadata, are too large together. | Split the request. |
-| `row_too_large` | `413` | One row exceeds 1 MiB excluding section text, or the request cannot use the [section text exception](#sections-needs-v030). | Shorten the row, or use a key from a v0.3.0 writer with an existing schema and no settings or filter writes. |
+| `row_too_large` | `413` | One row exceeds 1 MiB excluding section text, or the request cannot use the [section text exception](#sections-needs-v030). | Shorten the row or follow the [large upsert requirements](#sections-needs-v030). |
 | `text_too_large` | `413` | One text is over 16 KiB. | Split the text into [sections](#sections-needs-v030). |
 | `document_too_large` | `413` | One document is over the writer's [`document_max_bytes`](reader-writer.md#writer) or `commit.group_max_bytes`. | Shorten it, or raise the setting. |
 | `settings_too_large` | `413` | `settings` is over 64 KiB. | Shorten it. |
