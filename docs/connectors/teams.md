@@ -97,10 +97,11 @@ exclude = ["Social*"]
 ```
 
 Use `teams` with `fixed` only. Omit `team_id` and `channel_id`. To narrow the
-selection, use display names or case-sensitive patterns such as
-`teams = ["Engineering*", "Operations"]`. Exact display names such as
-`[Legal] Cases` match literally, and the run fails if any entry in `teams`
-or `exclude` matches no team. `exclude` always wins.
+selection, use `teams = ["Engineering*", "Operations"]`. Both `teams` and
+`exclude` match display names case-sensitively. Only `*` is a wildcard and
+matches zero or more characters. Brackets and `?` are literal, so
+`[Legal] Cases` matches only that name. If any entry matches no team, the
+run fails before reading channels. `exclude` always wins.
 
 Every scan lists the teams again. Even an exact name requires Graph to report
 `visibility` as `public` (ignoring case). Teams with private, hidden, missing or

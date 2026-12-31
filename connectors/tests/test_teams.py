@@ -442,7 +442,8 @@ def test_public_teams(organization):
     assert changes(open_scan("teams", settings, scope, {})) == [legacy]
     assert calls == [TEAMS, next_page, channels, PATH]
     known = {legacy["root_id"]: legacy["source_revision"]}
-    teams["value"].append({"id": OTHER, "displayName": "[Legal] Cases", "visibility": "public"})
+    legal = {"id": OTHER, "displayName": "[Legal] Cases", "visibility": "public"}
+    teams["value"].append(legal)
     answers[channels]["value"].append(listed_channel(SECOND, "standard"))
     answers[PATH.replace(CHANNEL, SECOND)] = {
         "value": [dict(message("8", channel=SECOND), replies=[])]
@@ -456,9 +457,17 @@ def test_public_teams(organization):
     }
     for pattern in ("Engineering*", "Engineering ČR"):
         assert changes(open_scan("teams", settings, {"teams": [pattern]}, known)) == new[:1]
+    first["value"][0]["displayName"] = "L Cases"
     excluded = dict(scope, exclude=["Social*", "[Legal] Cases"])
     assert changes(open_scan("teams", settings, excluded, known)) == new[:1]
-    assert changes(open_scan("teams", settings, {"teams": ["[Legal] Cases"]}, {})) == new[1:]
+    for pattern in ("[Legal] Cases", "[Legal]*"):
+        assert changes(open_scan("teams", settings, {"teams": [pattern]}, {})) == new[1:]
+    legal["displayName"] = "Legal Cases 2027"
+    for selection in (excluded, {"teams": ["? Cases"]}):
+        calls.clear()
+        with pytest.raises(ValueError, match="teams_scope_mismatch"):
+            changes(open_scan("teams", settings, selection, known))
+        assert calls == [TEAMS, next_page]
     known.update((row["root_id"], row["source_revision"]) for row in new)
     # A team absent from just one complete list still owns both threads.
     answers[TEAMS] = [dict(first, value=[]), first]

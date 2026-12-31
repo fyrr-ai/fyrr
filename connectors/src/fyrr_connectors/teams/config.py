@@ -15,10 +15,10 @@ class Scope(ConfigModel):
         pattern=r"^19:[A-Za-z0-9_-]+@thread\.(tacv2|skype)$",
     )
     teams: tuple[str, ...] | None = setting(
-        default=None, min_items=1, description="Public team names or globs, * for all"
+        default=None, min_items=1, description="Public team names with optional * wildcards"
     )
     exclude: tuple[str, ...] | None = setting(
-        default=None, description="Team names or globs to omit"
+        default=None, description="Team names to omit, with optional * wildcards"
     )
 
     @classmethod

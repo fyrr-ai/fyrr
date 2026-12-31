@@ -370,7 +370,8 @@ class Teams(GraphSnapshot[Scope]):
             return data
 
         excluded = scope.exclude or ()
-        patterns = scope.teams + excluded
+        # Only * is a wildcard. Quote fnmatch's other metacharacters once per selector.
+        patterns = {p: p.replace("[", "[[]").replace("?", "[?]") for p in scope.teams + excluded}
         unmatched = set(patterns)
         selected = []
         seen = set()
@@ -387,7 +388,7 @@ class Teams(GraphSnapshot[Scope]):
             ):
                 raise ValueError("graph_response_invalid")
             seen.add(team.lower())
-            matches = {p for p in patterns if name == p or fnmatchcase(name, p)}
+            matches = {p for p, pattern in patterns.items() if fnmatchcase(name, pattern)}
             unmatched -= matches
             visibility = item.get("visibility")
             if (
