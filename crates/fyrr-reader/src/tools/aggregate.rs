@@ -9,6 +9,7 @@ use arrow_array::{
 use fyrr_core::attributes::{AttributeSchema, AttributeType, format_uuid};
 use fyrr_core::limits::mcp::MAX_AGGREGATE_GROUPS;
 use serde_json::{Number, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -40,27 +41,40 @@ impl Hash for Float {
     }
 }
 
-/// A scalar read from a column. A column holds one type, so the derived order
-/// is the order of that type.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Cell {
+/// A scalar read from a column, borrowing text from a batch until owned for a
+/// new group key or extremum. A column holds one type, so the derived order is
+/// the order of that type.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Cell<'a> {
     Int(i64),
     Uint(u64),
     Float(Float),
     Bool(bool),
-    Text(String),
+    Text(Cow<'a, str>),
     Time(i64),
     Uuid([u8; 16]),
 }
 
-impl Cell {
+impl Cell<'_> {
+    fn into_owned(self) -> Cell<'static> {
+        match self {
+            Self::Int(value) => Cell::Int(value),
+            Self::Uint(value) => Cell::Uint(value),
+            Self::Float(value) => Cell::Float(value),
+            Self::Bool(value) => Cell::Bool(value),
+            Self::Text(value) => Cell::Text(Cow::Owned(value.into_owned())),
+            Self::Time(value) => Cell::Time(value),
+            Self::Uuid(value) => Cell::Uuid(value),
+        }
+    }
+
     fn into_json(self) -> Value {
         match self {
             Self::Int(value) => value.into(),
             Self::Uint(value) => value.into(),
             Self::Float(value) => float_json(value.0),
             Self::Bool(value) => value.into(),
-            Self::Text(value) => value.into(),
+            Self::Text(value) => value.into_owned().into(),
             Self::Time(micros) => chrono::DateTime::from_timestamp_micros(micros)
                 .map_or(Value::Null, |time| McpTime(time).to_string().into()),
             Self::Uuid(bytes) => format_uuid(bytes).into(),
@@ -103,77 +117,25 @@ impl<'a> Column<'a> {
     }
 
     /// The value of `row`, or `None` when it is null.
-    fn get(&self, row: usize) -> Option<Scalar<'a>> {
+    fn get(&self, row: usize) -> Option<Cell<'a>> {
         let value =
-            |array: &dyn Array, value: &dyn Fn() -> Scalar<'a>| (!array.is_null(row)).then(value);
+            |array: &dyn Array, value: &dyn Fn() -> Cell<'a>| (!array.is_null(row)).then(value);
         match self {
-            Self::Int(array) => value(*array, &|| Scalar::Int(array.value(row))),
-            Self::Uint(array) => value(*array, &|| Scalar::Uint(array.value(row))),
+            Self::Int(array) => value(*array, &|| Cell::Int(array.value(row))),
+            Self::Uint(array) => value(*array, &|| Cell::Uint(array.value(row))),
             // `-0.0` is `0.0`: one group, one minimum.
-            Self::Float(array) => value(*array, &|| Scalar::Float(Float(array.value(row) + 0.0))),
-            Self::Bool(array) => value(*array, &|| Scalar::Bool(array.value(row))),
-            Self::Text(array) => value(*array, &|| Scalar::Text(array.value(row))),
-            Self::Time(array) => value(*array, &|| Scalar::Time(array.value(row))),
+            Self::Float(array) => value(*array, &|| Cell::Float(Float(array.value(row) + 0.0))),
+            Self::Bool(array) => value(*array, &|| Cell::Bool(array.value(row))),
+            Self::Text(array) => value(*array, &|| Cell::Text(Cow::Borrowed(array.value(row)))),
+            Self::Time(array) => value(*array, &|| Cell::Time(array.value(row))),
             // `of` has checked the width.
             Self::Uuid(array) => value(*array, &|| {
                 let mut uuid = [0; 16];
                 uuid.copy_from_slice(array.value(row));
-                Scalar::Uuid(uuid)
+                Cell::Uuid(uuid)
             }),
         }
     }
-}
-
-/// A value of a row, its text borrowed from the batch: a [`Cell`] is made of
-/// it only for a new group key or a new minimum or maximum.
-#[derive(Clone, Copy, Debug, Hash)]
-enum Scalar<'a> {
-    Int(i64),
-    Uint(u64),
-    Float(Float),
-    Bool(bool),
-    Text(&'a str),
-    Time(i64),
-    Uuid([u8; 16]),
-}
-
-impl Scalar<'_> {
-    fn owned(self) -> Cell {
-        match self {
-            Self::Int(value) => Cell::Int(value),
-            Self::Uint(value) => Cell::Uint(value),
-            Self::Float(value) => Cell::Float(value),
-            Self::Bool(value) => Cell::Bool(value),
-            Self::Text(value) => Cell::Text(value.to_owned()),
-            Self::Time(value) => Cell::Time(value),
-            Self::Uuid(value) => Cell::Uuid(value),
-        }
-    }
-
-    /// The order of this value against `cell`, as [`Cell`]'s own order.
-    fn cmp(self, cell: &Cell) -> Ordering {
-        match (self, cell) {
-            (Self::Int(a), Cell::Int(b)) => a.cmp(b),
-            (Self::Uint(a), Cell::Uint(b)) => a.cmp(b),
-            (Self::Float(a), Cell::Float(b)) => a.cmp(b),
-            (Self::Bool(a), Cell::Bool(b)) => a.cmp(b),
-            (Self::Text(a), Cell::Text(b)) => a.cmp(b.as_str()),
-            (Self::Time(a), Cell::Time(b)) => a.cmp(b),
-            (Self::Uuid(a), Cell::Uuid(b)) => a.cmp(b),
-            (value, cell) => value.owned().cmp(cell),
-        }
-    }
-}
-
-/// The order of the group key `group` against the values `key`, as the order
-/// of `Vec<Cell>`.
-fn compare(group: &[Cell], key: &[Scalar<'_>]) -> Ordering {
-    group
-        .iter()
-        .zip(key)
-        .map(|(cell, value)| value.cmp(cell).reverse())
-        .find(|order| order.is_ne())
-        .unwrap_or_else(|| group.len().cmp(&key.len()))
 }
 
 /// What a measure reads of a batch.
@@ -255,9 +217,9 @@ impl Measure {
         };
         acc.count += 1;
         match (self.op, value) {
-            (_, Scalar::Int(value)) if self.sums() => acc.int += i128::from(value),
-            (_, Scalar::Uint(value)) if self.sums() => acc.int += i128::from(value),
-            (AggregateOp::Sum, Scalar::Float(value)) => {
+            (_, Cell::Int(value)) if self.sums() => acc.int += i128::from(value),
+            (_, Cell::Uint(value)) if self.sums() => acc.int += i128::from(value),
+            (AggregateOp::Sum, Cell::Float(value)) => {
                 let part = acc.take_carry(value.0);
                 acc.float = acc.take_carry(acc.float + part);
             }
@@ -266,7 +228,7 @@ impl Measure {
             // division remainder keeps constant streams, subnormals, scaled
             // zero-sum triples, and large cancelling pairs exact; only a
             // difference past the float range falls back to the weighted form.
-            (AggregateOp::Avg, Scalar::Float(value)) => {
+            (AggregateOp::Avg, Cell::Float(value)) => {
                 if acc.count == 1 {
                     acc.float = value.0;
                 } else {
@@ -290,14 +252,10 @@ impl Measure {
                     }
                 }
             }
-            (AggregateOp::Min, value)
-                if acc.best.as_ref().is_none_or(|best| value.cmp(best).is_lt()) =>
-            {
+            (AggregateOp::Min, value) if acc.best.as_ref().is_none_or(|best| &value < best) => {
                 acc.replace(value, bytes)?;
             }
-            (AggregateOp::Max, value)
-                if acc.best.as_ref().is_none_or(|best| value.cmp(best).is_gt()) =>
-            {
+            (AggregateOp::Max, value) if acc.best.as_ref().is_none_or(|best| &value > best) => {
                 acc.replace(value, bytes)?;
             }
             _ => {}
@@ -367,7 +325,7 @@ struct Acc {
     int: i128,
     /// The remainder of a float sum, or the running mean for `avg`.
     float: f64,
-    best: Option<Cell>,
+    best: Option<Cell<'static>>,
 }
 
 impl Acc {
@@ -376,15 +334,15 @@ impl Acc {
     /// is exact, and leaves the small values at their original scale.
     const UNIT: f64 = f64::from_bits(0x7fe0_0000_0000_0000);
 
-    fn replace(&mut self, value: Scalar<'_>, bytes: &mut AggregateBytes) -> Result<()> {
-        if let Scalar::Text(text) = value {
+    fn replace(&mut self, value: Cell<'_>, bytes: &mut AggregateBytes) -> Result<()> {
+        if let Cell::Text(text) = &value {
             // Reserve before allocating while the previous extremum is still live.
             bytes.reserve(text.len())?;
             if let Some(Cell::Text(old)) = &self.best {
                 bytes.release(old.len());
             }
         }
-        self.best = Some(value.owned());
+        self.best = Some(value.into_owned());
         Ok(())
     }
 
@@ -406,7 +364,7 @@ struct Groups<'m> {
     measures: &'m [Measure],
     bytes: &'m mut AggregateBytes,
     /// Keys and their accumulators, in the order the groups were first seen.
-    groups: Vec<(Vec<Cell>, Vec<Acc>)>,
+    groups: Vec<(Vec<Cell<'static>>, Vec<Acc>)>,
     /// The hash of each group's key.
     hashes: Vec<u64>,
     /// The index of a group plus one, at the first free slot from its hash on;
@@ -487,11 +445,11 @@ impl<'m> Groups<'m> {
 
     /// The index of the group of `key`; a new group when none has it yet.
     /// More than `MAX_AGGREGATE_GROUPS` groups is `invalid_argument`.
-    fn group(&mut self, key: &[Scalar<'_>]) -> Result<usize> {
+    fn group(&mut self, key: &[Cell<'_>]) -> Result<usize> {
         let hash = self.hasher.hash_one(key);
         let mut slot = usize::try_from(hash % SLOTS as u64).unwrap_or_default();
         while let Some(group) = usize::from(self.slots[slot]).checked_sub(1) {
-            if self.hashes[group] == hash && compare(&self.groups[group].0, key).is_eq() {
+            if self.hashes[group] == hash && self.groups[group].0.as_slice() == key {
                 return Ok(group);
             }
             slot = (slot + 1) % SLOTS;
@@ -505,7 +463,7 @@ impl<'m> Groups<'m> {
         let text = key
             .iter()
             .map(|value| match value {
-                Scalar::Text(text) => text.len(),
+                Cell::Text(text) => text.len(),
                 _ => 0,
             })
             .sum::<usize>();
@@ -515,7 +473,7 @@ impl<'m> Groups<'m> {
         self.slots[slot] = u16::try_from(group + 1).map_err(|_| InvalidArgument)?;
         self.hashes.push(hash);
         self.groups.push((
-            key.iter().map(|value| value.owned()).collect(),
+            key.iter().cloned().map(Cell::into_owned).collect(),
             vec![Acc::default(); self.measures.len()],
         ));
         Ok(group)
@@ -773,7 +731,7 @@ mod tests {
             Column::of(&batch, "d", AttributeType::Datetime).unwrap(),
             Column::of(&batch, "x", AttributeType::Uuid).unwrap(),
         ];
-        let key = |row: usize, of: &[usize]| -> Vec<Scalar<'_>> {
+        let key = |row: usize, of: &[usize]| -> Vec<Cell<'_>> {
             of.iter()
                 .map(|column| columns[*column].get(row).unwrap())
                 .collect()
@@ -785,10 +743,12 @@ mod tests {
         for of in &keys {
             for a in 0..texts.len() {
                 for b in 0..texts.len() {
-                    let kept: Vec<Cell> = key(a, of).into_iter().map(Scalar::owned).collect();
-                    let other: Vec<Cell> = key(b, of).into_iter().map(Scalar::owned).collect();
+                    let kept: Vec<Cell<'static>> =
+                        key(a, of).into_iter().map(Cell::into_owned).collect();
+                    let other: Vec<Cell<'static>> =
+                        key(b, of).into_iter().map(Cell::into_owned).collect();
                     assert_eq!(
-                        compare(&kept, &key(b, of)),
+                        kept.as_slice().cmp(&key(b, of)),
                         kept.cmp(&other),
                         "{a} {b} {of:?}"
                     );
@@ -850,7 +810,7 @@ mod tests {
         let batch = batch(&[-0.0, 0.0], &[0, 0]);
         let column = Column::of(&batch, "f", AttributeType::Float).unwrap();
         let keys: Vec<_> = (0..2)
-            .map(|row| column.get(row).map(Scalar::owned))
+            .map(|row| column.get(row).map(Cell::into_owned))
             .collect();
         assert_eq!(keys[0], keys[1]);
         assert_eq!(
