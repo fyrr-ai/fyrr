@@ -221,6 +221,8 @@ because the stored version is newer.
   must use only existing attributes.
 - **The full request must fit `maxBytes`.** The helper raises `RangeError` if a row
   exceeds the row limit or cannot fit with its condition and the JSON wrapper.
+  For rows over 1 MiB including text, it also rejects missing, non-string or empty
+  section text, text containing NUL and text over 16 KiB after decoding.
   Raise `maxBytes` for bodies over 8 MiB. The writer separately limits the decoded
   text of one document to [`writer.document_max_bytes`](../../docs/reader-writer.md#document-size)
   (8 MiB by default). Writers that count the whole row toward 1 MiB reject larger
