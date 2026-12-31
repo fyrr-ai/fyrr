@@ -46,15 +46,16 @@ def plan(
         or new_name in _RESERVED
     ):
         return None
-    view = View(indexes, heads, allowed)  # type: ignore[no-untyped-call]
-    files = {(p, path) for p, index in indexes.items() for path in index.syntax}
-    if files != approved.keys() or files != view.coverage.keys() or files != records.keys():
-        return None
-    if any(
-        i.documents.keys() != i.syntax.keys()
+    if indexes.keys() != heads.keys() or any(
+        not i.syntax
+        or i.documents.keys() != i.syntax.keys()
         or not (i.stamp.revision and i.stamp.config and i.stamp.dependencies)
         for i in indexes.values()
     ):
+        return None
+    view = View(indexes, heads, allowed)  # type: ignore[no-untyped-call]
+    files = {(p, path) for p, index in indexes.items() for path in index.syntax}
+    if files != approved.keys() or files != view.coverage.keys() or files != records.keys():
         return None
     target = view.definitions.get(definition)
     if not target or not target.function or not target.symbol.startswith("rust-analyzer cargo "):
@@ -64,21 +65,30 @@ def plan(
     old = records[definition[:2]].data[slice(*definition[2])]
     if not re.fullmatch(rb"[A-Za-z_][A-Za-z_0-9]*", old):
         return None
-    if not target.symbol.endswith((f" {old.decode()}().", f"/{old.decode()}().")):
+    name = old.decode()
+    if name in _RESERVED or not target.symbol.endswith((f" {name}().", f"/{name}().")):
         return None
 
     replacement = new_name.encode()
-    # A missing edge must never turn into a smaller patch. Cross-check the
-    # compiler occurrences, including references that View could not resolve.
-    resolved = set(view.definitions)
-    calls = set()
-    for edge in view.edges:
-        if edge.target is not None:
-            resolved.add(edge.use)
-        if edge.target == definition:
-            if edge.kind != "confirmed_call":
-                return None
-            calls.add(edge.use)
+    # One import or macro argument can stand for several items even when
+    # SCIP records a single symbol. Require independent syntax at namesakes too.
+    functions = set()
+    for site, occurrence in view.definitions.items():
+        project, path, span = site
+        tree = indexes[project].syntax[path]
+        if (
+            tree
+            and span in tree.functions
+            and occurrence.function
+            and occurrence.enclosing
+            and tree.definitions.get(occurrence.enclosing) == "function"
+        ):
+            functions.add(site)
+    if definition not in functions:
+        return None
+    calls = {
+        e.use: e.target for e in view.edges if e.kind == "confirmed_call" and e.target in functions
+    }
 
     edits: dict[File, list[Span]] = defaultdict(list)
     evidence: dict[Site, str] = {}
@@ -97,6 +107,8 @@ def plan(
             or not re.fullmatch(r"(?:[\w-]+/)*[\w-]+\.rs", path)
             or not record.data.endswith(b"\n")
             or replacement in record.data
+            # A glob can import a conflicting name absent from the source.
+            or (b"*" in record.data and re.search(rb"\buse\b", record.data))
         ):
             return None
         tree = index.syntax[path]
@@ -112,20 +124,13 @@ def plan(
         # Text can veto an incomplete plan, never select an edit.
         for match in re.finditer(old, record.data):
             site = project, path, match.span()
-            if site not in resolved:
+            if site not in functions and site not in calls:
                 return None
         for o in occurrences:
             if o.symbol != target.symbol:
                 continue
             site = project, path, o.span
-            if site == definition:
-                if (
-                    o.span not in tree.functions
-                    or not o.enclosing
-                    or tree.definitions.get(o.enclosing) != "function"
-                ):
-                    return None
-            elif site not in calls:
+            if site != definition and calls.get(site) != definition:
                 return None
             if record.data[slice(*o.span)] != old or len(evidence) >= 100:
                 return None

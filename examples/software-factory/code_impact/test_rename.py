@@ -7,7 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from code_scip.graph import Index, Site, Syntax
-from code_scip.wire import decode
+from code_scip.wire import Occurrence, decode
 
 from . import Record
 from .rename import Plan, plan
@@ -17,8 +17,11 @@ from .test_impact import BRIDGE, CHAIN, HELPER, STAMP, fields
 SAMPLE = ("sample", "main")
 LIB = "src/lib.rs"
 B: Site = SAMPLE, "src/b.rs", (7, 12)
-CALL: Site = SAMPLE, LIB, (101, 106)
+CALL: Site = SAMPLE, LIB, (61, 66)
 NEW = "retry_payment"
+PREFIX = "rust-analyzer cargo sample . "
+A_RETRY = PREFIX + "a/retry()."
+B_RETRY = PREFIX + "b/retry()."
 
 
 def test_rename(tmp_path: Path) -> None:
@@ -44,19 +47,20 @@ def test_rename(tmp_path: Path) -> None:
         "src/b.rs": Syntax({(0, 17): "function"}, {}, functions={B[2]}),
         LIB: Syntax(
             {(37, 156): "function"},
-            dict.fromkeys([(85, 90), CALL[2], (136, 137), (148, 151)], True),
+            dict.fromkeys([(85, 90), (101, 106), (136, 137), (148, 151)], True),
             functions={(40, 46)},
         ),
     }
     index = Index(STAMP, {}, dict(syntax), producer, docs)
     records = {(SAMPLE, p): Record("code", "_api", p, p, "r", data) for p, data in sources.items()}
     approved = {f: (STAMP, r) for f, r in records.items()}
+    indexes = {SAMPLE: index}
     heads = {SAMPLE: STAMP}
     denied: set[str] = set()
 
     def run(target: Site | str = B, name: str = NEW) -> Plan | None:
         return plan(
-            {SAMPLE: index},
+            indexes,
             heads,
             lambda p, path: path not in denied,
             records,
@@ -65,10 +69,33 @@ def test_rename(tmp_path: Path) -> None:
             approved=approved,
         )
 
+    # The original root imports a::retry under an alias and takes its value.
+    assert run((SAMPLE, "src/a.rs", (7, 12))) is None
+    assert run() is None
+
+    # rust-analyzer 1.100.1 excerpts for alternate roots in the same project.
+    # Retain the relevant SCIP rows, including namesakes, and syntax spans.
+    # The decoded a.rs and b.rs documents are identical across these builds.
+    def root(data: bytes, tree: Syntax, rows: list[Occurrence], path: str = LIB) -> None:
+        sources[path] = b"mod a;\nmod b;\n" + data
+        index.syntax[path] = tree
+        docs[path] = "rust", rows
+        records[SAMPLE, path] = Record("code", "_api", path, path, "r", sources[path])
+        approved[SAMPLE, path] = STAMP, records[SAMPLE, path]
+
+    root(
+        "// Příliš 🧪\nfn sample() { a::retry(); b::retry(); }\n".encode(),
+        Syntax({(32, 71): "function"}, {(49, 54): True, CALL[2]: True}, functions={(35, 41)}),
+        [
+            Occurrence((35, 41), PREFIX + "sample().", True, (32, 71), True),
+            Occurrence((49, 54), A_RETRY, False, None, False),
+            Occurrence(CALL[2], B_RETRY, False, None, False),
+        ],
+    )
     result = run()
     assert result and run() == result
     assert result.evidence.keys() == {B, CALL}
-    assert fields(result.evidence[CALL]) == ["code", "_api", LIB, LIB, "r", 95]
+    assert fields(result.evidence[CALL]) == ["code", "_api", LIB, LIB, "r", 55]
     (patch,) = result.patches.values()
     for path, data in sources.items():
         (tmp_path / path).parent.mkdir(exist_ok=True)
@@ -88,8 +115,16 @@ def test_rename(tmp_path: Path) -> None:
     }
     assert {p: (tmp_path / p).read_bytes() for p in sources} == expected
 
-    # a::retry also has an alias and a function value. No partial edits.
-    assert run((SAMPLE, "src/a.rs", (7, 12))) is None
+    empty = ("empty", "main")
+    heads[empty] = STAMP
+    assert run() is None
+    indexes[empty] = Index(STAMP, {}, {}, producer, {})
+    assert run() is None
+    del heads[empty], indexes[empty]
+    pin = approved.pop(CALL[:2])
+    assert run() is None
+    approved[CALL[:2]] = pin
+    assert run() == result
     assert run("retry") is None
     assert run(CALL) is None
     for name in ("", "retry", "sample", "fn", "gen", "self", "bad-name", "x\ny"):
@@ -116,13 +151,68 @@ def test_rename(tmp_path: Path) -> None:
     index.producer = None
     assert run() is None
     index.producer = producer
-    syntax[LIB].calls[CALL[2]] = False
+    tree = index.syntax[LIB]
+    assert tree is not None
+    tree.calls[CALL[2]] = False
     assert run() is None
-    syntax[LIB].calls[CALL[2]] = True
+    tree.calls[CALL[2]] = True
     occurrences = docs[LIB][1]
     occurrences.remove(next(o for o in occurrences if o.span == CALL[2]))
-    del syntax[LIB].calls[CALL[2]]
+    del tree.calls[CALL[2]]
     assert run() is None
+
+    # A single import can bind both a module and a function. SCIP gives
+    # only the module identity at the import, even for the re-export.
+    module = PREFIX + "inner/retry/"
+    function = PREFIX + "inner/retry()."
+    for use, imported, call in (
+        (b"use inner::retry;\npub fn go() { retry(); }\n", (78, 83), (99, 104)),
+        (b"pub use inner::retry;\npub fn go() { crate::retry(); }\n", (82, 87), (110, 115)),
+    ):
+        root(
+            b"pub mod inner { pub mod retry {} pub fn retry() {} }\n" + use,
+            Syntax({(47, 64): "function"}, {call: True}, functions={(54, 59)}),
+            [
+                Occurrence((38, 43), module, True, (30, 46), False),
+                Occurrence((54, 59), function, True, (47, 64), True),
+                Occurrence(imported, module, False, (30, 46), False),
+                Occurrence(call, function, False, (47, 64), True),
+            ],
+        )
+        assert run((SAMPLE, LIB, (54, 59))) is None
+
+    # Neither a reference nor a generated definition proves that the
+    # macro argument has just one meaning.
+    root(
+        b"macro_rules! each { ($n:ident) => { a::$n(); b::$n(); } }\n"
+        b"pub fn go() { each!(retry); b::retry(); }\n",
+        Syntax({}, {(103, 108): True}),
+        [
+            Occurrence((92, 97), A_RETRY, False, None, False),
+            Occurrence((103, 108), B_RETRY, False, None, False),
+        ],
+    )
+    assert run() is None
+    root(
+        b"macro_rules! both { ($n:ident) => { fn $n() { b::$n(); } } }\nboth!(retry);\n",
+        Syntax({}, {}),
+        [Occurrence((81, 86), PREFIX + "retry().", True, (75, 88), True)],
+    )
+    assert run() is None
+    root(
+        b"use b::*; use std::mem::*;\npub fn go() { retry(); }\n",
+        Syntax({}, {(55, 60): True}),
+        [Occurrence((55, 60), B_RETRY, False, None, False)],
+    )
+    assert run(name="swap") is None
+    del records[SAMPLE, LIB], approved[SAMPLE, LIB], index.syntax[LIB], docs[LIB]
+    root(
+        b"fn main() {}\n",
+        Syntax({(14, 26): "function"}, {}, functions={(17, 21)}),
+        [Occurrence((17, 21), PREFIX + "main().", True, (14, 26), True)],
+        "src/main.rs",
+    )
+    assert run((SAMPLE, "src/main.rs", (17, 21)), "start") is None
 
 
 def test_projection() -> None:
