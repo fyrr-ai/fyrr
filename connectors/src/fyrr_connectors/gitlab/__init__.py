@@ -1,11 +1,4 @@
-"""Bundled GitLab provider. Discovery does not load the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["GitLab"]
-
-
-def __getattr__(name):
-    if name == "GitLab":
-        from .connector import GitLab
-
-        return GitLab
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

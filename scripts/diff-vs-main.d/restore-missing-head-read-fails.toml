@@ -6,18 +6,6 @@
 
 storage = ["local"]
 
-[[expect]]
-match = '^restore with one failed read \| (exit: 2 -> 1|messages\[0\]: "" -> "error: storage_unavailable"|messages\[[1-9]\]: .*|request (GET|HEAD|LIST) .*|requests by kind (GET|HEAD|LIST) .*)$'
-why = "main has no `--missing-head`; here the refused read ends the restore with `storage_unavailable`, and it writes nothing: a PUT or DELETE would be undeclared"
-
-[[expect]]
-match = '^(restore again|writer status after) \| '
-why = "main stays stuck; here the restore run again publishes the head's version, and `writer status` works"
-
-[[expect]]
-match = '^restore with one failed read \| events(\[0\])?: '
-why = "main refuses the flag before any request, so the refused read happens here only"
-
 [fixture]
 documents = 8
 publish = true
@@ -50,7 +38,3 @@ run = ["writer", "restore", "--missing-head"]
 name = "writer status after"
 host = "commit"
 run = ["writer", "status"]
-
-[[expect]]
-match = '^(commit whose manifest goes \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit whose manifest goes \| requests by kind GET dataset\.lance: 65 -> 64)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

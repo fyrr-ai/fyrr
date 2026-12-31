@@ -60,46 +60,10 @@ fn repo() -> PathBuf {
     Path::new(&manifest).join("../..").canonicalize().unwrap()
 }
 
-#[must_use]
-struct TempDir(PathBuf);
-
-impl std::ops::Deref for TempDir {
-    type Target = Path;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl AsRef<std::ffi::OsStr> for TempDir {
-    fn as_ref(&self) -> &std::ffi::OsStr {
-        self.0.as_os_str()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use fyrr_test_support::temp::TempDir;
 
 fn directory(name: &str) -> TempDir {
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let parent = repo().join("target/lance-pin");
-    std::fs::create_dir_all(&parent).unwrap();
-    loop {
-        let path = parent.join(format!(
-            "{}-{name}-{}-{}",
-            std::process::id(),
-            fyrr_core::clock::now().timestamp_nanos_opt().unwrap(),
-            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        ));
-        match std::fs::create_dir(&path) {
-            Ok(()) => return TempDir(path),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => panic!("create {}: {err}", path.display()),
-        }
-    }
+    TempDir::create_in(&repo().join("target/lance-pin"), name)
 }
 async fn write(path: &Path, rows: &[(i64, String)], mode: WriteMode) -> Dataset {
     let schema = Arc::new(Schema::new(vec![

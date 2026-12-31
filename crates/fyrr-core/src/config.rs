@@ -252,26 +252,41 @@ pub struct RerankConfig {
     pub max_call_cost_microusd: u64,
 }
 
-impl fmt::Debug for RerankConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            settings,
-            endpoint,
-            api_key,
-            deadline,
-            spend_limit_microusd,
-            max_call_cost_microusd,
-        } = self;
-        f.debug_struct("RerankConfig")
-            .field("settings", settings)
-            .field("endpoint", &redacted_url(endpoint))
-            .field("api_key", api_key)
-            .field("deadline", deadline)
-            .field("spend_limit_microusd", spend_limit_microusd)
-            .field("max_call_cost_microusd", max_call_cost_microusd)
-            .finish()
-    }
+/// Implements `fmt::Debug` with exhaustive field destructuring while allowing
+/// per-field redaction expressions (`field => expr`) and omitted fields (`~field`).
+macro_rules! debug_fields {
+    ($ty:ident { $($item:tt)* }) => {
+        impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                debug_fields!(@parse self, f, s, stringify!($ty), [], [], $($item)*)
+            }
+        }
+    };
+    (@parse $self:ident, $f:ident, $s:ident, $name:expr, [$($bind:tt)*], [$($emit:tt)*] $(,)?) => {{
+        let Self { $($bind)* } = $self;
+        let mut $s = $f.debug_struct($name);
+        $($emit)*
+        $s.finish()
+    }};
+    (@parse $self:ident, $f:ident, $s:ident, $name:expr, [$($bind:tt)*], [$($emit:tt)*], ~$skip:ident $(, $($rest:tt)*)?) => {
+        debug_fields!(@parse $self, $f, $s, $name, [$($bind)* $skip: _,], [$($emit)*] $(, $($rest)*)?)
+    };
+    (@parse $self:ident, $f:ident, $s:ident, $name:expr, [$($bind:tt)*], [$($emit:tt)*], $field:ident => $expr:expr $(, $($rest:tt)*)?) => {
+        debug_fields!(@parse $self, $f, $s, $name, [$($bind)* $field,], [$($emit)* $s.field(stringify!($field), &($expr));] $(, $($rest)*)?)
+    };
+    (@parse $self:ident, $f:ident, $s:ident, $name:expr, [$($bind:tt)*], [$($emit:tt)*], $field:ident $(, $($rest:tt)*)?) => {
+        debug_fields!(@parse $self, $f, $s, $name, [$($bind)* $field,], [$($emit)* $s.field(stringify!($field), $field);] $(, $($rest)*)?)
+    };
 }
+
+debug_fields!(RerankConfig {
+    settings,
+    endpoint => redacted_url(endpoint),
+    api_key,
+    deadline,
+    spend_limit_microusd,
+    max_call_cost_microusd,
+});
 
 /// What of a reranker decides results: recorded in the namespace when it is
 /// created. The endpoint, credential, spend caps and deadline stay process
@@ -380,32 +395,17 @@ pub struct StorageConfig {
     pub kms_key_id: Option<String>,
 }
 
-impl fmt::Debug for StorageConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            uri,
-            region,
-            endpoint,
-            allow_http,
-            virtual_hosted_style,
-            access_key_id,
-            secret_access_key,
-            session_token,
-            kms_key_id,
-        } = self;
-        f.debug_struct("StorageConfig")
-            .field("uri", &redacted_url(uri))
-            .field("region", region)
-            .field("endpoint", &redacted_opt_url(endpoint))
-            .field("allow_http", allow_http)
-            .field("virtual_hosted_style", virtual_hosted_style)
-            .field("access_key_id", access_key_id)
-            .field("secret_access_key", secret_access_key)
-            .field("session_token", session_token)
-            .field("kms_key_id", kms_key_id)
-            .finish()
-    }
-}
+debug_fields!(StorageConfig {
+    uri => redacted_url(uri),
+    region,
+    endpoint => redacted_opt_url(endpoint),
+    allow_http,
+    virtual_hosted_style,
+    access_key_id,
+    secret_access_key,
+    session_token,
+    kms_key_id,
+});
 
 /// Embedding identity, role transformations and bounded provider access.
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -450,37 +450,20 @@ pub struct EmbeddingConfig {
     pub timeout: ConfigDuration,
 }
 
-impl fmt::Debug for EmbeddingConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            omitted: _,
-            endpoint,
-            model,
-            dimensions,
-            roles,
-            send_dimensions,
-            reader_live,
-            local_cache,
-            spend,
-            api_key,
-            batch_size,
-            timeout,
-        } = self;
-        f.debug_struct("EmbeddingConfig")
-            .field("endpoint", &redacted_url(endpoint))
-            .field("model", model)
-            .field("dimensions", dimensions)
-            .field("roles", roles)
-            .field("send_dimensions", send_dimensions)
-            .field("reader_live", reader_live)
-            .field("local_cache", local_cache)
-            .field("spend", spend)
-            .field("api_key", api_key)
-            .field("batch_size", batch_size)
-            .field("timeout", timeout)
-            .finish()
-    }
-}
+debug_fields!(EmbeddingConfig {
+    ~omitted,
+    endpoint => redacted_url(endpoint),
+    model,
+    dimensions,
+    roles,
+    send_dimensions,
+    reader_live,
+    local_cache,
+    spend,
+    api_key,
+    batch_size,
+    timeout,
+});
 
 impl Default for EmbeddingConfig {
     fn default() -> Self {
@@ -619,36 +602,19 @@ pub struct DirectoryConfig {
     pub max_clock_skew: ConfigDuration,
 }
 
-impl fmt::Debug for DirectoryConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            provider,
-            sync_interval,
-            credentials,
-            endpoint,
-            realm,
-            issuer,
-            client_id,
-            verified_domains,
-            snapshot_file,
-            links_file,
-            max_clock_skew,
-        } = self;
-        f.debug_struct("DirectoryConfig")
-            .field("provider", provider)
-            .field("sync_interval", sync_interval)
-            .field("credentials", credentials)
-            .field("endpoint", &redacted_opt_url(endpoint))
-            .field("realm", realm)
-            .field("issuer", &redacted_opt_url(issuer))
-            .field("client_id", client_id)
-            .field("verified_domains", verified_domains)
-            .field("snapshot_file", snapshot_file)
-            .field("links_file", links_file)
-            .field("max_clock_skew", max_clock_skew)
-            .finish()
-    }
-}
+debug_fields!(DirectoryConfig {
+    provider,
+    sync_interval,
+    credentials,
+    endpoint => redacted_opt_url(endpoint),
+    realm,
+    issuer => redacted_opt_url(issuer),
+    client_id,
+    verified_domains,
+    snapshot_file,
+    links_file,
+    max_clock_skew,
+});
 
 /// Directory provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -724,35 +690,17 @@ pub struct OidcConfig {
     pub audience: String,
 }
 
-impl fmt::Debug for OidcConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            jwks_url,
-            scope,
-            keycloak,
-            profile,
-            bind_external_id,
-            authorization_server,
-            advertised_scope,
-            issuer,
-            audience,
-        } = self;
-        f.debug_struct("OidcConfig")
-            .field("jwks_url", &redacted_url(jwks_url))
-            .field("scope", scope)
-            .field("keycloak", keycloak)
-            .field("profile", profile)
-            .field("bind_external_id", bind_external_id)
-            .field(
-                "authorization_server",
-                &redacted_opt_url(authorization_server),
-            )
-            .field("advertised_scope", advertised_scope)
-            .field("issuer", &redacted_url(issuer))
-            .field("audience", audience)
-            .finish()
-    }
-}
+debug_fields!(OidcConfig {
+    jwks_url => redacted_url(jwks_url),
+    scope,
+    keycloak,
+    profile,
+    bind_external_id,
+    authorization_server => redacted_opt_url(authorization_server),
+    advertised_scope,
+    issuer => redacted_url(issuer),
+    audience,
+});
 
 /// Operator-controlled HTTP boundary and bounded authorized-state retention.
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -803,36 +751,19 @@ impl HttpConfig {
     }
 }
 
-impl fmt::Debug for HttpConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            listen,
-            public_url,
-            audit_log,
-            audit_queries,
-            connect_page,
-            oauth_client_id,
-            public_read,
-            operator_credential,
-            user_requests_per_minute,
-            group_requests_per_minute,
-            metrics_listen,
-        } = self;
-        f.debug_struct("HttpConfig")
-            .field("listen", listen)
-            .field("public_url", &redacted_url(public_url))
-            .field("audit_log", &audit_log.is_some())
-            .field("audit_queries", audit_queries)
-            .field("connect_page", connect_page)
-            .field("oauth_client_id", oauth_client_id)
-            .field("public_read", public_read)
-            .field("operator_credential", operator_credential)
-            .field("user_requests_per_minute", user_requests_per_minute)
-            .field("group_requests_per_minute", group_requests_per_minute)
-            .field("metrics_listen", metrics_listen)
-            .finish()
-    }
-}
+debug_fields!(HttpConfig {
+    listen,
+    public_url => redacted_url(public_url),
+    audit_log => audit_log.is_some(),
+    audit_queries,
+    connect_page,
+    oauth_client_id,
+    public_read,
+    operator_credential,
+    user_requests_per_minute,
+    group_requests_per_minute,
+    metrics_listen,
+});
 
 fn redacted_url(url: &str) -> &str {
     if effective::has_sensitive_url_part(url) {

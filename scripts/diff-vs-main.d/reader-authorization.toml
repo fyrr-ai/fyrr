@@ -12,10 +12,6 @@ finds = [
   { match = '^p10 fetches denied r7 \| metrics\.fyrr_reader_filter_mask_rows_total', why = "a metric moves for a document the caller may not read" },
 ]
 
-[[expect]]
-match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=622 accounted_bytes=1806 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=614 accounted_bytes=1806 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=2 estimated_private_bytes=1172 accounted_bytes=3340 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=2 estimated_private_bytes=1156 accounted_bytes=3340 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=3 estimated_private_bytes=1789 accounted_bytes=5136 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=3 estimated_private_bytes=1765 accounted_bytes=5136 capacity_subjects=1024 capacity_bytes=134217728")$'
-why = "A complete admission stores its row count as u64, saving 8 bytes per cached subject. The reservation is unchanged."
-
 [fixture]
 sources = false
 env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_ALL_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_P10_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000052", FYRR_TEST_NONE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000053", FYRR_TEST_OPERATOR = "diff-operator-token" }
@@ -57,14 +53,6 @@ metrics_listen = "127.0.0.1:{port3}"
 user_requests_per_minute = 1000000
 group_requests_per_minute = 1000000
 """
-
-[[expect]]
-match = '^all fetches windows of r1 and r2 \| metrics\.fyrr_reader_mirror_hits_total: 8\.0 -> 7\.0$'
-why = "one payload take hydrates the records of both windows, not one take per window (#1199)"
-
-[[expect]]
-match = '^all fetches windows of r1 and r2 \| metrics\.fyrr_reader_mirror_hits_total: 7\.0 -> 4\.0$'
-why = "API window lookups use the root index alone and skip three local reads of the record index"
 
 [[step]]
 name = "publish the keys"
@@ -226,11 +214,3 @@ snapshot = false
 name = "stop the reader"
 stop = "reader"
 snapshot = false
-
-[[expect]]
-match = '^all sums amounts \| answer\.groups: \[\{"key": \[\], "values": \[null\]\}\] -> \[\{"key": \[\], "values": \[1e\+308\]\}\]$'
-why = "Adding 1e308 twice overflows a float, but the third amount brings the sum back to 1e308."
-
-[[expect]]
-match = '^(twenty rows, every tenth for usr:p10 too \| request GET ok dataset\.lance/data/\{hex\}\.lance: 26 -> 19|twenty rows, every tenth for usr:p10 too \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|twenty rows, every tenth for usr:p10 too \| requests by kind GET dataset\.lance: 96 -> 89|twenty rows, every tenth for usr:p10 too \| requests by kind PUT dataset\.lance: 74 -> 73)$'
-why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

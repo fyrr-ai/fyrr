@@ -8,7 +8,13 @@ from ..config import ConfigError, ConfigModel, setting
 SPACE_KEY = re.compile(r"^[a-zA-Z0-9_]{1,255}$")
 
 
-class Scope(ConfigModel):
+class Scope(
+    ConfigModel,
+    schema={
+        "oneOf": [{"required": ["space_key"]}, {"required": ["space_keys"]}],
+        "dependentRequired": {"exclude": ["space_keys"]},
+    },
+):
     space_key: str | None = setting(
         description="Global space key", pattern=SPACE_KEY.pattern, default=None
     )
@@ -19,20 +25,10 @@ class Scope(ConfigModel):
         description="Space keys to omit from space_keys", min_items=1, default=None
     )
 
-    @classmethod
-    def json_schema(cls) -> dict:
-        return {
-            **super().json_schema(),
-            "oneOf": [{"required": ["space_key"]}, {"required": ["space_keys"]}],
-            "dependentRequired": {"exclude": ["space_keys"]},
-        }
-
     def __post_init__(self):
         if (self.space_key is None) == (self.space_keys is None):
             raise ConfigError("scope", "set exactly one of space_key or space_keys")
         if self.space_key is not None:
-            if self.space_key != self.space_key.strip():
-                raise ConfigError("scope.space_key", "unexpected whitespace")
             if self.exclude is not None:
                 raise ConfigError("scope.exclude", "requires space_keys")
             return

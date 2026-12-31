@@ -1,11 +1,4 @@
-"""Discover OneDrive settings without importing the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["OneDrive"]
-
-
-def __getattr__(name):
-    if name == "OneDrive":
-        from .connector import OneDrive
-
-        return OneDrive
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

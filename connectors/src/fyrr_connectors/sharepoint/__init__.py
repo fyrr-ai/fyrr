@@ -1,11 +1,4 @@
-"""Discover SharePoint settings without importing the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["SharePoint"]
-
-
-def __getattr__(name):
-    if name == "SharePoint":
-        from .connector import SharePoint
-
-        return SharePoint
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

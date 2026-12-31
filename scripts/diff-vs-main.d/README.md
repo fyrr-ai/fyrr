@@ -100,6 +100,10 @@ finds = [{ match = 'regex over a difference line', why = "..." }]
 storage = ["local"]           # where it runs (default: local and s3)
 history = "added"             # history shows the Lance versions each publication added, not
                               # their numbers, and no file counts
+snapshot = false              # default `step.snapshot` for steps that omit it (default true)
+# A step may also set `matrix` (list of step overlays, or `{ routes, cases }` Cartesian product),
+# `{repeat:TEXT:N}` inside strings, and `input.content_gen` / `input.permissions_gen` /
+# `input.members_gen` or `{ range, template }` generators inside `input`.
 
 [fixture]
 documents = 8                 # sources/N.txt of `allowed` and `denied`
@@ -283,6 +287,11 @@ http = { ..., response_headers = ["WWW-Authenticate", "Retry-After"] }  # record
 http = { raw = "POST ... HTTP/1.1\nContent-Length: 2048\n\n{", hold = 0.5 }  # sent, then dropped
 parallel = [{ ... }, { ... }]  # sent at once; answers in order
 ```
+
+`http.repeat = N` sends a synchronous HTTP request `N` times inside one step;
+step-level `repeat = N` expands a `[[step]]` into `N` sequential steps named
+`<name> 1`..`<name> N` (or substituting `{n}` in `name`), running `storage`
+only on the first iteration.
 
 `$VAR` expands from the scenario's environment or a previous HTTP response.
 On a single synchronous request, `save` takes string fields from JSON

@@ -1,11 +1,4 @@
-"""Bundled Notion provider; configuration discovery does not load its client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Notion"]
-
-
-def __getattr__(name):
-    if name == "Notion":
-        from .connector import Notion
-
-        return Notion
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

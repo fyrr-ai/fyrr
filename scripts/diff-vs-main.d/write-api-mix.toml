@@ -79,23 +79,3 @@ requests = false
 # How often the writer says it was busy or published depends on how the seven batch.
 ignore_messages = ["^writer_service event=published$", "^writer_busy holder="]
 snapshot_parts = ["settings", "rows"]
-
-[[expect]]
-match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 13 -> 12|first \| requests by kind GET dataset\.lance: 74 -> 73|seed \| request GET ok dataset\.lance/data/\{hex\}\.lance: 17 -> 16|seed \| requests by kind GET dataset\.lance: 59 -> 58)$'
-why = "a write's staged file is read back once fewer: its prepare takes the digest the write recorded (#1095)"
-
-[[expect]]
-match = '^(seed \| request GET ok dataset\.lance/data/\{hex\}\.lance: 16 -> 15|seed \| requests by kind GET dataset\.lance: 58 -> 57)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
-
-[[expect]]
-match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 12 -> 7|first \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|first \| requests by kind GET dataset\.lance: 73 -> 68|first \| requests by kind PUT dataset\.lance: 64 -> 63)$'
-why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
-
-[[expect]]
-match = '^(seed \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 10|seed \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|seed \| requests by kind GET dataset\.lance: 57 -> 52|seed \| requests by kind PUT dataset\.lance: 31 -> 30)$'
-why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
-
-[[expect]]
-match = '^(first \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 3 -> 2|seed \| (request GET ok policy/2-\{hex\}\.json: 3 -> 2|requests by kind GET policy: 5 -> 4))$'
-why = "The committer already read the same policy generation under this lease."

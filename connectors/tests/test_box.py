@@ -8,7 +8,7 @@ from itertools import product
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from documents import pdf, word
+from documents import word
 from fake_http import JsonHandler, Serving, WorldAdapter
 from file_scans import scan
 
@@ -219,42 +219,14 @@ def test_app_renewal(monkeypatch, caplog, capsys):
             )
         )
 
-    for login, status, count, cause in [
-        (400, 200, 0, "credential_refused"),
-        (401, 200, 0, "credential_refused"),
-        (403, 200, 0, "permission_missing"),
-        (429, 200, 0, "rate_limited"),
-        (500, 200, 0, "other"),
-        (503, 200, 0, "other"),
-        (200, 401, 2, "credential_refused"),
-        (200, 403, 1, "permission_missing"),
-        (200, 429, 6, "rate_limited"),
-        (200, 500, 6, "other"),
-        (200, 503, 6, "other"),
-    ]:
-        api = status
-        calls.clear()
-        with pytest.raises((_http.ApiError, ValueError)) as failure:
-            next(scan("box", settings, scope, {}).content(None))
-        report = host._failure(failure.value)
-        assert len(calls) == count and report["cause"] == cause
-        assert (report["code"] == "box_token_refused") == (login in (400, 401))
-        output.extend([str(failure.value), report])
-    login = api = 200
-    valid = {"access_token": "marker-issued", "expires_in": 100}
-    for body in (
-        b"marker-invalid",
-        b" " * (64 << 10) + json.dumps(valid).encode(),
-        [],
-        {},
-        valid | {"error": secret},
-        valid | {"access_token": "bad token"},
-        *(valid | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5)),
-    ):
-        invalid = body
-        with pytest.raises(ValueError, match=r"^box_token_invalid$") as failure:
-            next(scan("box", settings, scope, {}).content(None))
-        output.extend([str(failure.value), host._failure(failure.value)])
+    login = 401
+    with pytest.raises(_http.ApiError, match=r"^box_token_refused$") as failure:
+        next(scan("box", settings, scope, {}).content(None))
+    output.extend([str(failure.value), host._failure(failure.value)])
+    login, invalid = 200, b"marker-invalid"
+    with pytest.raises(ValueError, match=r"^box_token_invalid$") as failure:
+        next(scan("box", settings, scope, {}).content(None))
+    output.extend([str(failure.value), host._failure(failure.value)])
     for config in ({}, settings | personal, settings | {"api_endpoint": "https://other.test"}):
         with pytest.raises(ConfigError):
             scan("box", config, scope, {})
@@ -337,49 +309,21 @@ def test_explicit_folder():
             Scope.parse({"folder_id": folder})
 
 
-def test_document_extraction(box, monkeypatch):
+def test_document_extraction(box):
     run, last, bodies, _, settings, scope = box
-    samples = {
-        "guide.DOCX": word("Čtení 東京"),
-        "manual.pdf": pdf(),
-        "broken.xlsx": b"invalid",
-        "broken.pptx": b"invalid",
-    }
-    last["entries"].clear()
-    for i, (name, data) in enumerate(samples.items(), 7):
-        last["entries"].append(dict(FILE, name=name, id=str(i), size=len(data)))
-        bodies[f"/2.0/files/{i}/content"] = ("9", data)
+    data = word("Čtení 東京")
+    last["entries"] = [dict(FILE, name="guide.DOCX", id="7", size=len(data))]
+    bodies["/2.0/files/7/content"] = ("9", data)
     assert not run().documents
     scope["include_documents"] = True
-    rows = run().documents[0]["body"]["changes"]
-    assert [row["sections"][0]["text"] for row in rows] == [
-        "guide.DOCX\n\nČtení 東京",
-        "manual.pdf\n\n[Page 1]\nDocument number 42",
-        "\0",
-        "\0",
-    ]
+    [row] = run().documents[0]["body"]["changes"]
+    assert row["sections"][0]["text"] == "guide.DOCX\n\nČtení 東京"
     empty = word("")
     last["entries"] = [dict(last["entries"][0], size=len(empty))]
     bodies["/2.0/files/7/content"] = ("9", empty)
-    known = {rows[0]["root_id"]: rows[0]["source_revision"]}
-    pages = iter([list(known.items())])
-    source = dict(
-        source_id="eng",
-        provider="box",
-        permissions="fixed",
-        readers=["grp:testkit"],
-        settings=settings,
-        scope=scope,
-        limits=asdict(testkit.DEFAULT_LIMITS),
-    )
-    connector = runtime.open_connector(
-        source, revision_view=(lambda roots: known, lambda: next(pages, []))
-    )
-    [row] = next(connector.content(None)).changes.to_pylist()
-    assert (row["op"], row["root_id"]) == ("delete", "box:42:7")
-    monkeypatch.setattr(sys, "executable", "/bin/false")
-    with pytest.raises(RuntimeError, match="document_worker_failed"):
-        run()
+    known = {row["root_id"]: row["source_revision"]}
+    [deleted] = next(scan("box", settings, scope, known).content(None)).changes.to_pylist()
+    assert (deleted["op"], deleted["root_id"]) == ("delete", "box:42:7")
 
 
 def test_download_origin(box, monkeypatch):

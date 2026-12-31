@@ -91,9 +91,7 @@ async fn identity_write_api_removes_the_rows_that_storage_failed_to_take_on_stor
     let _spill = crate::common::park("api-memory");
     use super::boundary::{BoundaryHook, proxied, proxy_at_boundary};
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let fault = Arc::new(Mutex::new(None::<(&str, bool)>));
     let armed = fault.clone();
     let hook: BoundaryHook = Arc::new(move |request: &str, _: &[u8], after: bool| {
@@ -123,7 +121,6 @@ async fn identity_write_api_removes_the_rows_that_storage_failed_to_take_on_stor
     let repeat = writer.post(WRITE_KEY, "dense-fixture", &row("lost")).await;
     assert_eq!(repeat.0, 200);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A refused request is answered, and the writer stops, while storage does not
@@ -135,9 +132,7 @@ async fn identity_write_api_answers_before_the_rows_of_a_refused_write_are_remov
     use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     for answered in [true, false] {
-        let (config, root) = setup_sized(Backend::Local, 0);
-        let address = free_address();
-        configure(&config, &address, "open = true");
+        let (config, root, address) = crate::dense_path::write_service::configured("open = true");
         let (gate, hook) = RequestGate::new(|request, _, after| {
             !after && request.starts_with("DELETE ") && request.contains("/dataset.lance/data/")
         });
@@ -199,7 +194,6 @@ async fn identity_write_api_answers_before_the_rows_of_a_refused_write_are_remov
             assert_eq!(objects(&config, "dataset.lance/data").len(), before);
         }
         drop(writer);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -264,7 +258,6 @@ async fn unread_for_a_moment(backend: Backend) {
     }
     drop(writer);
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Two writes of the same documents wait, and the rows of the first cannot be read once:
@@ -286,9 +279,7 @@ async fn identity_write_api_rows_that_are_not_read_end_their_write_alone_on_stor
         (Some(false), true),
     ] {
         let case = format!("lost: {lost:?}, takeover: {takeover}");
-        let (config, root) = setup_sized(Backend::Local, 0);
-        let address = free_address();
-        configure(&config, &address, "open = true");
+        let (config, root, address) = crate::dense_path::write_service::configured("open = true");
         let text = std::fs::read_to_string(&config).unwrap();
         std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
         let (gate, head) = RequestGate::rejecting(move |request, body, after| {
@@ -389,7 +380,6 @@ async fn identity_write_api_rows_that_are_not_read_end_their_write_alone_on_stor
         let failed = log.contains("event=commit_failed");
         assert_eq!(failed, lost.is_some(), "{case}: {log}");
         assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -400,9 +390,7 @@ async fn identity_write_api_rows_that_are_not_read_end_their_write_alone_on_stor
 #[ignore = "real HTTP, CLI and local storage; scripts/ci"]
 async fn identity_write_api_a_refusal_before_it_is_applied_leaves_nothing_on_storage() {
     let _spill = crate::common::park("api-memory");
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
     success(&config, &["writer", "namespace", "create"]);
@@ -433,7 +421,6 @@ async fn identity_write_api_a_refusal_before_it_is_applied_leaves_nothing_on_sto
         assert_eq!(answer.0, 200);
     }
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The inventory of a publication derives the path of a deletion file, so Lance
@@ -533,9 +520,7 @@ async fn index_files_as_listed(config: &Path) -> (std::collections::BTreeSet<Str
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn identity_write_api_records_the_index_files_that_storage_lists_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     // Maintenance runs when the test asks for it.
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
@@ -627,5 +612,4 @@ async fn identity_write_api_records_the_index_files_that_storage_lists_on_storag
         assert_eq!(answer["rows"], 7, "{answer}");
         assert_eq!(answer["unindexed"]["rows"], 0, "{answer}");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }

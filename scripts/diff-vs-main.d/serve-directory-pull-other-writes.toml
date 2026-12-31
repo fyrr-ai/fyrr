@@ -3,14 +3,6 @@
 # the branch publishes each as it comes, as outside a pull (accepted by the
 # owner, 2026-12-05). Everything of the configured namespace is as on main.
 
-[[expect]]
-match = '^stop the writer \| (request \w+ \w+ namespaces/diff-other/|requests by kind \w+ namespaces: )'
-why = "accepted: writes to other namespaces during the pull are published as they come"
-
-[[expect]]
-match = '^stop the writer \| messages\[\d+\]: .*"writer_service event=(published|started)"$'
-why = "accepted: one more publication of the other namespace, logged as published"
-
 [fixture]
 sources = false
 keycloak = { users = 1, groups = 1, delay_ms = 4000 }

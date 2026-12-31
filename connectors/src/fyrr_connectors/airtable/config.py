@@ -2,14 +2,14 @@
 
 import re
 
-from .._profiles import Token, profiles
+from .._profiles import ProfiledSettings, Token, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 TABLE_ID = re.compile(r"tbl[a-zA-Z0-9]{14}")
 FIELD_ID = re.compile(r"fld[a-zA-Z0-9]{14}")
 
 
-class Settings(ConfigModel):
+class Settings(ProfiledSettings):
     profiles: list[Token] = profiles()
     token: Secret = secret(description="Airtable personal access token with data.records:read")
     api_endpoint: str = setting(
@@ -18,19 +18,24 @@ class Settings(ConfigModel):
         pattern=ORIGIN,
     )
 
-    def __post_init__(self):
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        if len({self.token, *(p.token for p in self.profiles)}) != 1 + len(self.profiles):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
-
 
 class Field(ConfigModel):
     id: str = setting(description="Airtable field ID starting with fld")
     label: str = setting(description="Field label in the document")
 
 
-class Scope(ConfigModel):
+class Scope(
+    ConfigModel,
+    schema={
+        "oneOf": [{"required": ["table_id", "fields"]}, {"required": ["tables"]}],
+        "dependentRequired": {
+            "table_id": ["fields"],
+            "fields": ["table_id"],
+            "exclude": ["tables"],
+            "exclude_fields": ["tables"],
+        },
+    },
+):
     base_id: str = setting(description="Airtable base ID starting with app")
     table_id: str | None = setting(description="Airtable table ID starting with tbl", default=None)
     fields: tuple[Field, ...] | None = setting(
@@ -46,19 +51,6 @@ class Scope(ConfigModel):
     )
     exclude: tuple[str, ...] | None = setting(description="Table IDs to omit", default=None)
     exclude_fields: tuple[str, ...] | None = setting(description="Field IDs to omit", default=None)
-
-    @classmethod
-    def json_schema(cls) -> dict:
-        return {
-            **super().json_schema(),
-            "oneOf": [{"required": ["table_id", "fields"]}, {"required": ["tables"]}],
-            "dependentRequired": {
-                "table_id": ["fields"],
-                "fields": ["table_id"],
-                "exclude": ["tables"],
-                "exclude_fields": ["tables"],
-            },
-        }
 
     def __post_init__(self):
         if not re.fullmatch(r"app[a-zA-Z0-9]{14}", self.base_id):

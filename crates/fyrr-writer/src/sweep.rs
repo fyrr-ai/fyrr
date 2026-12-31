@@ -445,8 +445,6 @@ mod tests {
             Look::Due(found) => assert!(found.due.step, "changed analyzer must set due.step"),
             _ => panic!("expected Look::Due for changed attribute analyzer"),
         }
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The manifest cache keeps existing entries when full, and `sweep::run`
@@ -553,7 +551,5 @@ mod tests {
         }
         assert_eq!(seen, names);
         task.abort();
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

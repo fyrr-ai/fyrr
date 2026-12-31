@@ -308,9 +308,7 @@ pub(super) async fn new_head(
     identity: &IdentityArtifact,
     policy: &PolicyArtifact,
 ) -> Result<ServingHead> {
-    let mut incarnation = [0; 16];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut incarnation)
-        .map_err(|_| WriterError::RuntimeUnavailable)?;
+    let incarnation = crate::random_bytes_16()?;
     // Side by side: the round trip this saves is the one a creation checks the store in.
     let (identity_pointer, policy_pointer) = tokio::join!(
         crate::prepare::put_generation(store, root, "identity", 1, identity),
@@ -707,10 +705,7 @@ async fn delete_in(
 
 /// A holder no lease names, for a fence written without one.
 fn fence_holder() -> Result<String> {
-    let mut holder = [0; 16];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut holder)
-        .map_err(|_| WriterError::RuntimeUnavailable)?;
-    Ok(format!("holder-{}", hex::encode(holder)))
+    Ok(format!("holder-{}", crate::random_hex_16()?))
 }
 
 /// Replaces the exact fence version that a deletion left after its head went,
@@ -1678,7 +1673,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_deletion_checks_its_fence_before_every_eight_deletes() {
         let _serial = crate::sidecars::tests::SERIAL.lock().await;
-        let (config, root) = crate::lease::tests::local_config("purge-fence");
+        let (config, _root) = crate::lease::tests::local_config("purge-fence");
         let (inner, ns) = namespace_store(&config).unwrap();
         let fence = ns.clone().join(DELETE_FENCE);
         let body = serde_json::json!({
@@ -1726,7 +1721,6 @@ pub(crate) mod tests {
         );
         let left: Vec<_> = inner.list(Some(&ns)).try_collect().await.unwrap();
         assert!(left.is_empty(), "{left:?}");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Reads a test-planted deletion fence as a `HeldFence` for direct `purge` tests.
@@ -1769,7 +1763,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stalled_batch_is_not_sent_once_the_name_is_used_again() {
         let _serial = crate::sidecars::tests::SERIAL.lock().await;
-        let (config, root) = crate::lease::tests::local_config("purge-stall");
+        let (config, _root) = crate::lease::tests::local_config("purge-stall");
         let (inner, ns) = namespace_store(&config).unwrap();
         fenced_debris(inner.as_ref(), &ns, "purge-stall", 3).await;
         let fence = ns.clone().join(DELETE_FENCE);
@@ -1803,7 +1797,6 @@ pub(crate) mod tests {
         );
         let kept = inner.get(&reused).await.unwrap().bytes().await.unwrap();
         assert_eq!(kept.as_ref(), b"new");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A deletion that finds the fence of another takes it over: the first
@@ -2057,7 +2050,7 @@ pub(crate) mod tests {
         // A live lease holder of a recreated incarnation can replace a stray
         // fence left behind by an earlier incarnation once `held_in_storage`
         // proves it holds the live head, so deletion is never wedged.
-        let (config, root) = crate::lease::tests::created("fence-stray-incarnation").await;
+        let (config, _root) = crate::lease::tests::created("fence-stray-incarnation").await;
         let (inner, ns) = namespace_store(&config).unwrap();
         let stray = DeleteFence {
             version: 1,
@@ -2080,14 +2073,13 @@ pub(crate) mod tests {
         assert_eq!(deleted["deleted"], true);
         let left: Vec<_> = inner.list(Some(&ns)).try_collect().await.unwrap();
         assert!(left.is_empty(), "{left:?}");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A listing that holds a head is another creation's: a creation removes
     /// nothing from it, sidecars included.
     #[tokio::test]
     async fn a_creation_removes_nothing_beside_a_head() {
-        let (config, root) = crate::lease::tests::local_config("debris-head");
+        let (config, _root) = crate::lease::tests::local_config("debris-head");
         let (store, ns) = namespace_store(&config).unwrap();
         let sidecar =
             fyrr_core::pages::sidecar_key("data/a", &fyrr_core::pages::digest(b"")).unwrap();
@@ -2113,7 +2105,6 @@ pub(crate) mod tests {
             clear_to_create(store.as_ref(), &ns, &own).await.unwrap(),
             ClearToCreate::HeadExists
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A debris deletion must re-check `head.json` after fencing so a
@@ -2312,7 +2303,7 @@ pub(crate) mod tests {
         // (both when a write stalls past the deadline and when `new_head`
         // completes right at/past the deadline before `put_immutable`).
         for advance_in_place in [false, true] {
-            let (mut config, root) = crate::lease::tests::local_config("create-deadline");
+            let (mut config, _root) = crate::lease::tests::local_config("create-deadline");
             config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
             let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
             let ns = Path::from(format!("namespaces/{}", config.namespace.name));
@@ -2341,7 +2332,6 @@ pub(crate) mod tests {
                 mem.head(&ns.clone().join("head.json")).await.is_err(),
                 "stalled create_new must not publish head.json (advance_in_place={advance_in_place})"
             );
-            let _ = std::fs::remove_dir_all(root);
         }
 
         // 5. `purge` must wait monotonically for `lease_ttl` regardless of
@@ -2349,7 +2339,7 @@ pub(crate) mod tests {
         // forward client skew nor sleeping past `lease_ttl` under backward skew).
         let ttl = fyrr_storage::lease_ttl();
         for skew_secs in [-600_i64, 600_i64] {
-            let (config, root) =
+            let (config, _root) =
                 crate::lease::tests::local_config(&format!("purge-skew-{skew_secs}"));
             let (store, ns) = namespace_store(&config).unwrap();
             let fence_path = ns.clone().join(DELETE_FENCE);
@@ -2390,7 +2380,6 @@ pub(crate) mod tests {
                 elapsed < ttl * 2 + std::time::Duration::from_secs(5),
                 "skew={skew_secs}s: purge must not sleep for remote clock skew (got {elapsed:?})"
             );
-            let _ = std::fs::remove_dir_all(root);
         }
     }
 
@@ -2399,7 +2388,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn stuck_sidecars_bound_retries_in_create_and_purge() {
         let _serial = crate::sidecars::tests::SERIAL.lock().await;
-        let (mut config, root) = crate::lease::tests::local_config("stuck-sidecar");
+        let (mut config, _root) = crate::lease::tests::local_config("stuck-sidecar");
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
         let (inner, ns) = namespace_store(&config).unwrap();
         let stuck_key = a_sidecar(&ns, b"stuck");
@@ -2450,7 +2439,6 @@ pub(crate) mod tests {
             deletes.load(std::sync::atomic::Ordering::SeqCst),
             MAX_DEBRIS_PASSES
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// `fence_sources` ignores non-`.json` temporary cursor files, and `create_in`,
@@ -2474,7 +2462,7 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(root).unwrap();
 
         // Use an in-memory store distinct from `config`'s empty local storage.
-        let (mut config, root) = crate::lease::tests::local_config("passed-store");
+        let (mut config, _root) = crate::lease::tests::local_config("passed-store");
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
         let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let ns = Path::from(format!("namespaces/{}", config.namespace.name));
@@ -2511,7 +2499,6 @@ pub(crate) mod tests {
         let dry = delete_in(&config, observed, &ns, None, None).await.unwrap();
         assert_eq!(dry["dry_run"], true);
         assert!(head_reads.load(std::sync::atomic::Ordering::SeqCst) >= 1);
-        let _ = std::fs::remove_dir_all(root);
     }
 
     fn parse(namespace: &str, embedding: &str) -> Config {

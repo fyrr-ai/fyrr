@@ -636,7 +636,6 @@ mod tests {
     use super::*;
     use crate::prepare::put_immutable;
     use fyrr_core::connector::LastEnvelope;
-    use fyrr_core::envelope::leased_envelope_id;
     use fyrr_core::write_contract;
     use object_store::ObjectStoreExt;
 
@@ -690,15 +689,8 @@ mod tests {
         seed.source_id = "docs".into();
         seed.sequence = 1;
         seed.lease_generation = 1;
-        seed.envelope_id = leased_envelope_id(
-            &seed.namespace,
-            &seed.source_id,
-            seed.kind,
-            seed.sequence,
-            seed.rejection_generation,
-            None,
-            seed.lease_generation,
-        );
+        seed.cursor.start = None;
+        seed.envelope_id = seed.derived_id();
         put_immutable(
             store.as_ref(),
             &ns.clone()
@@ -750,15 +742,7 @@ mod tests {
                     payload.documents = vec![doc];
                 }
             }
-            env.envelope_id = leased_envelope_id(
-                &env.namespace,
-                &env.source_id,
-                env.kind,
-                env.sequence,
-                env.rejection_generation,
-                env.cursor.start.as_deref(),
-                env.lease_generation,
-            );
+            env.envelope_id = env.derived_id();
             env
         };
 

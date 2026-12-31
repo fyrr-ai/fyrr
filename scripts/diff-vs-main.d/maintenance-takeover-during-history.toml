@@ -8,6 +8,8 @@
 # This case requires the takeover and the listing in the same turn.
 storage = ["local"]
 
+snapshot = false
+
 [[expect]]
 match = '^writer maintain \| events\[0\]: ".* at after DELETE namespaces/diff-fixture/[^"]+" -> ".* at after DELETE namespaces/diff-fixture/[^"]+"$'
 why = "main deletes 8 files at once, so which one is the second DELETE depends on timing on both sides"
@@ -20,13 +22,11 @@ publish = true
 name = "change a file"
 files = { "sources/1.txt" = "fixture document changed" }
 run = ["writer", "sync", "allowed"]
-snapshot = false
 
 [[step]]
 name = "commit"
 host = "commit"
 run = ["writer", "commit"]
-snapshot = false
 
 [[step]]
 name = "writer maintain"
@@ -34,7 +34,6 @@ host = "commit"
 run = ["writer", "maintain"]
 requests = "local"
 # Main leaves a head that names a deleted manifest, which the snapshot cannot read.
-snapshot = false
 events = [
   { phase = "after", method = "DELETE", path = "/dataset\\.lance/|^$", nth = 2, do = ["replace", "run"], target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" }, steps = [
     { name = "change another file", files = { "sources/2.txt" = "fixture document changed" }, run = ["writer", "sync", "allowed"], snapshot = false },
@@ -47,7 +46,6 @@ want = 1
 name = "writer status"
 host = "commit"
 run = ["writer", "status"]
-snapshot = false
 want = 0
 
 [[step]]
@@ -55,66 +53,22 @@ name = "writer maintain again"
 host = "commit"
 run = ["writer", "maintain"]
 requests = "local"
-snapshot = false
 want = 0
 
 [[step]]
 name = "change a third file"
 files = { "sources/3.txt" = "fixture document changed" }
 run = ["writer", "sync", "allowed"]
-snapshot = false
 want = 0
 
 [[step]]
 name = "commit after"
 host = "commit"
 run = ["writer", "commit"]
-snapshot = false
 want = 0
 
 [[step]]
 name = "writer status after"
 host = "commit"
 run = ["writer", "status"]
-snapshot = false
 want = 0
-
-[[expect]]
-match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit \| requests by kind GET dataset\.lance: 65 -> 64|writer maintain > commit the change \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|writer maintain > commit the change \| requests by kind GET dataset\.lance: 65 -> 64)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
-
-[[expect]]
-match = '^writer maintain \| requests by kind (?:GET dataset\.lance: 415 -> 265|GET publications: 23 -> 9|HEAD dataset\.lance: 208 -> 68|LIST envelopes: 45 -> 17|PUT dataset\.lance: 121 -> 79|PUT head\.json: 20 -> 6|PUT publications: 19 -> 5)$'
-why = "#1098: request totals for the grouped scalar merges in this step"
-
-[[expect]]
-match = '^writer status \| requests by kind GET publications: 22 -> 8$'
-why = "#1098: request totals for the grouped scalar merges in this step"
-
-[[expect]]
-match = '^writer maintain again \| requests by kind (?:GET dataset\.lance: 549 -> 356|GET publications: 44 -> 16|HEAD dataset\.lance: 229 -> 89|LIST envelopes: 47 -> 19|PUT dataset\.lance: 158 -> 116|PUT head\.json: 23 -> 9|PUT publications: 21 -> 7)$'
-why = "#1098: request totals for the grouped scalar merges in this step"
-
-[[expect]]
-match = '^writer status after \| requests by kind GET publications: 44 -> 16$'
-why = "#1098: request totals for the grouped scalar merges in this step"
-
-[[expect]]
-match = '^(?:writer maintain > change another file|writer maintain > commit the change|writer maintain|writer status|writer maintain again|change a third file|commit after|writer status after) \| request (?:GET|HEAD|PUT) (?:ok|not_found) dataset\.lance/(?:_versions/\d+\.manifest|_transactions/\d+-\{uuid\}\.txn|_deletions/\d+-\d+-\{hex\}\.arrow): \d+ -> \d+$'
-why = "#1098: fewer versions renumber the manifest, transaction and deletion paths. Totals are checked separately"
-
-[[expect]]
-match = '^(?:writer maintain|writer status|writer maintain again|writer status after) \| request (?:GET ok dataset\.lance/_versions/latest_version_hint\.json: (?:41 -> 13|46 -> 18)|GET ok publications/pub-\{hex\}\.json: (?:23 -> 9|22 -> 8|44 -> 16)|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: (?:83 -> 27|91 -> 35)|LIST ok envelopes: (?:45 -> 17|47 -> 19)|PUT ok dataset\.lance/_versions/latest_version_hint\.json: (?:20 -> 6|22 -> 8)|PUT ok head\.json: (?:20 -> 6|23 -> 9)|PUT ok publications/pub-\{hex\}\.json: (?:19 -> 5|21 -> 7))$'
-why = "#1098: measured object counts with the grouped publication"
-
-[[expect]]
-match = '^(?:writer status|writer status after) \| report\[0\]: (.*"content_sequence": )\d+(, .*}) -> \1\d+\2$'
-why = "#1098: only the publication sequence changes"
-
-[[expect]]
-match = '^writer maintain again \| report\[0\]: (\{"compaction_steps": .*"index_merge_steps": )1[78](, "protected_fragment_files": .*\}) -> \1[34]\2$'
-why = "#1098: only the number of merge steps changes"
-
-[[expect]]
-match = '^(?:writer maintain > commit the change|commit after) \| report\[0\]: (\{"envelope_ids": .*"lance_version": )\d+(, "publication_id": .*\}) -> \1\d+\2$'
-why = "#1098: commit reports differ only in the Lance version"

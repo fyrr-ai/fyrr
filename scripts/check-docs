@@ -969,11 +969,40 @@ def check_stated(doc, pattern, expected, sources, covered):
                 )
 
 
+def expand_figure_entries(entries):
+    """Expand any table-driven `keys` + `rows` entry into plain entries."""
+    out = []
+    for entry in entries:
+        if "rows" not in entry:
+            out.append(entry)
+            continue
+        keys = entry["keys"]
+        base = {k: v for k, v in entry.items() if k not in ("keys", "rows")}
+        for row in entry["rows"]:
+            mapping = dict(zip(keys, row, strict=True))
+
+            def sub(value, mapping=mapping):
+                if isinstance(value, str):
+                    return re.sub(
+                        r"\{([a-zA-Z_]\w*)\}",
+                        lambda m: str(mapping[m.group(1)]) if m.group(1) in mapping else m.group(0),
+                        value,
+                    )
+                if isinstance(value, list):
+                    return [sub(v) for v in value]
+                if isinstance(value, dict):
+                    return {k: sub(v) for k, v in value.items()}
+                return value
+
+            out.append(sub(base))
+    return out
+
+
 def check_figures():
     registry = tomllib.loads((ROOT / FIGURES).read_text())
     results = {where: results_values(where, spec) for where, spec in registry["results"].items()}
     covered = {}
-    for figure in registry["figure"]:
+    for figure in expand_figure_entries(registry["figure"]):
         doc, cited = figure["doc"], figure["results"]
         if results.get(cited) is None:
             covered.setdefault(doc, []).extend(
@@ -1002,7 +1031,7 @@ def check_figures():
                 expected.append(format(value * entry.get("scale", 1), entry.get("format", ",.0f")))
         check_stated(doc, figure["text"], expected, [cited] * len(expected), covered)
     prices = registry.get("price", {})
-    for derived in registry.get("derived", []):
+    for derived in expand_figure_entries(registry.get("derived", [])):
         expected, sources = [], []
         for entry in derived["values"]:
             entry = {"expr": entry} if isinstance(entry, str) else entry
@@ -1015,7 +1044,10 @@ def check_figures():
             sources.append(f"`{entry['expr']}`")
         check_stated(derived["doc"], derived["text"], expected, sources, covered)
     for kind in EXEMPT:
-        for entry in registry.get(kind, []):
+        entries = list(registry.get(kind, []))
+        for doc, texts in registry.get(f"{kind}s", {}).items():
+            entries.append({"doc": doc, "texts": texts})
+        for entry in entries:
             doc = entry["doc"]
             text = (ROOT / doc).read_text()
             for phrase in entry["texts"]:

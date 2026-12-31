@@ -220,15 +220,10 @@ fn staged(root: &std::path::Path) -> Vec<PathBuf> {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "fyrr-local-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::from(fyrr_core::clock::now())
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ))
+use fyrr_test_support::temp::TempDir;
+
+fn scratch(name: &str) -> TempDir {
+    TempDir::new(&format!("fyrr-local-{name}"))
 }
 
 fn at(store: &LocalStore, relative: &str) -> Path {
@@ -485,7 +480,6 @@ fn local_store_updates_are_compare_and_swap_across_processes() {
         assert_eq!(read(&store, &root), payload(round, winner));
         assert_ne!(current(&store), expected);
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -561,7 +555,6 @@ fn local_store_crash_before_publication_keeps_the_old_object() {
             "the next store handle reaps the abandoned stage"
         );
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A writer killed after it gave the object its name, or removed it, and
@@ -615,7 +608,6 @@ fn local_store_crash_after_publication_leaves_a_complete_object() {
     ));
     put(&fresh, b"again", PutMode::Create).unwrap();
     assert_eq!(read(&store, &root), b"again");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -734,7 +726,6 @@ async fn local_store_e_tags_never_repeat_and_conditions_fail_closed() {
         .unwrap();
     rustix::fs::fremovexattr(&control, VERSION).unwrap();
     assert!(matches!(store.get(&path).await, Err(Error::Generic { .. })));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -962,7 +953,6 @@ fn private_directory_rule_refuses_every_other_directory() {
     assert!(is_private_directory(
         &std::fs::symlink_metadata(&open).unwrap()
     ));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A listing re-reads every object it found. One that a concurrent delete
@@ -994,7 +984,7 @@ async fn local_store_listing_tolerates_concurrent_deletes() {
         // The first delete waits for the first listing.
         let start = std::sync::Arc::new(std::sync::Barrier::new(2));
         let deleter = {
-            let (store, root, start) = (store.clone(), root.clone(), start.clone());
+            let (store, root, start) = (store.clone(), root.to_path_buf(), start.clone());
             std::thread::spawn(move || {
                 start.wait();
                 for index in 0..objects {
@@ -1045,7 +1035,6 @@ async fn local_store_listing_tolerates_concurrent_deletes() {
             .await
             .is_err()
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Another writer may create the directory of an object while this one looks
@@ -1078,7 +1067,6 @@ fn local_store_reads_tolerate_concurrent_directory_creation() {
             }
         });
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Every write draws a new random tag, so an object deleted and created
@@ -1136,7 +1124,6 @@ async fn local_store_recreated_objects_never_match_earlier_tags() {
         ));
         earlier.push(created);
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A root that a release serialized by a root lock may still write to is
@@ -1153,7 +1140,6 @@ fn local_store_refuses_a_root_of_a_release_that_locked_the_root() {
             error.get_ref().is_some_and(|source| source.is::<OldRoot>()),
             "{error}"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -1188,7 +1174,6 @@ fn local_store_reaps_only_unlocked_staging_files() {
     store.reap(&directory).unwrap();
     assert!(staged(&root).is_empty());
     assert_eq!(read(&store, &root), b"object");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 const LANCE_CHILD: &str = "local::tests::lance_append_child_process";
@@ -1366,7 +1351,6 @@ async fn lance_commits_on_a_local_root_are_exclusive() {
         .chain([(-1, 0)])
         .collect();
     assert_eq!(rows, expected, "no append lost");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn scratch_root(root: &std::path::Path) -> &std::path::Path {
@@ -1427,7 +1411,6 @@ async fn local_cleanup_process_restart_converges_and_preserves_referenced_object
         1
     );
     batch.finish_cleanup().await.unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1470,7 +1453,6 @@ fn local_native_process_restart_preserves_unpublished_reference() {
     put(&restarted, b"new-reference", PutMode::Overwrite).unwrap();
     assert_eq!(read(&restarted, &root), b"new-reference");
     assert_eq!(std::fs::read(native).unwrap(), b"native");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A writer stopped while it holds an object's lock blocks replacements and
@@ -1590,7 +1572,6 @@ fn local_store_frozen_holder_bounds_lock_acquisition() {
     holder.wait().unwrap();
     replaced.expect("a writer that holds no lock blocks nobody");
     assert_eq!(read(&store, &root), b"unblocked");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A writer that waits for an object's lock holds the inode the name meant
@@ -1656,7 +1637,6 @@ fn local_store_waiter_across_delete_and_recreate_acts_on_the_new_object() {
         assert_eq!(second.is_some_and(|second| second == now), outcome != "won");
     }
     assert!(staged(&root).is_empty());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Several processes write the same and different objects at once, while
@@ -1799,7 +1779,6 @@ fn local_store_processes_stress_the_same_and_different_objects() {
         .delete_blocking(&at(&store, "namespaces/ns/missing"))
         .unwrap();
     assert!(staged(&root).is_empty());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A namespace directory removed between the delimited walk and the check of
@@ -1829,7 +1808,6 @@ async fn local_store_delimited_listing_drops_a_prefix_that_vanished() {
         .await
         .unwrap();
     assert_eq!(listed.common_prefixes, [at(&store, "namespaces/kept")]);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The prefixes of a delimited listing are checked in the directory they share,
@@ -1871,7 +1849,6 @@ async fn local_store_delimited_listing_checks_each_prefix_in_their_directory() {
         "{refused}"
     );
     std::fs::remove_dir_all(outside).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A cleanup batch holds a bounded number of directory descriptors however
@@ -1910,7 +1887,6 @@ async fn cleanup_batch_holds_few_directories_and_removes_the_emptied_ones() {
         std::fs::read(dataset.join("_versions/1.manifest")).unwrap(),
         b"kept"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Deleting the last object of a namespace removes its empty directories, so
@@ -1946,7 +1922,6 @@ async fn local_store_delete_removes_emptied_directories_up_to_the_namespace() {
         .unwrap();
     assert_eq!(listed.common_prefixes, [at(&store, "namespaces/kept")]);
     assert!(root.join("namespaces").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Deleting a key no file can be at succeeds and changes nothing, as on S3: a
@@ -1978,7 +1953,6 @@ async fn local_store_delete_of_a_key_no_file_can_be_at_succeeds() {
             b"{}"
         );
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A delete fails when a directory above the key is there but cannot be
@@ -2000,7 +1974,6 @@ async fn local_store_delete_below_a_directory_it_cannot_open_fails() {
         assert!(deleted.is_err(), "{base}: {deleted:?}");
         assert_eq!(std::fs::read(directory.join("a")).unwrap(), b"{}");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A delete fails when the root path no longer names the held root, here
@@ -2060,7 +2033,6 @@ fn local_store_put_into_a_directory_removed_meanwhile_publishes() {
         read_at(&store, "namespaces/ns/leases/source.json").0,
         b"lease"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Removing the emptied directories is best-effort: a directory the delete
@@ -2082,7 +2054,6 @@ async fn local_store_delete_succeeds_when_an_emptied_directory_cannot_be_removed
     if !rustix::process::geteuid().is_root() {
         assert!(root.join("namespaces/ns/leases").exists());
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A cleanup batch prunes emptied directories only after it let go of the
@@ -2103,7 +2074,6 @@ fn cleanup_batch_prunes_after_it_lets_its_descriptors_go() {
     assert!(status.success(), "{status}");
     assert!(!dataset.join("_indices").exists());
     assert!(dataset.join("_versions/1.manifest").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A delete that unlinked the last object of a directory and was killed before
@@ -2169,7 +2139,6 @@ fn local_store_delete_run_again_after_its_unlink_syncs_the_directory() {
         .build()
         .unwrap();
     runtime.block_on(batch.finish_cleanup()).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A cleanup batch syncs the directory that holds a path when it flushes, not one
@@ -2218,7 +2187,6 @@ fn cleanup_batch_syncs_a_directory_made_again_after_it_recorded_it() {
         .build()
         .unwrap();
     runtime.block_on(batch.finish_cleanup()).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A conditional delete of `head.json`, as `namespace delete` makes, that finds
@@ -2246,7 +2214,6 @@ async fn local_store_conditional_delete_of_a_missing_object_syncs_the_directory(
         synced.iter().any(|path| path.ends_with("namespaces/ns")),
         "the directory was not synced: {synced:?}"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A listing whose caller stopped waiting, as a request past its deadline does,
@@ -2316,5 +2283,4 @@ fn local_store_listing_stops_once_its_caller_went_away() {
         .lock()
         .unwrap()
         .retain(|(path, _)| path != &a && path != &b);
-    std::fs::remove_dir_all(root).unwrap();
 }

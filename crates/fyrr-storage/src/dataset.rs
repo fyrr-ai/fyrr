@@ -30,6 +30,37 @@ pub fn data_bytes(fragment: &lance::table::format::Fragment) -> u64 {
 }
 
 type Wrapper = Arc<dyn lance_io::object_store::WrappingObjectStore>;
+type WeakWrapper = std::sync::Weak<dyn lance_io::object_store::WrappingObjectStore>;
+pub(super) type WrapperCache = std::collections::HashMap<usize, (WeakWrapper, WeakWrapper)>;
+
+/// Chains `outer` in front of `mirror` (or returns `outer` when `mirror` is
+/// `None`), caching the resulting wrapper per `mirror` `Arc` address so Lance
+/// reuses its store across calls.
+pub(super) fn chain_cached(
+    cache: &std::sync::OnceLock<std::sync::Mutex<WrapperCache>>,
+    outer: Wrapper,
+    mirror: Option<Wrapper>,
+) -> Wrapper {
+    let Some(mirror) = mirror else {
+        return outer;
+    };
+    let mut cache = crate::sync::lock(cache.get_or_init(Default::default));
+    cache.retain(|_, (_, wrapped)| wrapped.strong_count() > 0);
+    let key = Arc::as_ptr(&mirror) as *const () as usize;
+    if let Some((orig, wrapped)) = cache.get(&key)
+        && let Some(wrapped) = wrapped.upgrade()
+        && orig
+            .upgrade()
+            .is_some_and(|orig| Arc::ptr_eq(&orig, &mirror))
+    {
+        return wrapped;
+    }
+    let wrapped: Wrapper = Arc::new(lance_io::object_store::ChainedWrappingObjectStore::new(
+        vec![outer, Arc::clone(&mirror)],
+    ));
+    cache.insert(key, (Arc::downgrade(&mirror), Arc::downgrade(&wrapped)));
+    wrapped
+}
 
 pub fn native_store_params(mirror: Option<Wrapper>) -> lance_io::object_store::ObjectStoreParams {
     let mirror = diagnostics::native_wrapper(mirror);
@@ -56,32 +87,9 @@ pub fn native_store_params(mirror: Option<Wrapper>) -> lance_io::object_store::O
 
 #[cfg(not(feature = "writer-support"))]
 fn read_only_native_wrapper(mirror: Option<Wrapper>) -> Wrapper {
-    type WeakWrapper = std::sync::Weak<dyn lance_io::object_store::WrappingObjectStore>;
-    type WrapperCache = std::collections::HashMap<usize, (WeakWrapper, WeakWrapper)>;
-
     static CHAINED: std::sync::OnceLock<std::sync::Mutex<WrapperCache>> =
         std::sync::OnceLock::new();
-
-    let read_only = super::stores::read_only_wrapper();
-    let Some(mirror) = mirror else {
-        return read_only;
-    };
-    let mut cache = crate::sync::lock(CHAINED.get_or_init(Default::default));
-    cache.retain(|_, (_, wrapped)| wrapped.strong_count() > 0);
-    let key = Arc::as_ptr(&mirror) as *const () as usize;
-    if let Some((orig, wrapped)) = cache.get(&key)
-        && let Some(wrapped) = wrapped.upgrade()
-        && orig
-            .upgrade()
-            .is_some_and(|orig| Arc::ptr_eq(&orig, &mirror))
-    {
-        return wrapped;
-    }
-    let wrapped: Wrapper = Arc::new(lance_io::object_store::ChainedWrappingObjectStore::new(
-        vec![read_only, Arc::clone(&mirror)],
-    ));
-    cache.insert(key, (Arc::downgrade(&mirror), Arc::downgrade(&wrapped)));
-    wrapped
+    chain_cached(&CHAINED, super::stores::read_only_wrapper(), mirror)
 }
 
 /// The Lance URI of the namespace's dataset. A local dataset uses Lance's

@@ -1,11 +1,4 @@
-"""Bundled Zendesk provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Zendesk"]
-
-
-def __getattr__(name):
-    if name == "Zendesk":
-        from .connector import Zendesk
-
-        return Zendesk
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

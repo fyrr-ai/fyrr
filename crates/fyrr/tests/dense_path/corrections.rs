@@ -647,15 +647,7 @@ async fn correction_durability_acl_and_private_mirror_on_storage() {
     // An envelope at an old sequence that no cursor confirmed is none of it.
     let mut duplicate = lost[0].clone();
     duplicate.rejection_generation += 1;
-    duplicate.envelope_id = fyrr_core::envelope::leased_envelope_id(
-        &duplicate.namespace,
-        &duplicate.source_id,
-        duplicate.kind,
-        duplicate.sequence,
-        duplicate.rejection_generation,
-        duplicate.cursor.start.as_deref(),
-        duplicate.lease_generation,
-    );
+    duplicate.envelope_id = duplicate.derived_id();
     fyrr_writer::prepare::put_immutable(
         store.as_ref(),
         &path

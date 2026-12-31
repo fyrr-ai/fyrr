@@ -894,6 +894,23 @@ impl Item {
 mod tests {
     use super::*;
 
+    #[test]
+    fn provider_failure_parses_jsonl_invalid_line_bounds() {
+        assert_eq!(
+            provider_failure(Some("jsonl_invalid_line_2".into()), ProviderReason::Other),
+            Failure::Provider(
+                FailureCode::parse("jsonl_invalid_line"),
+                ProviderReason::JsonlLine(2),
+            )
+        );
+        for out_of_range in ["jsonl_invalid_line_0", "jsonl_invalid_line_100002"] {
+            assert_eq!(
+                provider_failure(Some(out_of_range.into()), ProviderReason::Other),
+                Failure::Provider(None, ProviderReason::Other)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn host_drop_kills_descendants_left_behind_on_clean_and_broken_exit() {
         let python = crate::repo().join("connectors/.venv/bin/python");

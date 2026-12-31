@@ -2,6 +2,7 @@
 
 import re
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from time import monotonic
 
 from . import _http
@@ -17,11 +18,13 @@ class OAuthToken:
         url: str,
         *,
         basic: tuple[str, Secret] | None = None,
+        all_errors_refused: bool = False,
         **fields: str | Secret,
     ):
         self.basic = basic
         self.provider = provider
         self.url = url
+        self.all_errors_refused = all_errors_refused
         self.fields = fields
         self._token = ""
         self._renew_at = 0.0
@@ -30,6 +33,12 @@ class OAuthToken:
         now = monotonic()
         if not refresh and self._token and now < self._renew_at:
             return self._token
+        if self.provider == "graph" and (budget := _http.source_check_budget()):
+            # A source check reserves the Graph request separately and never
+            # retries a rejected bearer. Sync counts each request at send time.
+            if refresh:
+                raise _http.ApiError("http_failure", status=401)
+            budget.consume()
         self._token = ""
         form = {
             key: value.reveal() if isinstance(value, Secret) else value
@@ -42,9 +51,12 @@ class OAuthToken:
             else:
                 login.auth = lambda request: request
             with _http.response(login, "POST", self.url, data=form) as response:
-                if response.status_code in (400, 401):
-                    raise _http.ApiError(f"{self.provider}_token_refused", status=401)
                 if response.status_code != 200:
+                    if self.all_errors_refused:
+                        status = 401 if response.status_code == 400 else response.status_code
+                        raise _http.ApiError(f"{self.provider}_token_refused", status=status)
+                    if response.status_code in (400, 401):
+                        raise _http.ApiError(f"{self.provider}_token_refused", status=401)
                     raise _http.ApiError("http_failure", status=response.status_code)
                 invalid = ValueError(f"{self.provider}_token_invalid")
                 raw = _http.read_body(response, 64 << 10, invalid)
@@ -53,6 +65,26 @@ class OAuthToken:
         )
         self._renew_at = now + seconds - min(60, seconds / 10)
         return self._token
+
+
+def parse_iso_utc(raw: object, *, error: str) -> datetime:
+    """Parse an offset-aware ISO-8601 timestamp into UTC or raise ValueError(error)."""
+    if not isinstance(raw, str):
+        raise ValueError(error)
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            raise ValueError
+        return dt.astimezone(UTC)
+    except (ValueError, OverflowError):
+        raise ValueError(error) from None
+
+
+def bearer_client(settings, attr: str = "token", *, prefix: str = "Bearer ", accept: bool = False):
+    headers = {"Authorization": f"{prefix}{getattr(settings, attr).reveal()}"}
+    if accept:
+        headers["Accept"] = "application/json"
+    return client(settings.api_endpoint, headers)
 
 
 @contextmanager

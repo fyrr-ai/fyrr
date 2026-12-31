@@ -74,15 +74,3 @@ name = "rescan outlook"
 run = ["writer", "sync", "outlook", "--kind", "content", "--kind", "reconcile"]
 want = 0
 snapshot = false
-
-[[expect]]
-match = '^read google \| report\[0\]: (.*"text_bytes": )50(.*"text_bytes": )50(.*) -> (?:\1)80(?:\2)80\3$'
-why = "The Google recurrence rule adds 30 bytes."
-
-[[expect]]
-match = '^read outlook \| report\[0\]: (.*"text_bytes": )70(.*"text_bytes": )70(.*) -> (?:\1)76(?:\2)76\3$'
-why = "The Outlook location adds six bytes."
-
-[[expect]]
-match = '^publish the events \| state\.rows\.outlook/outlook-calendar:33333333-3333-4333-8333-333333333333:AAMk\+/A=:E1: \["sha256:[a-f0-9]+ 55488754db9f"\] -> \["sha256:[a-f0-9]+ 750241034912"\]$'
-why = "The published Outlook event includes its location."

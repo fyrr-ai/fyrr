@@ -2,7 +2,7 @@
 
 import re
 
-from .._profiles import Principal, profiles
+from .._profiles import Principal, ProfiledSettings, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 _NAME = r"^[A-Z_][A-Z0-9_]{0,62}$"
@@ -13,7 +13,7 @@ class Profile(Principal):
     role: str = setting(description="Dedicated read-only role", pattern=_NAME)
 
 
-class Settings(ConfigModel):
+class Settings(ProfiledSettings):
     profiles: list[Profile] = profiles()
     api_endpoint: str = setting(
         description="Trusted Snowflake account HTTPS origin",
@@ -22,19 +22,6 @@ class Settings(ConfigModel):
     access_token: Secret = secret(description="Snowflake OAuth access token")
     warehouse: str = setting(description="Compute warehouse", pattern=_NAME)
     role: str = setting(description="Dedicated read-only role", pattern=_NAME)
-
-    def __post_init__(self):
-        if self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
-        for value in (self.warehouse, self.role, *(p.role for p in self.profiles)):
-            if not re.fullmatch(_NAME, value):
-                raise ConfigError("settings", "expected uppercase identifiers")
-        ids = {p.user_id for p in self.profiles}
-        if len(ids) != len(self.profiles) or any(user != user.strip() for user in ids):
-            raise ConfigError("settings.profiles", "expected distinct user names")
-        tokens = {self.access_token, *(p.access_token for p in self.profiles)}
-        if len(tokens) != 1 + len(self.profiles):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
 
 
 class Scope(ConfigModel):
@@ -49,9 +36,6 @@ class Scope(ConfigModel):
     )
 
     def __post_init__(self):
-        for value in (self.database, self.schema, self.view, self.key):
-            if not re.fullmatch(_NAME, value):
-                raise ConfigError("scope", "expected uppercase identifiers")
         if (
             self.key in self.columns
             or len(set(self.columns)) != len(self.columns)

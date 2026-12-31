@@ -36,7 +36,6 @@ commit = "products[name=fyrr].commit"
 hardware = "hardware"
 storage = "notes[0]"
 corpus = "documents"
-
 [results."site/data/homepage-runs.json".values]
 million_repeat_p50 = "products[name=fyrr].runs[documents=1000000].repeat_c1_ms.p50"
 
@@ -46,15 +45,119 @@ commit = "commit"
 hardware = "hardware"
 storage = "storage"
 corpus = "documents"
-
 [results."docs/assets/demo-run.json".values]
 download = "download.total_bytes"
+
+[results."docs/assets/linear-complexity.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "corpus"
+[results."docs/assets/linear-complexity.json".values]
+full = "points.full.value"
+reduced = "points.reduced.value"
+
+[results."docs/assets/keyword-hybrid.json"]
+date = "date"
+commit = "checkout"
+hardware = "machine.cpu"
+storage = "storage"
+corpus = "notes"
+
+[results."docs/assets/team-chat-run.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "documents"
+[results."docs/assets/team-chat-run.json".values]
+removal = "removal_seconds.value"
+
+[results."docs/assets/team-login-run.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "documents"
+[results."docs/assets/team-login-run.json".values]
+answer = "first_answer_seconds.value"
+refusal = "first_refusal_seconds.value"
+
+[results."docs/assets/team-ldap-run.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "documents"
+[results."docs/assets/team-ldap-run.json".values]
+group = "group_removal_seconds.value"
+accounts = "lock_and_delete_seconds.value"
+outage = "outage_seconds.value"
+
+[results."docs/assets/team-server-run.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "documents"
+[results."docs/assets/team-server-run.json".values]
+revoke = "first_401_seconds.value"
+
+[results."docs/assets/sizing-run.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "documents"
+[results."docs/assets/sizing-run.json".values]
+documents = "reader.count"
+seconds = "import_seconds"
+writer_rss = "writer.peak_rss_mib"
+reader_rss = "reader.peak_rss_mib"
+store = "writer.store_bytes"
+mirror = "reader.mirror_bytes"
+
+[results."docs/investigations/query-10m-s3/trial-1/report.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware.cpu"
+storage = "storage.uri"
+corpus = "corpus.rows"
+[results."docs/investigations/query-10m-s3/trial-1/report.json".values]
+ties = "reference_ties_at_cutoff"
+samples = "samples"
+first_bm25_requests = "results[consistency=cached,state=first,lane=bm25].per_query.object_store_requests"
+first_hybrid_requests = "results[consistency=cached,state=first,lane=hybrid].per_query.object_store_requests"
+restart_bm25_requests = "results[consistency=cached,state=restart,lane=bm25].per_query.object_store_requests"
+warm_cached_bm25_requests = "results[consistency=cached,state=warm,lane=bm25,phase=fixed].per_query.object_store_requests"
+warm_strong_bm25_requests = "results[consistency=strong,state=warm,lane=bm25,phase=fixed].per_query.object_store_requests"
+
+[results."docs/investigations/query-10m-s3/trial-2/report.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware.cpu"
+storage = "storage.uri"
+corpus = "corpus.rows"
+[results."docs/investigations/query-10m-s3/trial-2/report.json".values]
+samples = "samples"
+
+[price]
+get = 4e-07
+put = 5e-06
+embedding_million = 0.02
+ec2_hour = 1.344
+ebs_gb_month = 0.088
+s3_gb_month = 0.023
+nat_gb = 0.048
+metric_month = 0.3
+spot_hour = 0.6
 
 [[figure]]
 doc = "README.md"
 results = "docs/assets/demo-run.json"
 text = "The first start downloads {} MB."
-values = [{ at = "download", scale = 0.000001 }]
+values = [{ at = "download", scale = 1e-06 }]
 
 [[figure]]
 doc = "site/src/page.html"
@@ -66,255 +169,148 @@ values = [{ at = "million_repeat_p50", format = ".1f" }]
 doc = "site/src/blog.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = '<h2>A million documents in <b>{} ms</b>, with no database</h2>'
+text = "<h2>A million documents in <b>{} ms</b>, with no database</h2>"
 values = ["repeat_c1_ms.p50"]
 
 [[figure]]
 doc = "site/src/blog.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = 'and what the {} ms leaves out.'
+text = "and what the {} ms leaves out."
 values = ["repeat_c1_ms.p50"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = '<title>A million documents in {} ms, with no database · fyrr</title>'
+text = "<title>A million documents in {} ms, with no database · fyrr</title>"
 values = ["repeat_c1_ms.p50"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = 'A million documents in <b>{} ms</b>, with no database'
+text = "A million documents in <b>{} ms</b>, with no database"
 values = ["repeat_c1_ms.p50"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = 'a search over a million documents in about {} milliseconds'
+text = "a search over a million documents in about {} milliseconds"
 values = ["repeat_c1_ms.p50"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = 'What the {} ms leaves out'
+text = "What the {} ms leaves out"
 values = ["repeat_c1_ms.p50"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = 'could never fit into {} ms'
+text = "could never fit into {} ms"
 values = ["repeat_c1_ms.p50"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = '<span>The same question again</span><span>{} ms</span><small>{} ms</small>'
+text = "<span>The same question again</span><span>{} ms</span><small>{} ms</small>"
 values = [{ at = "repeat_c1_ms.p50", format = ".1f" }, "repeat_c1_ms.p95"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = '<span>A new question</span><span>{} ms</span><small>{} ms</small>'
+text = "<span>A new question</span><span>{} ms</span><small>{} ms</small>"
 values = [{ at = "first_ask_c1_ms.p50", format = ".1f" }, "first_ask_c1_ms.p95"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = '<span>The same again, 8 asking at once</span><span>{} ms</span><small>{} ms</small>'
+text = "<span>The same again, 8 asking at once</span><span>{} ms</span><small>{} ms</small>"
 values = [{ at = "repeat_c8_ms.p50", format = ".1f" }, "repeat_c8_ms.p95"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = '<span>A new one, 8 asking at once</span><span>{} ms</span><small>{} ms</small>'
+text = "<span>A new one, 8 asking at once</span><span>{} ms</span><small>{} ms</small>"
 values = [{ at = "first_ask_c8_ms.p50", format = ".1f" }, "first_ask_c8_ms.p95"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = 'A new question took {} ms.'
+text = "A new question took {} ms."
 values = [{ at = "first_ask_c1_ms.p50", format = ".1f" }]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = 'A question it has not seen took {} ms.'
+text = "A question it has not seen took {} ms."
 values = ["first_ask_c1_ms.p50"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = 'and what the {} ms leaves out.'
+text = "and what the {} ms leaves out."
 values = ["repeat_c1_ms.p50"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = 'the median was {} ms for repeats and {} ms for new questions'
+text = "the median was {} ms for repeats and {} ms for new questions"
 values = [{ at = "repeat_c8_ms.p50", format = ".1f" }, { at = "first_ask_c8_ms.p50", format = ".1f" }]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = 'One new question in twenty took {} ms or more.'
+text = "One new question in twenty took {} ms or more."
 values = ["first_ask_c1_ms.p95"]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = '<b>{}<span>min</span></b>'
+text = "<b>{}<span>min</span></b>"
 values = [{ at = "index_seconds", scale = 0.016666666666666666 }]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = '<b>{}<span>MB</span></b>'
-values = [{ at = "idle_memory_bytes", scale = 0.000001 }]
+text = "<b>{}<span>MB</span></b>"
+values = [{ at = "idle_memory_bytes", scale = 1e-06 }]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = 'and {} GB at the peak of indexing'
-values = [{ at = "peak_memory_bytes", format = ".1f", scale = 0.000000001 }]
+text = "and {} GB at the peak of indexing"
+values = [{ at = "peak_memory_bytes", format = ".1f", scale = 1e-09 }]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = '<b>{}<span>GB</span></b>'
-values = [{ at = "stored_bytes", format = ".1f", scale = 0.000000001 }]
+text = "<b>{}<span>GB</span></b>"
+values = [{ at = "stored_bytes", format = ".1f", scale = 1e-09 }]
 
 [[figure]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 results = "site/data/homepage-runs.json"
 row = "products[name=fyrr].runs[documents=1000000]"
-text = 'our million documents are {} GB of files.'
-values = [{ at = "stored_bytes", format = ".1f", scale = 0.000000001 }]
-
-# One frame of a 60 Hz screen.
-[[derived]]
-doc = "site/src/blog/a-million-documents-in-13-ms.html"
-text = "a 60 Hz screen needs {} ms to draw one frame"
-values = [{ expr = "1000 / 60", format = ".1f" }]
-
-[[derived]]
-doc = "site/src/blog/a-million-documents-in-13-ms.html"
-text = "The thin line marks {} ms, one frame of a 60 Hz screen."
-values = [{ expr = "1000 / 60", format = ".1f" }]
-
-[[limit]]
-doc = "site/src/blog/a-million-documents-in-13-ms.html"
-texts = [
-  "Looks at the head every 30 s.",
-  "Every 30 seconds the reader looks at the head.",
-  "A reader looks for a new version every 30 seconds",
-  "The copy may take 8 GiB of disk unless you set another limit",
-]
-
-[[example]]
-doc = "site/src/blog/a-million-documents-in-13-ms.html"
-texts = ["Slowest 5% from", "with the slowest 5% beside it", "an Intel i5-12500 with 64 GB of memory"]
-
-# Amazon S3 Standard list prices in dollars per request: GET and HEAD $0.0004
-# per 1,000; PUT, COPY, POST and LIST $0.005 per 1,000.
-[price]
-get = 0.0000004
-put = 0.000005
-# OpenAI text-embedding-3-small, standard price per million tokens on 2026-12-26.
-embedding_million = 0.02
-# On-demand eu-west-1 prices that docs/investigations/query-10m-s3.md states
-# for its cost estimate: r6id.4xlarge per hour, EBS gp3 and S3 Standard per
-# GB-month, NAT gateway per GB processed, CloudWatch per metric-month.
-ec2_hour = 1.344
-ebs_gb_month = 0.088
-s3_gb_month = 0.023
-nat_gb = 0.048
-metric_month = 0.30
-# The i4i.4xlarge Spot price per hour in eu-west-1c that the operator of the
-# run of 2026-12-19 reported.
-spot_hour = 0.60
-
-
-# --- docs/ ------------------------------------------------------------------
-
-[[limit]]
-doc = "docs/configuration.md"
-texts = [
-  "Each JSON body may take up to 1 MiB.",
-  "The timeout is 1 ms to 30 s per document.",
-  "| `model` | `BAAI/bge-m3` | 1–512 UTF-8 bytes. |",
-  "Text before every document or query, at most 4096 UTF-8 bytes.",
-  "1–128 UTF-8 bytes that are sent as `input_type`.",
-  "| `timeout` | `30s` | Limit for one call with its retries.",
-  "keeps the vectors of recent queries in memory, at most 16 MiB of them",
-  "It holds up to 256 MiB for each source and namespace",
-  "an interval of `\"0s\"` is refused.",
-]
-
-[[example]]
-doc = "docs/configuration.md"
-texts = [
-  'timeout = "2s"',
-  "| `\"500ms\"`, `\"30s\"`, `\"15m\"`, `\"1h\"`, `\"1d\"` |",
-  "| `\"16MiB\"`, `\"4096\"` |",
-]
-
-[[limit]]
-doc = "docs/connectors/airtable.md"
-texts = ["30 seconds before retrying the same page."]
-
-[[derived]]
-doc = "docs/connectors/asana.md"
-text = "budget about {} seconds on a free plan or {} seconds on a paid plan"
-values = ["501 * 60 / 150", "501 * 60 / 1500"]
-
-[[derived]]
-doc = "docs/connectors/clickup.md"
-text = "{} seconds at 1,000 (Business Plus) or {} seconds at 10,000"
-values = ["(1 + 50000 / 100) * 60 / 1000", "(1 + 50000 / 100) * 60 / 10000"]
-
-[[limit]]
-doc = "docs/connectors/confluence-dc.md"
-texts = ["16 MiB, the connector retries the same offset with half as many pages"]
-
-[[derived]]
-doc = "docs/connectors/youtrack.md"
-text = "At {} ms per request, allow {} seconds for HTTP"
-values = ["100", { expr = "(2 + 50000 / 100 + 1) * 100 / 1000", format = ".1f" }]
-
-[[limit]]
-doc = "docs/connectors/jira.md"
-texts = ["the 16 KiB cursor limit", "`writer.document_max_bytes` or 16 MiB"]
-
-[[limit]]
-doc = "docs/connectors/linear.md"
-texts = ["16 MiB, fyrr retries the same page with half as many issues"]
-
-[results."docs/assets/linear-complexity.json"]
-date = "date"
-commit = "commit"
-hardware = "hardware"
-storage = "storage"
-corpus = "corpus"
-values = { full = "points.full.value", reduced = "points.reduced.value" }
+text = "our million documents are {} GB of files."
+values = [{ at = "stored_bytes", format = ".1f", scale = 1e-09 }]
 
 [[figure]]
 doc = "docs/connectors/linear.md"
@@ -334,189 +330,46 @@ results = "docs/assets/linear-complexity.json"
 text = "| Deletion check, reconciliation or reader access check | {} | {} |"
 values = [{ at = "reduced", scale = 20 }, { at = "reduced", scale = 1000 }]
 
-[[example]]
-doc = "docs/connectors/linear.md"
-texts = ["100 ms per request"]
-
-[[derived]]
-doc = "docs/connectors/linear.md"
-text = "50,000 issues take {} requests, or {} seconds at 100 ms per request."
-values = ["50000 / 50", "50000 / 50 * 0.1"]
-
-[[derived]]
-doc = "docs/connectors/linear.md"
-text = "{} requests, or {} seconds at the same rate."
-values = ["1 + 50000 / 50", { expr = "(1 + 50000 / 50) * 0.1", format = ".1f" }]
-
-[[limit]]
-doc = "docs/connectors/web.md"
-texts = [
-  "508 bytes in UTF-8",
-  "beyond the 16 KiB cursor",
-  "512 MiB of response bodies",
-  "64 MiB of uncompressed sitemap XML",
-  "at most 16 MiB",
-]
-
-[[limit]]
-doc = "docs/connectors/azure-devops.md"
-texts = ["400 bytes in UTF-8"]
-
-[[limit]]
-doc = "docs/deployment.md"
-texts = [
-  "`writer.commit.coalescing_timer` (60 s).",
-  "asks `/readyz` every 10 s.",
-  "It accepts connections for 5 s more",
-  "finishes its requests for up to 302 s.",
-  "`reader.terminationGracePeriodSeconds`, 310 s by default.",
-]
-
-[[limit]]
-doc = "docs/guides/bulk-loading.md"
-texts = [
-  "A request is at most 50,000 rows and 256 MiB, and a row is at most 1 MiB, with at most 16 KiB of text",
-  "clients of fyrr stop after 30 seconds by default",
-]
-
-[[limit]]
-doc = "docs/identity.md"
-texts = [
-  "| `max_state_bytes` | `16MiB` | 1 MiB to 256 MiB.",
-  "| `max_snapshot_bytes` | `16MiB` | 1 MiB to 256 MiB.",
-  "at least 43 characters from `[A-Za-z0-9_-]`, at most 16 KiB in all.",
-  "The Keycloak realm, required for Keycloak: at most 256 bytes.",
-  "fyrr waits 0.25 s, 0.5 s and 1 s before them, or as long as the `Retry-After` of Keycloak says, at most 30 s.",
-  "`reader.version_check_interval` (30 s by default)",
-  "`reader.version_check_interval` periods (60 seconds by default)",
-  "an empty one or one over 4,096 bytes.",
-  "The body is over 1 MiB, or the directory is over",
-  "A change has 30 seconds to read and write what it publishes.",
-  "| `identity.max_snapshot_bytes` | `16MiB` | The snapshot of every directory",
-  "| `identity.max_state_bytes` | `16MiB` | The encrypted SCIM state",
-  "may each hold 1 MiB.",
-]
-
-[[example]]
-doc = "docs/lambda.md"
-texts = ["memory_max_bytes = \"832MiB\""]
-
-[[requirement]]
-doc = "docs/lambda.md"
-texts = [
-  "| Memory | 1024 MB (1 GiB) |",
-  "| Timeout | 60 seconds |",
-  "| Ephemeral storage | 512 MiB |",
-]
-
-[[limit]]
-doc = "docs/lambda.md"
-texts = [
-  "(`reader.version_check_interval`, 30 s), the reader checks first",
-  "lets the request wait up to 2 s.",
-]
-
-[results."docs/assets/keyword-hybrid.json"]
-date = "date"
-commit = "checkout"
-hardware = "machine.cpu"
-storage = "storage"
-corpus = "notes"
-
 [[figure]]
 doc = "docs/local-cache.md"
 results = "docs/assets/keyword-hybrid.json"
 row = "counts.exact"
 text = "| Names, codes and exact words | {} / {} | {} / {} | {} / {} | {} / {} |"
-values = [
-  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
-  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
-]
+values = ["keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3", "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3"]
 
 [[figure]]
 doc = "docs/local-cache.md"
 results = "docs/assets/keyword-hybrid.json"
 row = "counts.accented"
 text = "| Czech terms with accents | {} / {} | {} / {} | {} / {} | {} / {} |"
-values = [
-  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
-  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
-]
+values = ["keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3", "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3"]
 
 [[figure]]
 doc = "docs/local-cache.md"
 results = "docs/assets/keyword-hybrid.json"
 row = "counts.unaccented"
 text = "| The same terms without accents | {} / {} | {} / {} | {} / {} | {} / {} |"
-values = [
-  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
-  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
-]
+values = ["keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3", "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3"]
 
 [[figure]]
 doc = "docs/local-cache.md"
 results = "docs/assets/keyword-hybrid.json"
 row = "counts.paraphrase"
 text = "| Czech questions in other words | {} / {} | {} / {} | {} / {} | {} / {} |"
-values = [
-  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
-  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
-]
+values = ["keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3", "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3"]
 
 [[figure]]
 doc = "docs/local-cache.md"
 results = "docs/assets/keyword-hybrid.json"
 row = "counts.english"
 text = "| The same questions in English | {} / {} | {} / {} | {} / {} | {} / {} |"
-values = [
-  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
-  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
-]
-
-[[requirement]]
-doc = "docs/local-cache.md"
-texts = ["[Bekko A25M Q8_0 (137 MB)]"]
-
-[[limit]]
-doc = "docs/local-cache.md"
-texts = [
-  "gives vector matches 80% of the weight in [hybrid search]",
-  "fyrr looks at the folder every 30 seconds",
-  "into chunks of up to 16 KiB",
-]
-
-[[example]]
-doc = "docs/local-cache.md"
-texts = [
-  "awk '$1 <= 10001 && 10001 < $1 + $3 {print $2 + 10001 - $1}'",
-  "awk '$1 == \"full\" {print \"FYRR_IMAGE=\" $2}'",
-]
-
-[[limit]]
-doc = "docs/team-login.md"
-texts = ["every `30s`", "another `5s` for batching", "two `5s` reader checks"]
-
-[results."docs/assets/team-chat-run.json"]
-date = "date"
-commit = "commit"
-hardware = "hardware"
-storage = "storage"
-corpus = "documents"
-values = { removal = "removal_seconds.value" }
+values = ["keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3", "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3"]
 
 [[figure]]
 doc = "docs/team-chat.md"
 results = "docs/assets/team-chat-run.json"
 text = "new results {} seconds after group removal"
 values = ["removal"]
-
-[results."docs/assets/team-login-run.json"]
-date = "date"
-commit = "commit"
-hardware = "hardware"
-storage = "storage"
-corpus = "documents"
-values = { answer = "first_answer_seconds.value", refusal = "first_refusal_seconds.value" }
 
 [[figure]]
 doc = "docs/team-login.md"
@@ -529,14 +382,6 @@ doc = "docs/team-login.md"
 results = "docs/assets/team-login-run.json"
 text = "after {} seconds from disabling the account"
 values = ["refusal"]
-
-[results."docs/assets/team-ldap-run.json"]
-date = "date"
-commit = "commit"
-hardware = "hardware"
-storage = "storage"
-corpus = "documents"
-values = { group = "group_removal_seconds.value", accounts = "lock_and_delete_seconds.value", outage = "outage_seconds.value" }
 
 [[figure]]
 doc = "docs/team-login.md"
@@ -556,368 +401,11 @@ results = "docs/assets/team-ldap-run.json"
 text = "existing token after {} seconds"
 values = ["outage"]
 
-[results."docs/assets/team-server-run.json"]
-date = "date"
-commit = "commit"
-hardware = "hardware"
-storage = "storage"
-corpus = "documents"
-values = { revoke = "first_401_seconds.value" }
-
 [[figure]]
 doc = "docs/team-server.md"
 results = "docs/assets/team-server-run.json"
 text = "`401` after {} seconds from the first edit"
 values = [{ at = "revoke", format = ".2f" }]
-
-[[example]]
-doc = "docs/team-server.md"
-texts = ["awk '$1 <= 10001 && 10001 < $1 + $3 {print $2 + 10001 - $1}'"]
-
-[[requirement]]
-doc = "docs/quickstart.md"
-texts = ["jq, binutils and about 10 GiB free."]
-
-
-[[limit]]
-doc = "docs/api-reference.md"
-texts = [
-  "The token has at most 16 KiB",
-]
-
-[[limit]]
-doc = "docs/architecture.md"
-texts = [
-  "Each reader looks for a new version every 30 seconds (`reader.version_check_interval`)",
-  "a tree over pages of 4 KiB",
-  "For a file over 1 MiB the writer also stores that tree",
-  "It copies a file of up to 2 MiB whole.",
-  "only the pages of 4 KiB that it needs",
-]
-
-[[limit]]
-doc = "docs/upgrades.md"
-texts = ["At their next version check, within 60 seconds,"]
-
-[[limit]]
-doc = "docs/cli.md"
-texts = [
-  "on stdin, at most 16 KiB",
-  "a JSON object of at most 32 KiB",
-  "at most 128 bytes in UTF-8",
-  "within 60 seconds",
-  "`writer.commit.coalescing_timer` (default 60 s)",
-  "over about 3.7 TiB on S3, or 16 GiB on local storage",
-]
-
-[[limit]]
-doc = "docs/software-factory.md"
-texts = [
-  "start of the ticket body, at most 4,096 bytes",
-  "It has a deadline (`deadline_ms`, default 10 s)",
-  "to 4,096 bytes of UTF-8",
-]
-
-[[limit]]
-doc = "docs/guarantees.md"
-texts = [
-  "half a `writer.maintenance.step_max_duration` or 30 seconds, whichever is shorter",
-  "two version checks of the reader, 60 s by default",
-  "lets another waiting process in after about 10 seconds",
-]
-
-[[example]]
-doc = "docs/http-users.md"
-texts = [
-  "proxy_read_timeout 310s;",
-]
-
-[[limit]]
-doc = "docs/http-users.md"
-texts = [
-  "| Size | At most 16 KiB |",
-  "16 keys, 256 KiB, 3 seconds. Redirects are not followed",
-  "at most 128 bytes. `alg`, `use` and `key_ops`",
-  "one call in 5 seconds gets `429`",
-  "60 seconds by default",
-  "| `sub` | 1–512 bytes |",
-  "at most once every 5 seconds",
-]
-
-[[limit]]
-doc = "docs/mcp-tools.md"
-texts = [
-  "| `queries` | 2–16 query texts of 1–4096 bytes instead of `query`",
-  "Frames over 1 MiB close the",
-  "up to 800 ms (capped by `deadline_ms`, up to 48–64 waiters per namespace)",
-  "Exact-match filters, 1–64 values of 1–512 UTF-8 bytes each.",
-  "Exact-match filters, 1–64 values of 1–1024 UTF-8 bytes each.",
-  "| `deadline_ms` | 1–300000; default 10 s. |",
-  "16 bytes, which is the order of its digits.",
-  "A page holds at most 5 documents, 32 records and 64 KiB of text.",
-  "share `reader.dedup_max_bytes` (default `128MiB`)",
-  "1–4 scalar fields, 1–128 bytes each",
-  "The [256 MiB aggregate result limit]",
-  "The document in order, up to 64 KiB",
-  "default to 10 s and cannot exceed 300 s.",
-  "The text to search: 1–4096 bytes of UTF-8 text",
-  "a hit holds the words of `text`, 1–4096 UTF-8 bytes",
-  "It takes at most 512 bytes. One that does not compile, or whose compiled form is over 256 KiB",
-  "**`search`** takes `query` (1–4096 UTF-8 bytes)",
-  "**`fetch`** takes `id` (1–1497 bytes, up to 1367 before v0.3.0)",
-  "with 1–64 values of 1–384 UTF-8 bytes each.",
-  "1–4096 UTF-8 bytes: the exact",
-  "1–512 UTF-8 bytes each: one document.",
-  "1–16384 UTF-8 bytes: the",
-]
-
-[[limit]]
-doc = "docs/connectors/google-drive.md"
-texts = ["memberships of the directory together may take 16 MiB as"]
-
-[[limit]]
-doc = "docs/http-api.md"
-texts = [
-  "They share 256 MiB or `writer.commit.group_max_bytes`",
-  "| Deadline | `deadline_ms`, default 10 s, at most 300 s |",
-  "counted in UTF-8 bytes: see `x-maxUtf8Bytes`",
-  "over HTTP. The body holds at most 1 MiB.",
-  "The body is over 1 MiB.",
-  "took longer than 301 seconds.",
-  "| Body | 1 MiB | `413 invalid_argument` |",
-  "| Headers | 64 fields, 32 KiB |",
-  "each write of the answer | 5 s without progress |",
-  "| 30 s in all, 5 s without data |",
-  "for up to 800 ms or until",
-  "waits up to 5 seconds until that one has stopped",
-  "the body took longer than 5 s to arrive",
-  "| Arrival of the whole body | 5 s |",
-  "(performance.md#size-the-memory-of-a-reader) of 128 MiB",
-  "the 8 others has 16 MiB",
-  "is not finished within 200 ms",
-]
-
-[[limit]]
-doc = "docs/http-write.md"
-texts = [
-  "writer retries for about 5 s.",
-  "A string of 1 to 512 bytes, without",
-  "At most 16 KiB, without a NUL character.",
-  "each at most 600 bytes. An open namespace",
-  "URI to show and fetch, up to 4096 bytes",
-  "Kind of document, up to 512 bytes",
-  "`author`, `project` | Up to 1024 bytes each",
-  "- **`set`** is a patch of at most 1 MiB",
-  "A busy one publishes for about 10 seconds",
-  "expect to wait about 10 seconds for each process",
-  "| Body | 256 MiB, or",
-  "| One row | 1 MiB |",
-  "| Text of a row or section | 16 KiB |",
-  "| `settings` | 64 KiB |",
-  "with 512 bytes for each row | 1.5 GiB |",
-  "| Pause while the body arrives | 30 seconds |",
-  "The writer counts bytes as they arrive, rounded up to 1 KiB,",
-  "and 8 MiB for each body",
-  "A `string` holds 4096 bytes.",
-  "the path exceeds 4096 bytes, or `If-Match` or `Idempotency-Key` exceeds 256 bytes.",
-  "One row is over 1 MiB.",
-  "One text is over 16 KiB.",
-  "`settings` is over 64 KiB.",
-  "it must arrive within 5 seconds.",
-]
-
-[[limit]]
-doc = "docs/http-search.md"
-texts = [
-  "| `query` | The text to search, 1 to 4096 bytes. |",
-  "| `text` | The phrase, 1–4096 UTF-8 bytes. |",
-  "| `deadline_ms` | 1–300000; default 10 s. |",
-  "share `reader.dedup_max_bytes` (default `128MiB`)",
-  "every token of this text, 1–4096 UTF-8 bytes",
-  "at least one token of this text, 1–4096 UTF-8 bytes",
-  "the greater of 128 MiB and `dedup_max_bytes`",
-  "A `dedup_max_bytes` below 128 MiB frees no memory",
-  "share 256 MiB for `aggregate` results",
-]
-
-[[example]]
-doc = "docs/http-search.md"
-texts = [
-  "jq -n --argjson extra \"$1\"",
-  "to go from `128MiB` to `256MiB`, add 128 MiB to `memory_max_bytes`",
-  "found 97% of the 10 nearest rows",
-]
-
-[[limit]]
-doc = "docs/limits.md"
-texts = [
-  "at most 5 documents, 32 records and 64 KiB of content",
-  "10 s by default, and 300 s at most",
-  "at most 50,000 rows and 256 MiB",
-  "an ID of at most 512 bytes",
-  "1,000 batches or 16 GiB of content",
-  "a link of at most 4,096 bytes",
-  "for a body over 1 MiB",
-  "as JSON (16 KiB)",
-  "of a connector (16 KiB)",
-  "of a write request (256 MiB)",
-  "after compiling (256 KiB)",
-  "of a request (10 s)",
-  "on one page of `fetch` (64 KiB)",
-  "A `fetch` cursor (16 KiB)",
-  "wait for a commit (16 GiB)",
-]
-
-[[limit]]
-doc = "docs/tuning.md"
-texts = [
-  "lowercase letters, digits and `-`, at most 63 bytes",
-  "lowercase, tokens under 40 bytes, no stemming",
-  "the request deadline (`deadline_ms`, 10 s by default)",
-  "lowercase letters, digits and `_`, at most 128 bytes",
-  "A list of at most 1024 words of 1–64 bytes",
-  "One deadline for every provider call of a search (1ms–300s).",
-  "Text of at most 4096 bytes",
-  "in either case. Stored in 16 bytes.",
-  "at 2 bytes per dimension, or 4 with `dense_element = \"f32\"`",
-  "the Base64 of `bytes` over 4096 bytes",
-  "at most 2048 bytes, without credentials",
-  "sent to the provider, at most 256 bytes",
-]
-
-[[limit]]
-doc = "docs/performance.md"
-texts = [
-  "the budget counts 3 bytes per physical row and 1 KiB per data file",
-  "`32 MiB + (3 * R + 1024 * F) * (1 + C * (1 + reader_live))` bytes",
-  "4 bytes per physical row, and up to 2 more in data files below 65,536 rows (at most 8 KiB for every 65,536 rows of a larger one), - 392 bytes per data file",
-  "128 bytes per vector segment",
-  "The claim is 16 MiB, plus 160 bytes and 10 per frequency slot",
-  "Each claims 4 MiB, 1,200 stored vectors and the row state of one prepared reader",
-  "about one segment for each 300 MB",
-  "| `memory_max_bytes` | `2304MiB` | Memory budget for caches, the preparation of versions, and requests. Must exceed both 128 MiB",
-  "| `dedup_max_bytes` | `128MiB` | What the whole process may use for [document deduplication](http-search.md#aggregate). At least 4 KiB, rounded down to whole 4 KiB pages.",
-  "That is 300 MB with the default",
-  "takes more than a whole step to read (600 MB by default)",
-  "the greater of 128 MiB and `dedup_max_bytes` |",
-  "At least 16 MiB for each scan while it runs",
-  "| Authorization cache of the configured namespace | 128 MiB |",
-  "with HTTP API keys | 128 MiB together |",
-  "**Up to 256 MiB** for all namespaces together",
-  "this comes on top of 32 MiB per namespace",
-  "the memory left for these scans is 128 MiB smaller",
-  "5 bytes more per term for each position",
-  "A row holds at most 16,384 bytes of text",
-  "at 8 bytes per number",
-  "batches of about 1 MiB of vectors",
-  "The [256 MiB](#size-the-memory-of-a-reader) hold the group keys",
-  "charged in 4 KiB pages",
-]
-
-[[example]]
-doc = "docs/tuning.md"
-texts = [
-  "a token of that many UTF-8 bytes or more is dropped",
-  "deadline = \"2s\"",
-]
-
-[[example]]
-doc = "docs/performance.md"
-texts = [
-  "The driver sleeps 5 ms between probes.",
-  "at 100%, 50%, 10%, 1% and 0.1% of the rows",
-  "delays the provider by 50 milliseconds",
-]
-
-[[derived]]
-doc = "docs/performance.md"
-text = "At 1,024 dimensions the margin is {}."
-values = [{ expr = "4 / 1024**0.5", format = ".1%" }]
-
-[[derived]]
-doc = "docs/performance.md"
-text = "When 30% of the rows are deleted, a caller who may read every document needs about {} partitions instead of 256, or {} with the early stop."
-values = ["256 / 0.7", "-(-(256 * (1 / 0.7)**0.35) // 1)"]
-
-[[derived]]
-doc = "docs/performance.md"
-text = "which take {} MiB at 8,192 dimensions of `f32`"
-values = [{ expr = "1200 * 8192 * 4 / 2**20", format = ".1f" }]
-
-# Row state per prepared reader (crates/fyrr-reader/src/generation.rs,
-# `cold_bytes`): (3 bytes per row + 1 KiB per data file) times the request
-# copies plus the template, and a 32 MiB base.
-[[derived]]
-doc = "docs/performance.md"
-text = "| 20,000 rows in one file | {} MiB | {} MiB | {} MiB |"
-values = [
-  { expr = "(3 * 20_000 + 1024) / 2**20", format = ".2f" },
-  { expr = "(3 * 20_000 + 1024) * (1 + 8) / 2**20", format = ".2f" },
-  { expr = "(3 * 20_000 + 1024) * (1 + 8 * 2) / 2**20", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/performance.md"
-text = "| 1,000,000 rows in one file | {} MiB | {} MiB | {} MiB |"
-values = [
-  { expr = "(3 * 1_000_000 + 1024) / 2**20", format = ".2f" },
-  { expr = "(3 * 1_000_000 + 1024) * (1 + 8) / 2**20", format = ".2f" },
-  { expr = "(3 * 1_000_000 + 1024) * (1 + 8 * 2) / 2**20", format = ".2f" },
-]
-
-# `EXTRA_COPY_BYTES`, `RESCORED_ROWS` vectors and the row state, in half of
-# `RESULT_BYTES` (crates/fyrr-reader/src/generation.rs).
-[[derived]]
-doc = "docs/performance.md"
-text = "At 1,000,000 rows of 1,024 `f16` dimensions that is {} MiB. The 128 MiB that they may take from the `aggregate` memory then hold {} of them."
-values = [
-  { expr = "(4 * 2**20 + 1200 * 1024 * 2 + 3 * 1_000_000 + 1024) / 2**20", format = ".1f" },
-  { expr = "128 * 2**20 // (4 * 2**20 + 1200 * 1024 * 2 + 3 * 1_000_000 + 1024)" },
-]
-
-[[derived]]
-doc = "docs/performance.md"
-text = "| 131,072 files of one row each | {} MiB | {} GiB | {} GiB |"
-values = [
-  { expr = "(3 * 131_072 + 1024 * 131_072) / 2**20", format = ".2f" },
-  { expr = "(3 * 131_072 + 1024 * 131_072) * (1 + 8) / 2**30", format = ".2f" },
-  { expr = "(3 * 131_072 + 1024 * 131_072) * (1 + 8 * 2) / 2**30", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/performance.md"
-text = "| `phrase` of 1,024 terms over one row in one index partition | {} MiB |"
-values = [{ expr = "(16 * 2**20 + (160 + 10 * 1024) + 5 * 8192 * 1024) / 2**20", format = ".0f" }]
-
-[[derived]]
-doc = "docs/performance.md"
-text = "each query reserves {} MiB, and four queries {} MiB"
-values = [
-  { expr = "1200 * 128 * 128 * 8 / 2**20", format = ".0f" },
-  { expr = "4 * 1200 * 128 * 128 * 8 / 2**20", format = ".0f" },
-]
-
-[[derived]]
-doc = "docs/performance.md"
-text = "| `contains` with one term over 3,000,000 rows in one segment, no other filter | {} MiB |"
-values = [{ expr = "(16 * 2**20 + 3_000_000 * (160 + 10 * 1)) / 2**20", format = ".0f" }]
-
-# --- docs/sizing.md ---------------------------------------------------------
-
-[results."docs/assets/sizing-run.json"]
-date = "date"
-commit = "commit"
-hardware = "hardware"
-storage = "storage"
-corpus = "documents"
-
-[results."docs/assets/sizing-run.json".values]
-documents = "reader.count"
-seconds = "import_seconds"
-writer_rss = "writer.peak_rss_mib"
-reader_rss = "reader.peak_rss_mib"
-store = "writer.store_bytes"
-mirror = "reader.mirror_bytes"
 
 [[figure]]
 doc = "docs/sizing.md"
@@ -929,19 +417,13 @@ values = ["documents", { at = "seconds", format = ".2f" }]
 doc = "docs/sizing.md"
 results = "docs/assets/sizing-run.json"
 text = "| Writer, 2 threads, 1 job | {} MiB | {} MiB in the local store |"
-values = [
-  { at = "writer_rss", format = ".1f" },
-  { at = "store", format = ".1f", scale = 0.00000095367431640625 },
-]
+values = [{ at = "writer_rss", format = ".1f" }, { at = "store", format = ".1f", scale = 9.5367431640625e-07 }]
 
 [[figure]]
 doc = "docs/sizing.md"
 results = "docs/assets/sizing-run.json"
 text = "| Reader, initially empty mirror | {} MiB | {} MiB in the mirror |"
-values = [
-  { at = "reader_rss", format = ".1f" },
-  { at = "mirror", format = ".1f", scale = 0.00000095367431640625 },
-]
+values = [{ at = "reader_rss", format = ".1f" }, { at = "mirror", format = ".1f", scale = 9.5367431640625e-07 }]
 
 [[figure]]
 doc = "docs/sizing.md"
@@ -971,84 +453,11 @@ row = "requests.drive"
 text = "| Google Drive, 10,000 Docs, one manager, no groups, including Directory calls | {} | {} | {} | {} |"
 values = ["content", "permissions", "members", "reconcile"]
 
-[[limit]]
-doc = "docs/sizing.md"
-texts = ["separate 16 MiB members limit", "Reader checks every 30 seconds"]
-
-[[example]]
-doc = "docs/sizing.md"
-texts = ["512 bytes of repetitive English text", "1% of documents need new vectors daily"]
-
-[[derived]]
-doc = "docs/sizing.md"
-text = "${} for storage requests**"
-values = [
-  { expr = "(172800 + 129600) * get + 43200 * put + 2880 * 100 * (put + get) + 13080 * (4 * put + 9 * get) + 2880 * 4 * 14 * get", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/sizing.md"
-text = "charges ${} per 1,000 GET or HEAD requests and ${} per 1,000 PUT"
-values = [{ expr = "1000 * get", format = ".4f" }, { expr = "1000 * put", format = ".3f" }]
-
-[[derived]]
-doc = "docs/sizing.md"
-text = "reads and 43,200 lists | ${} |"
-values = [{ expr = "(172800 + 129600) * get + 43200 * put", format = ".3f" }]
-
-[[derived]]
-doc = "docs/sizing.md"
-text = "2,880 × (100 writes + 100 reads) | ${} |"
-values = [{ expr = "2880 * 100 * (put + get)", format = ".3f" }]
-
-[[derived]]
-doc = "docs/sizing.md"
-text = "× ${} per pass | ${} |"
-values = [
-  { expr = "4 * put + 9 * get", format = ".7f" },
-  { expr = "(3 * (360 + 360 + 720 + 2880) + 4 * 30) * (4 * put + 9 * get)", format = ".3f" },
-]
-
-[[derived]]
-doc = "docs/sizing.md"
-text = "(3 reads × 4 kinds + policy + manifest) | ${} |"
-values = [{ expr = "2880 * 4 * (3 * 4 + 2) * get", format = ".3f" }]
-
-[[derived]]
-doc = "docs/sizing.md"
-text = "costs ${} per million input tokens at the standard rate"
-values = [{ expr = "embedding_million", format = ".2f" }]
-
-[[derived]]
-doc = "docs/sizing.md"
-text = "60,500 × 200 × ${} ÷ 1,000,000 = **${}**"
-values = [
-  { expr = "embedding_million", format = ".2f" },
-  { expr = "60500 * 200 * embedding_million / 1e6", format = ".3f" },
-]
-
-[[derived]]
-doc = "docs/sizing.md"
-text = "30 × (605 × 200 + 150 × 10 × 10) × ${} ÷ 1,000,000 ≈ **${}**"
-values = [
-  { expr = "embedding_million", format = ".2f" },
-  { expr = "30 * (605 * 200 + 150 * 10 * 10) * embedding_million / 1e6", format = ".2f" },
-]
-
-# --- docs/storage-costs.md -------------------------------------------------
-# A month is 30 days: 2,592,000 seconds, 43,200 minutes, 720 hours. A
-# reader checks the head every 30 s; an idle committer tick with sources
-# reads 3 times and lists once; a due sync kind makes 3 PUT, 1 LIST and 9 GET;
-# a wake of a source whose kinds are not due 8 GET.
-
 [[figure]]
 doc = "docs/storage-costs.md"
 results = "docs/investigations/query-10m-s3/trial-1/report.json"
 text = "a search made from {} (text search) to {} (hybrid search) requests on average"
-values = [
-  { at = "first_bm25_requests", format = ".2f" },
-  { at = "first_hybrid_requests", format = ".2f" },
-]
+values = [{ at = "first_bm25_requests", format = ".2f" }, { at = "first_hybrid_requests", format = ".2f" }]
 
 [[figure]]
 doc = "docs/storage-costs.md"
@@ -1061,401 +470,6 @@ doc = "docs/storage-costs.md"
 results = "docs/investigations/query-10m-s3/trial-1/report.json"
 text = "A warm `strong` search made {} `GET`s"
 values = ["warm_strong_bm25_requests"]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "`GET`s, about ${} per million searches."
-values = [{ expr = "2 * 1_000_000 * get", format = ".2f" }]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "| `1s` | {} | ${} |\n| `10s` | {} | ${} |\n| `30s` (default) | {} | ${} |"
-values = [
-  "2_592_000 / 1",
-  { expr = "2_592_000 / 1 * get", format = ".2f" },
-  "2_592_000 / 10",
-  { expr = "2_592_000 / 10 * get", format = ".2f" },
-  "2_592_000 / 30",
-  { expr = "2_592_000 / 30 * get", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "| `10s` | {} | ${} |\n| `60s` (default) | {} | ${} |\n| `5m` | {} | ${} |"
-values = [
-  "2_592_000 / 10",
-  { expr = "2_592_000 / 10 * (3 * get + put)", format = ".2f" },
-  "2_592_000 / 60",
-  { expr = "2_592_000 / 60 * (3 * get + put)", format = ".2f" },
-  "2_592_000 / 300",
-  { expr = "2_592_000 / 300 * (3 * get + put)", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "each of the two adds about ${} a month"
-values = [{ expr = "43_200 / 15 * (4 * put + 9 * get)", format = ".2f" }]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "| `15m` (default content) | {} | ${} |\n| `5m` | {} | ${} |\n| `1m` | {} | ${} |"
-values = [
-  "43_200 / 15",
-  { expr = "43_200 / 15 * (4 * put + 9 * get)", format = ".2f" },
-  "43_200 / 5",
-  { expr = "43_200 / 5 * (4 * put + 9 * get)", format = ".2f" },
-  "43_200",
-  { expr = "43_200 * (4 * put + 9 * get)", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "| `GET`, `HEAD` | ${} |"
-values = [{ expr = "get * 1000", format = ".4f" }]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "| `PUT`, `COPY`, `POST`, `LIST` | ${} |"
-values = [{ expr = "put * 1000", format = ".3f" }]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "{} `GET` a month at the default interval, about ${} per reader process. A reader with published API keys makes twice as many checks of storage (${})."
-values = [
-  "2_592_000 / 30",
-  { expr = "2_592_000 / 30 * get", format = ".2f" },
-  { expr = "2 * 2_592_000 / 30 * get", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "At the default timer the {} `GET` or `HEAD` cost ${} and the {} `LIST` ${}; without sources, {} `GET` or `HEAD` and {} `LIST` cost ${}."
-values = [
-  "3 * 43_200",
-  { expr = "3 * 43_200 * get", format = ".2f" },
-  "43_200",
-  { expr = "43_200 * put", format = ".2f" },
-  "2 * 43_200",
-  "43_200",
-  { expr = "43_200 * (2 * get + put)", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "only this read remains: {} `GET` a month, ${}."
-values = ["43_200", { expr = "43_200 * get", format = ".3f" }]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "A due kind costs about ${} per pass."
-values = [{ expr = "3 * put + put + 9 * get", format = ".7f" }]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "about {} `GET` for two kinds (3 per kind, the policy and the manifest), ${}."
-values = ["2 * 3 + 2", { expr = "8 * get", format = ".7f" }]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "cost one `GET` each, ${} per {} requests."
-values = [{ expr = "1_000 * get", format = ".4f" }, "1_000"]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "That is at most {} `GET` a day, about ${}."
-values = ["24 * 60 * 60", { expr = "24 * 60 * 60 * get", format = ".2f" }]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "| one a day | {} | ${} | ${} |"
-values = [
-  "30",
-  { expr = "30 * 100 * put", format = ".2f" },
-  { expr = "30 * 100 * get", format = ".3f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "| every 15 min | {} | ${} | ${} |"
-values = [
-  "43_200 / 15",
-  { expr = "43_200 / 15 * 100 * put", format = ".2f" },
-  { expr = "43_200 / 15 * 100 * get", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "| every minute | {} | ${} | ${} |"
-values = [
-  "43_200",
-  { expr = "43_200 * 100 * put", format = ".2f" },
-  { expr = "43_200 * 100 * get", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "1. **Readers:** `R` × ${} for the version check at 30 s, or `R` × ${} with API keys."
-values = [
-  { expr = "2_592_000 / 30 * get", format = ".2f" },
-  { expr = "2 * 2_592_000 / 30 * get", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "2. **Writer service:** about ${} for the idle committer at 60 s with sources, ${} without."
-values = [
-  { expr = "43_200 * (3 * get + put)", format = ".2f" },
-  { expr = "43_200 * (2 * get + put)", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "| Quiet: 1 reader, 1 source, one change a day | ${} | ${} | ${} | about ${} | about ${} |"
-values = [
-  { expr = "86_400 * get", format = ".2f" },
-  { expr = "43_200 * (3 * get + put)", format = ".2f" },
-  { expr = "30 * 100 * (put + get)", format = ".2f" },
-  { expr = "(2_880 + 30) * (4 * put + 9 * get) + 30 * 8 * get", format = ".2f" },
-  { expr = "86_400 * get + 43_200 * (3 * get + put) + 30 * 100 * (put + get) + (2_880 + 30) * (4 * put + 9 * get) + 30 * 8 * get", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "| Team: 2 readers, 3 sources, changes every 15 min | ${} | ${} | ${} | about ${} | about ${} |"
-values = [
-  { expr = "2 * 86_400 * get", format = ".2f" },
-  { expr = "43_200 * (3 * get + put)", format = ".2f" },
-  { expr = "2_880 * 100 * (put + 2 * get)", format = ".2f" },
-  { expr = "3 * (2_880 + 30) * (4 * put + 9 * get) + 3 * 2_880 * 8 * get", format = ".2f" },
-  { expr = "2 * 86_400 * get + 43_200 * (3 * get + put) + 2_880 * 100 * (put + 2 * get) + 3 * (2_880 + 30) * (4 * put + 9 * get) + 3 * 2_880 * 8 * get", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "The sync workers cost ${} for {} reads of the sources, and about ${} because"
-values = [
-  { expr = "3 * 2_880 * (4 * put + 9 * get)", format = ".2f" },
-  "3 * 2_880",
-  { expr = "3 * 2_880 * 8 * get", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "writes at least the lease twice ({} `PUT` a month, ${}, an estimate)"
-values = ["2 * 43_200 / 15", { expr = "2 * 43_200 / 15 * put", format = ".2f" }]
-
-[[derived]]
-doc = "docs/storage-costs.md"
-text = "which costs {} `GET` a month for each"
-values = ["720"]
-
-[[limit]]
-doc = "docs/storage-costs.md"
-texts = [
-  "`reader.version_check_interval` (30 s by default)",
-  "index files up to 4 KiB with the same size and digest",
-  "A data file of up to 2 MiB is downloaded whole",
-  "`writer.commit.coalescing_timer` (60 s by default)",
-  "A scan of a publication without a file above 1 MiB",
-  "one `PUT` and two `GET`s per new file above 1 MiB",
-  "`reader.version_check_interval` than 30 s saves nothing",
-  "up to 64 KiB, costs one `GET`",
-  "each data or index file above 1 MiB.",
-  "for a file above about 1.25 GiB",
-  "one `PUT` for each 5 MiB of the sidecar",
-]
-
-# --- docs/operations.md ----------------------------------------------------
-
-[[derived]]
-doc = "docs/operations.md"
-text = "With 10,000 namespaces, this costs about ${} in 30 days"
-values = [
-  { expr = "720 * (-(-10_000 // 1_000) * put + (10_000 - 1) * get)", format = ".2f" },
-]
-
-[[limit]]
-doc = "docs/operations.md"
-texts = [
-  "Histogram buckets are 5 ms to 120 s.",
-  "The reader waits up to 5 s for the next bytes of an answer from S3.",
-  "can need more than 5 s before each first byte",
-  "for example `AWS_READ_TIMEOUT=20s`",
-  "every `reader.version_check_interval` (30 s)",
-  "about 5.3 MiB for a 20 GiB file",
-  "waits up to 30 s for its sidecars",
-  "half a `step_max_duration` or 30 seconds, whichever is shorter",
-  "clients default to 30 seconds",
-  "Set the directory provider's HTTP timeout above 30 seconds.",
-  "take precedence for 10 seconds",
-  "is 60 seconds by default",
-  "Every file over 1 MiB of a published version gets one",
-  "about 16 GiB on local storage",
-  "smallest of 512 MiB, a quarter of",
-  "other old files for about 20 seconds",
-  "the writer builds sidecars within 64 MiB",
-]
-
-# --- docs/reader-writer.md -------------------------------------------------
-# `crates/fyrr-writer/src/maintenance/budget.rs`: `SCALAR_GROUP_SECONDS`
-# times `SCALAR_ROWS_PER_SECOND`, split over ten indexes.
-[[limit]]
-doc = "docs/reader-writer.md"
-texts = [
-  "Disk limit of the mirror in bytes (8 GiB).",
-  "a sixteenth of its disk free, at least 1 MiB and at most 16 MiB",
-  "| `version_check_interval` | `30s` |",
-  "30 seconds later at the earliest",
-  "| `document_max_bytes` | `8MiB` |",
-  "| `worker_memory_max_bytes` | `2GiB` |",
-  "| `group_max_bytes` | `4GiB` |",
-  "and 5 KiB for the rest of a quarantine marker",
-  "or 16 GiB of its content",
-  "Requests wait up to 2 s for that check",
-  "It must be below 256 MiB and",
-  "Each holds up to 2 GiB while it builds",
-  "Below 256 MiB it has more effects",
-  "ends a permissions read, about 193 KiB",
-  "300 MB of index files",
-  "A value above 30 s only delays the start",
-  "further requests wait up to 800 ms for a place",
-  "1–2048 bytes: the",
-  "company login, 1–2048 bytes.",
-  "need more than 1.5 GiB for one field",
-  "16 to 8192 bytes. Both",
-]
-
-[[example]]
-doc = "docs/reader-writer.md"
-texts = ["for example `threads = 2` on 4 CPUs and 8 GiB"]
-
-# --- docs/investigations/query-10m-s3.md -----------------------------------
-# The cost estimate of the planned run: the stated prices times the assumed
-# hours, sizes and request counts. A month is 30 days.
-
-[[limit]]
-doc = "docs/security.md"
-texts = [
-  "| Up to `reader.version_check_interval`, at most 30 s. At the latest two intervals after the publication, 60 s by default |",
-  "or one with a name over 256 bytes.",
-  "at most 60 seconds later",
-  "at most 60 seconds after publication",
-]
-
-[[derived]]
-doc = "docs/investigations/query-10m-s3.md"
-text = "The rate for `r6id.4xlarge` is ${}/h"
-values = [{ expr = "ec2_hour", format = ".3f" }]
-
-[[derived]]
-doc = "docs/investigations/query-10m-s3.md"
-text = "0.5 h cleanup: 12–18 h | ${}–{} |"
-values = ["12 * ec2_hour", "18 * ec2_hour"]
-
-[[derived]]
-doc = "docs/investigations/query-10m-s3.md"
-text = "| EBS gp3 root, 100 GiB | ${} per GB-month for 1 day | ${} |"
-values = [
-  { expr = "ebs_gb_month", format = ".3f" },
-  { expr = "100 * ebs_gb_month / 30", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/investigations/query-10m-s3.md"
-text = "({} GB of `float16` vectors, text, indexes and old versions) for 2 days at ${} per GB-month | ${} |"
-values = [
-  { expr = "10_000_000 * 1_024 * 2 / 1e9", format = ".1f" },
-  { expr = "s3_gb_month", format = ".3f" },
-  { expr = "100 * s3_gb_month * 2 / 30", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/investigations/query-10m-s3.md"
-text = "~100,000 at ${} per 1,000 | ${} |"
-values = [{ expr = "1_000 * put", format = ".3f" }, { expr = "100_000 * put", format = ".2f" }]
-
-[[derived]]
-doc = "docs/investigations/query-10m-s3.md"
-text = "~1,000,000 at ${} per 1,000 | ${} |"
-values = [{ expr = "1_000 * get", format = ".4f" }, { expr = "1_000_000 * get", format = ".2f" }]
-
-[[derived]]
-doc = "docs/investigations/query-10m-s3.md"
-text = "| 16 metrics for 2 days at ${} per metric-month | ${} |"
-values = [
-  { expr = "metric_month", format = ".2f" },
-  { expr = "16 * metric_month * 2 / 30", format = ".2f" },
-]
-
-[[derived]]
-doc = "docs/investigations/query-10m-s3.md"
-text = "| **Total** | | **~${}–{}** |"
-values = [
-  "12 * ec2_hour + 100 * ebs_gb_month / 30 + 100 * s3_gb_month * 2 / 30 + 100_000 * put + 1_000_000 * get + 16 * metric_month * 2 / 30",
-  "18 * ec2_hour + 100 * ebs_gb_month / 30 + 100 * s3_gb_month * 2 / 30 + 100_000 * put + 1_000_000 * get + 16 * metric_month * 2 / 30",
-]
-
-[[derived]]
-doc = "docs/investigations/query-10m-s3.md"
-text = "add ${} per GB processed, ${} per 100 GB,"
-values = [{ expr = "nat_gb", format = ".3f" }, { expr = "100 * nat_gb", format = ".2f" }]
-
-[[derived]]
-doc = "docs/investigations/query-10m-s3.md"
-text = "would add 6–12 instance hours, or ${}–{}."
-values = ["6 * ec2_hour", "12 * ec2_hour"]
-
-[[limit]]
-doc = "docs/investigations/query-10m-s3.md"
-texts = [
-  "its text is over 16 KiB",
-  "or less than 95% of its rate answered",
-  "alerts at 50% and 100% of the ceiling",
-  "inbound from Hugging Face | $0 |",
-  "We recommend a ceiling of **$100**.",
-]
-
-[[requirement]]
-doc = "docs/investigations/query-10m-s3.md"
-texts = [
-  "`r6id.4xlarge` (16 vCPU, 128 GiB, one 950 GB NVMe)",
-  "with a 100 GiB gp3 root volume",
-  "The download is 26.0 GB",
-]
-
-[[example]]
-doc = "docs/investigations/query-10m-s3.md"
-texts = ["Up to ~100 GB before cleanup"]
-
-# --- docs/investigations/query-10m-s3.md: the 10M run of #1658 --------------
-# Two trials on one load. The tables are one [[figure]] per row: `row` selects
-# the result in report.json and each value is a field under it.
-
-[results."docs/investigations/query-10m-s3/trial-1/report.json"]
-date = "date"
-commit = "commit"
-hardware = "hardware.cpu"
-storage = "storage.uri"
-corpus = "corpus.rows"
-
-[results."docs/investigations/query-10m-s3/trial-1/report.json".values]
-ties = "reference_ties_at_cutoff"
-samples = "samples"
-first_bm25_requests = "results[consistency=cached,state=first,lane=bm25].per_query.object_store_requests"
-first_hybrid_requests = "results[consistency=cached,state=first,lane=hybrid].per_query.object_store_requests"
-restart_bm25_requests = "results[consistency=cached,state=restart,lane=bm25].per_query.object_store_requests"
-warm_cached_bm25_requests = "results[consistency=cached,state=warm,lane=bm25,phase=fixed].per_query.object_store_requests"
-warm_strong_bm25_requests = "results[consistency=strong,state=warm,lane=bm25,phase=fixed].per_query.object_store_requests"
-
-[results."docs/investigations/query-10m-s3/trial-2/report.json"]
-date = "date"
-commit = "commit"
-hardware = "hardware.cpu"
-storage = "storage.uri"
-corpus = "corpus.rows"
-
-[results."docs/investigations/query-10m-s3/trial-2/report.json".values]
-samples = "samples"
 
 [[figure]]
 doc = "docs/investigations/query-10m-s3.md"
@@ -1545,673 +559,423 @@ row = "results[consistency=strong,lane=ann,step_qps=64.0]"
 text = "That ramp failed two steps lower than in trial 1, on {} `503 busy` answers;"
 values = ["errors"]
 
-# The run's Spot compute: about 8 h 40 min at the i4i.4xlarge Spot price in
-# eu-west-1c that the run's operator reported (no committed file records it).
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-{t}/report.json"
+row = "results[consistency={c},state={s},lane={l}{ph}]"
+text = "| `{c}` | `{s}` | `{l}` | {t} | {} | {} | {} | {} | {} | {} | – |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
+keys = ["c", "s", "l", "ph", "t"]
+rows = [
+  ["cached", "first", "bm25", "", 1],
+  ["cached", "first", "bm25", "", 2],
+  ["cached", "first", "hybrid", "", 1],
+  ["cached", "first", "hybrid", "", 2],
+  ["cached", "restart", "bm25", "", 1],
+  ["cached", "restart", "bm25", "", 2],
+  ["cached", "restart", "hybrid", "", 1],
+  ["cached", "restart", "hybrid", "", 2],
+  ["cached", "warm", "bm25", ",phase=fixed", 1],
+  ["cached", "warm", "bm25", ",phase=fixed", 2],
+  ["cached", "warm", "hybrid", ",phase=fixed", 1],
+  ["cached", "warm", "hybrid", ",phase=fixed", 2],
+  ["strong", "first", "bm25", "", 1],
+  ["strong", "first", "bm25", "", 2],
+  ["strong", "first", "hybrid", "", 1],
+  ["strong", "first", "hybrid", "", 2],
+  ["strong", "restart", "bm25", "", 1],
+  ["strong", "restart", "bm25", "", 2],
+  ["strong", "restart", "hybrid", "", 1],
+  ["strong", "restart", "hybrid", "", 2],
+  ["strong", "warm", "bm25", ",phase=fixed", 1],
+  ["strong", "warm", "bm25", ",phase=fixed", 2],
+  ["strong", "warm", "hybrid", ",phase=fixed", 1],
+  ["strong", "warm", "hybrid", ",phase=fixed", 2],
+]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-{t}/report.json"
+row = "results[consistency={c},state={s},lane={l}{ph}]"
+text = "| `{c}` | `{s}` | `{l}` | {t} | {} | {} | {} | {} | {} | {} | {} |"
+values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
+keys = ["c", "s", "l", "ph", "t"]
+rows = [
+  ["cached", "first", "ann", "", 1],
+  ["cached", "first", "ann", "", 2],
+  ["cached", "restart", "ann", "", 1],
+  ["cached", "restart", "ann", "", 2],
+  ["cached", "warm", "ann", ",phase=fixed", 1],
+  ["cached", "warm", "ann", ",phase=fixed", 2],
+  ["strong", "first", "ann", "", 1],
+  ["strong", "first", "ann", "", 2],
+  ["strong", "restart", "ann", "", 1],
+  ["strong", "restart", "ann", "", 2],
+  ["strong", "warm", "ann", ",phase=fixed", 1],
+  ["strong", "warm", "ann", ",phase=fixed", 2],
+]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-{t}/report.json"
+row = "results[consistency={c},lane={l},step_qps={qps}]"
+text = "| `{c}` | `{l}` | {t} | {} | {ok} | {} | {} | {} | {} | {} |"
+values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
+keys = ["c", "l", "qps", "t", "ok"]
+rows = [
+  ["cached", "bm25", "128.0", 1, "yes"],
+  ["cached", "bm25", "256.0", 1, "no"],
+  ["cached", "bm25", "128.0", 2, "yes"],
+  ["cached", "bm25", "256.0", 2, "no"],
+  ["cached", "ann", "128.0", 1, "yes"],
+  ["cached", "ann", "256.0", 1, "no"],
+  ["cached", "ann", "128.0", 2, "yes"],
+  ["cached", "ann", "256.0", 2, "no"],
+  ["cached", "hybrid", "64.0", 1, "yes"],
+  ["cached", "hybrid", "128.0", 1, "no"],
+  ["cached", "hybrid", "64.0", 2, "yes"],
+  ["cached", "hybrid", "128.0", 2, "no"],
+  ["strong", "bm25", "128.0", 1, "yes"],
+  ["strong", "bm25", "256.0", 1, "no"],
+  ["strong", "bm25", "128.0", 2, "yes"],
+  ["strong", "bm25", "256.0", 2, "no"],
+  ["strong", "ann", "128.0", 1, "yes"],
+  ["strong", "ann", "256.0", 1, "no"],
+  ["strong", "ann", "32.0", 2, "yes"],
+  ["strong", "ann", "64.0", 2, "no"],
+  ["strong", "hybrid", "64.0", 1, "yes"],
+  ["strong", "hybrid", "128.0", 1, "no"],
+  ["strong", "hybrid", "64.0", 2, "yes"],
+  ["strong", "hybrid", "128.0", 2, "no"],
+]
+
+[[figure]]
+doc = "docs/investigations/query-10m-s3.md"
+results = "docs/investigations/query-10m-s3/trial-{t}/report.json"
+row = "states[consistency={c},state={s}]"
+text = "| `{c}` | `{s}` | {t} | {} | {} | {} |"
+values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
+keys = ["c", "s", "t"]
+rows = [
+  ["cached", "first", 1],
+  ["cached", "first", 2],
+  ["cached", "restart", 1],
+  ["cached", "restart", 2],
+  ["strong", "first", 1],
+  ["strong", "first", 2],
+  ["strong", "restart", 1],
+  ["strong", "restart", 2],
+]
+
+[[derived]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+text = "a 60 Hz screen needs {} ms to draw one frame"
+values = [{ expr = "1000 / 60", format = ".1f" }]
+
+[[derived]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+text = "The thin line marks {} ms, one frame of a 60 Hz screen."
+values = [{ expr = "1000 / 60", format = ".1f" }]
+
+[[derived]]
+doc = "docs/connectors/asana.md"
+text = "budget about {} seconds on a free plan or {} seconds on a paid plan"
+values = ["501 * 60 / 150", "501 * 60 / 1500"]
+
+[[derived]]
+doc = "docs/connectors/clickup.md"
+text = "{} seconds at 1,000 (Business Plus) or {} seconds at 10,000"
+values = ["(1 + 50000 / 100) * 60 / 1000", "(1 + 50000 / 100) * 60 / 10000"]
+
+[[derived]]
+doc = "docs/connectors/youtrack.md"
+text = "At {} ms per request, allow {} seconds for HTTP"
+values = ["100", { expr = "(2 + 50000 / 100 + 1) * 100 / 1000", format = ".1f" }]
+
+[[derived]]
+doc = "docs/connectors/linear.md"
+text = "50,000 issues take {} requests, or {} seconds at 100 ms per request."
+values = ["50000 / 50", "50000 / 50 * 0.1"]
+
+[[derived]]
+doc = "docs/connectors/linear.md"
+text = "{} requests, or {} seconds at the same rate."
+values = ["1 + 50000 / 50", { expr = "(1 + 50000 / 50) * 0.1", format = ".1f" }]
+
+[[derived]]
+doc = "docs/performance.md"
+text = "At 1,024 dimensions the margin is {}."
+values = [{ expr = "4 / 1024**0.5", format = ".1%" }]
+
+[[derived]]
+doc = "docs/performance.md"
+text = "When 30% of the rows are deleted, a caller who may read every document needs about {} partitions instead of 256, or {} with the early stop."
+values = ["256 / 0.7", "-(-(256 * (1 / 0.7)**0.35) // 1)"]
+
+[[derived]]
+doc = "docs/performance.md"
+text = "which take {} MiB at 8,192 dimensions of `f32`"
+values = [{ expr = "1200 * 8192 * 4 / 2**20", format = ".1f" }]
+
+[[derived]]
+doc = "docs/performance.md"
+text = "| 20,000 rows in one file | {} MiB | {} MiB | {} MiB |"
+values = [{ expr = "(3 * 20_000 + 1024) / 2**20", format = ".2f" }, { expr = "(3 * 20_000 + 1024) * (1 + 8) / 2**20", format = ".2f" }, { expr = "(3 * 20_000 + 1024) * (1 + 8 * 2) / 2**20", format = ".2f" }]
+
+[[derived]]
+doc = "docs/performance.md"
+text = "| 1,000,000 rows in one file | {} MiB | {} MiB | {} MiB |"
+values = [{ expr = "(3 * 1_000_000 + 1024) / 2**20", format = ".2f" }, { expr = "(3 * 1_000_000 + 1024) * (1 + 8) / 2**20", format = ".2f" }, { expr = "(3 * 1_000_000 + 1024) * (1 + 8 * 2) / 2**20", format = ".2f" }]
+
+[[derived]]
+doc = "docs/performance.md"
+text = "At 1,000,000 rows of 1,024 `f16` dimensions that is {} MiB. The 128 MiB that they may take from the `aggregate` memory then hold {} of them."
+values = [{ expr = "(4 * 2**20 + 1200 * 1024 * 2 + 3 * 1_000_000 + 1024) / 2**20", format = ".1f" }, { expr = "128 * 2**20 // (4 * 2**20 + 1200 * 1024 * 2 + 3 * 1_000_000 + 1024)" }]
+
+[[derived]]
+doc = "docs/performance.md"
+text = "| 131,072 files of one row each | {} MiB | {} GiB | {} GiB |"
+values = [{ expr = "(3 * 131_072 + 1024 * 131_072) / 2**20", format = ".2f" }, { expr = "(3 * 131_072 + 1024 * 131_072) * (1 + 8) / 2**30", format = ".2f" }, { expr = "(3 * 131_072 + 1024 * 131_072) * (1 + 8 * 2) / 2**30", format = ".2f" }]
+
+[[derived]]
+doc = "docs/performance.md"
+text = "| `phrase` of 1,024 terms over one row in one index partition | {} MiB |"
+values = [{ expr = "(16 * 2**20 + (160 + 10 * 1024) + 5 * 8192 * 1024) / 2**20", format = ".0f" }]
+
+[[derived]]
+doc = "docs/performance.md"
+text = "each query reserves {} MiB, and four queries {} MiB"
+values = [{ expr = "1200 * 128 * 128 * 8 / 2**20", format = ".0f" }, { expr = "4 * 1200 * 128 * 128 * 8 / 2**20", format = ".0f" }]
+
+[[derived]]
+doc = "docs/performance.md"
+text = "| `contains` with one term over 3,000,000 rows in one segment, no other filter | {} MiB |"
+values = [{ expr = "(16 * 2**20 + 3_000_000 * (160 + 10 * 1)) / 2**20", format = ".0f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "${} for storage requests**"
+values = [{ expr = "(172800 + 129600) * get + 43200 * put + 2880 * 100 * (put + get) + 13080 * (4 * put + 9 * get) + 2880 * 4 * 14 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "charges ${} per 1,000 GET or HEAD requests and ${} per 1,000 PUT"
+values = [{ expr = "1000 * get", format = ".4f" }, { expr = "1000 * put", format = ".3f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "reads and 43,200 lists | ${} |"
+values = [{ expr = "(172800 + 129600) * get + 43200 * put", format = ".3f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "2,880 × (100 writes + 100 reads) | ${} |"
+values = [{ expr = "2880 * 100 * (put + get)", format = ".3f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "× ${} per pass | ${} |"
+values = [{ expr = "4 * put + 9 * get", format = ".7f" }, { expr = "(3 * (360 + 360 + 720 + 2880) + 4 * 30) * (4 * put + 9 * get)", format = ".3f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "(3 reads × 4 kinds + policy + manifest) | ${} |"
+values = [{ expr = "2880 * 4 * (3 * 4 + 2) * get", format = ".3f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "costs ${} per million input tokens at the standard rate"
+values = [{ expr = "embedding_million", format = ".2f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "60,500 × 200 × ${} ÷ 1,000,000 = **${}**"
+values = [{ expr = "embedding_million", format = ".2f" }, { expr = "60500 * 200 * embedding_million / 1e6", format = ".3f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "30 × (605 × 200 + 150 × 10 × 10) × ${} ÷ 1,000,000 ≈ **${}**"
+values = [{ expr = "embedding_million", format = ".2f" }, { expr = "30 * (605 * 200 + 150 * 10 * 10) * embedding_million / 1e6", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "`GET`s, about ${} per million searches."
+values = [{ expr = "2 * 1_000_000 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "| `1s` | {} | ${} |\n| `10s` | {} | ${} |\n| `30s` (default) | {} | ${} |"
+values = ["2_592_000 / 1", { expr = "2_592_000 / 1 * get", format = ".2f" }, "2_592_000 / 10", { expr = "2_592_000 / 10 * get", format = ".2f" }, "2_592_000 / 30", { expr = "2_592_000 / 30 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "| `10s` | {} | ${} |\n| `60s` (default) | {} | ${} |\n| `5m` | {} | ${} |"
+values = ["2_592_000 / 10", { expr = "2_592_000 / 10 * (3 * get + put)", format = ".2f" }, "2_592_000 / 60", { expr = "2_592_000 / 60 * (3 * get + put)", format = ".2f" }, "2_592_000 / 300", { expr = "2_592_000 / 300 * (3 * get + put)", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "each of the two adds about ${} a month"
+values = [{ expr = "43_200 / 15 * (4 * put + 9 * get)", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "| `15m` (default content) | {} | ${} |\n| `5m` | {} | ${} |\n| `1m` | {} | ${} |"
+values = ["43_200 / 15", { expr = "43_200 / 15 * (4 * put + 9 * get)", format = ".2f" }, "43_200 / 5", { expr = "43_200 / 5 * (4 * put + 9 * get)", format = ".2f" }, "43_200", { expr = "43_200 * (4 * put + 9 * get)", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "| `GET`, `HEAD` | ${} |"
+values = [{ expr = "get * 1000", format = ".4f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "| `PUT`, `COPY`, `POST`, `LIST` | ${} |"
+values = [{ expr = "put * 1000", format = ".3f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "{} `GET` a month at the default interval, about ${} per reader process. A reader with published API keys makes twice as many checks of storage (${})."
+values = ["2_592_000 / 30", { expr = "2_592_000 / 30 * get", format = ".2f" }, { expr = "2 * 2_592_000 / 30 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "At the default timer the {} `GET` or `HEAD` cost ${} and the {} `LIST` ${}; without sources, {} `GET` or `HEAD` and {} `LIST` cost ${}."
+values = ["3 * 43_200", { expr = "3 * 43_200 * get", format = ".2f" }, "43_200", { expr = "43_200 * put", format = ".2f" }, "2 * 43_200", "43_200", { expr = "43_200 * (2 * get + put)", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "only this read remains: {} `GET` a month, ${}."
+values = ["43_200", { expr = "43_200 * get", format = ".3f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "A due kind costs about ${} per pass."
+values = [{ expr = "3 * put + put + 9 * get", format = ".7f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "about {} `GET` for two kinds (3 per kind, the policy and the manifest), ${}."
+values = ["2 * 3 + 2", { expr = "8 * get", format = ".7f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "cost one `GET` each, ${} per {} requests."
+values = [{ expr = "1_000 * get", format = ".4f" }, "1_000"]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "That is at most {} `GET` a day, about ${}."
+values = ["24 * 60 * 60", { expr = "24 * 60 * 60 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "| one a day | {} | ${} | ${} |"
+values = ["30", { expr = "30 * 100 * put", format = ".2f" }, { expr = "30 * 100 * get", format = ".3f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "| every 15 min | {} | ${} | ${} |"
+values = ["43_200 / 15", { expr = "43_200 / 15 * 100 * put", format = ".2f" }, { expr = "43_200 / 15 * 100 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "| every minute | {} | ${} | ${} |"
+values = ["43_200", { expr = "43_200 * 100 * put", format = ".2f" }, { expr = "43_200 * 100 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "1. **Readers:** `R` × ${} for the version check at 30 s, or `R` × ${} with API keys."
+values = [{ expr = "2_592_000 / 30 * get", format = ".2f" }, { expr = "2 * 2_592_000 / 30 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "2. **Writer service:** about ${} for the idle committer at 60 s with sources, ${} without."
+values = [{ expr = "43_200 * (3 * get + put)", format = ".2f" }, { expr = "43_200 * (2 * get + put)", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "| Quiet: 1 reader, 1 source, one change a day | ${} | ${} | ${} | about ${} | about ${} |"
+values = [{ expr = "86_400 * get", format = ".2f" }, { expr = "43_200 * (3 * get + put)", format = ".2f" }, { expr = "30 * 100 * (put + get)", format = ".2f" }, { expr = "(2_880 + 30) * (4 * put + 9 * get) + 30 * 8 * get", format = ".2f" }, { expr = "86_400 * get + 43_200 * (3 * get + put) + 30 * 100 * (put + get) + (2_880 + 30) * (4 * put + 9 * get) + 30 * 8 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "| Team: 2 readers, 3 sources, changes every 15 min | ${} | ${} | ${} | about ${} | about ${} |"
+values = [{ expr = "2 * 86_400 * get", format = ".2f" }, { expr = "43_200 * (3 * get + put)", format = ".2f" }, { expr = "2_880 * 100 * (put + 2 * get)", format = ".2f" }, { expr = "3 * (2_880 + 30) * (4 * put + 9 * get) + 3 * 2_880 * 8 * get", format = ".2f" }, { expr = "2 * 86_400 * get + 43_200 * (3 * get + put) + 2_880 * 100 * (put + 2 * get) + 3 * (2_880 + 30) * (4 * put + 9 * get) + 3 * 2_880 * 8 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "The sync workers cost ${} for {} reads of the sources, and about ${} because"
+values = [{ expr = "3 * 2_880 * (4 * put + 9 * get)", format = ".2f" }, "3 * 2_880", { expr = "3 * 2_880 * 8 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "writes at least the lease twice ({} `PUT` a month, ${}, an estimate)"
+values = ["2 * 43_200 / 15", { expr = "2 * 43_200 / 15 * put", format = ".2f" }]
+
+[[derived]]
+doc = "docs/storage-costs.md"
+text = "which costs {} `GET` a month for each"
+values = ["720"]
+
+[[derived]]
+doc = "docs/operations.md"
+text = "With 10,000 namespaces, this costs about ${} in 30 days"
+values = [{ expr = "720 * (-(-10_000 // 1_000) * put + (10_000 - 1) * get)", format = ".2f" }]
+
+[[derived]]
+doc = "docs/investigations/query-10m-s3.md"
+text = "The rate for `r6id.4xlarge` is ${}/h"
+values = [{ expr = "ec2_hour", format = ".3f" }]
+
+[[derived]]
+doc = "docs/investigations/query-10m-s3.md"
+text = "0.5 h cleanup: 12–18 h | ${}–{} |"
+values = ["12 * ec2_hour", "18 * ec2_hour"]
+
+[[derived]]
+doc = "docs/investigations/query-10m-s3.md"
+text = "| EBS gp3 root, 100 GiB | ${} per GB-month for 1 day | ${} |"
+values = [{ expr = "ebs_gb_month", format = ".3f" }, { expr = "100 * ebs_gb_month / 30", format = ".2f" }]
+
+[[derived]]
+doc = "docs/investigations/query-10m-s3.md"
+text = "({} GB of `float16` vectors, text, indexes and old versions) for 2 days at ${} per GB-month | ${} |"
+values = [{ expr = "10_000_000 * 1_024 * 2 / 1e9", format = ".1f" }, { expr = "s3_gb_month", format = ".3f" }, { expr = "100 * s3_gb_month * 2 / 30", format = ".2f" }]
+
+[[derived]]
+doc = "docs/investigations/query-10m-s3.md"
+text = "~100,000 at ${} per 1,000 | ${} |"
+values = [{ expr = "1_000 * put", format = ".3f" }, { expr = "100_000 * put", format = ".2f" }]
+
+[[derived]]
+doc = "docs/investigations/query-10m-s3.md"
+text = "~1,000,000 at ${} per 1,000 | ${} |"
+values = [{ expr = "1_000 * get", format = ".4f" }, { expr = "1_000_000 * get", format = ".2f" }]
+
+[[derived]]
+doc = "docs/investigations/query-10m-s3.md"
+text = "| 16 metrics for 2 days at ${} per metric-month | ${} |"
+values = [{ expr = "metric_month", format = ".2f" }, { expr = "16 * metric_month * 2 / 30", format = ".2f" }]
+
+[[derived]]
+doc = "docs/investigations/query-10m-s3.md"
+text = "| **Total** | | **~${}–{}** |"
+values = ["12 * ec2_hour + 100 * ebs_gb_month / 30 + 100 * s3_gb_month * 2 / 30 + 100_000 * put + 1_000_000 * get + 16 * metric_month * 2 / 30", "18 * ec2_hour + 100 * ebs_gb_month / 30 + 100 * s3_gb_month * 2 / 30 + 100_000 * put + 1_000_000 * get + 16 * metric_month * 2 / 30"]
+
+[[derived]]
+doc = "docs/investigations/query-10m-s3.md"
+text = "add ${} per GB processed, ${} per 100 GB,"
+values = [{ expr = "nat_gb", format = ".3f" }, { expr = "100 * nat_gb", format = ".2f" }]
+
+[[derived]]
+doc = "docs/investigations/query-10m-s3.md"
+text = "would add 6–12 instance hours, or ${}–{}."
+values = ["6 * ec2_hour", "12 * ec2_hour"]
+
 [[derived]]
 doc = "docs/investigations/query-10m-s3.md"
 text = "It ran for about 8 h 40 min, about ${} of Spot compute."
 values = [{ expr = "(8 + 40 / 60) * spot_hour", format = ".2f" }]
-
-[[limit]]
-doc = "docs/investigations/query-10m-s3.md"
-texts = [
-  "at the default 10 s request deadline",
-  "| `reader.memory_max_bytes` | `98304MiB` | `2304MiB` |",
-  "| `reader.dedup_max_bytes` | `\"4GiB\"` | `128MiB` |",
-]
-
-[[example]]
-doc = "docs/investigations/query-10m-s3.md"
-texts = [
-  "with 60 s steps.",
-  "The client timeout is 15 s",
-  "--reader-setting 'dedup_max_bytes=\"4GiB\"'",
-  "far below the 98,304 MiB budget the run set",
-  "over 10,000,000 MS MARCO passages",
-]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,state=first,lane=bm25]"
-text = "| `cached` | `first` | `bm25` | 1 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,state=first,lane=bm25]"
-text = "| `cached` | `first` | `bm25` | 2 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,state=first,lane=ann]"
-text = "| `cached` | `first` | `ann` | 1 | {} | {} | {} | {} | {} | {} | {} |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,state=first,lane=ann]"
-text = "| `cached` | `first` | `ann` | 2 | {} | {} | {} | {} | {} | {} | {} |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,state=first,lane=hybrid]"
-text = "| `cached` | `first` | `hybrid` | 1 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,state=first,lane=hybrid]"
-text = "| `cached` | `first` | `hybrid` | 2 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,state=restart,lane=bm25]"
-text = "| `cached` | `restart` | `bm25` | 1 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,state=restart,lane=bm25]"
-text = "| `cached` | `restart` | `bm25` | 2 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,state=restart,lane=ann]"
-text = "| `cached` | `restart` | `ann` | 1 | {} | {} | {} | {} | {} | {} | {} |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,state=restart,lane=ann]"
-text = "| `cached` | `restart` | `ann` | 2 | {} | {} | {} | {} | {} | {} | {} |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,state=restart,lane=hybrid]"
-text = "| `cached` | `restart` | `hybrid` | 1 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,state=restart,lane=hybrid]"
-text = "| `cached` | `restart` | `hybrid` | 2 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,state=warm,lane=bm25,phase=fixed]"
-text = "| `cached` | `warm` | `bm25` | 1 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,state=warm,lane=bm25,phase=fixed]"
-text = "| `cached` | `warm` | `bm25` | 2 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,state=warm,lane=ann,phase=fixed]"
-text = "| `cached` | `warm` | `ann` | 1 | {} | {} | {} | {} | {} | {} | {} |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,state=warm,lane=ann,phase=fixed]"
-text = "| `cached` | `warm` | `ann` | 2 | {} | {} | {} | {} | {} | {} | {} |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,state=warm,lane=hybrid,phase=fixed]"
-text = "| `cached` | `warm` | `hybrid` | 1 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,state=warm,lane=hybrid,phase=fixed]"
-text = "| `cached` | `warm` | `hybrid` | 2 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,state=first,lane=bm25]"
-text = "| `strong` | `first` | `bm25` | 1 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,state=first,lane=bm25]"
-text = "| `strong` | `first` | `bm25` | 2 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,state=first,lane=ann]"
-text = "| `strong` | `first` | `ann` | 1 | {} | {} | {} | {} | {} | {} | {} |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,state=first,lane=ann]"
-text = "| `strong` | `first` | `ann` | 2 | {} | {} | {} | {} | {} | {} | {} |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,state=first,lane=hybrid]"
-text = "| `strong` | `first` | `hybrid` | 1 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,state=first,lane=hybrid]"
-text = "| `strong` | `first` | `hybrid` | 2 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,state=restart,lane=bm25]"
-text = "| `strong` | `restart` | `bm25` | 1 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,state=restart,lane=bm25]"
-text = "| `strong` | `restart` | `bm25` | 2 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,state=restart,lane=ann]"
-text = "| `strong` | `restart` | `ann` | 1 | {} | {} | {} | {} | {} | {} | {} |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,state=restart,lane=ann]"
-text = "| `strong` | `restart` | `ann` | 2 | {} | {} | {} | {} | {} | {} | {} |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,state=restart,lane=hybrid]"
-text = "| `strong` | `restart` | `hybrid` | 1 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,state=restart,lane=hybrid]"
-text = "| `strong` | `restart` | `hybrid` | 2 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,state=warm,lane=bm25,phase=fixed]"
-text = "| `strong` | `warm` | `bm25` | 1 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,state=warm,lane=bm25,phase=fixed]"
-text = "| `strong` | `warm` | `bm25` | 2 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,state=warm,lane=ann,phase=fixed]"
-text = "| `strong` | `warm` | `ann` | 1 | {} | {} | {} | {} | {} | {} | {} |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,state=warm,lane=ann,phase=fixed]"
-text = "| `strong` | `warm` | `ann` | 2 | {} | {} | {} | {} | {} | {} | {} |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }, { at = "recall.recall_at_10", format = ".2%" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,state=warm,lane=hybrid,phase=fixed]"
-text = "| `strong` | `warm` | `hybrid` | 1 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,state=warm,lane=hybrid,phase=fixed]"
-text = "| `strong` | `warm` | `hybrid` | 2 | {} | {} | {} | {} | {} | {} | – |"
-values = ["n", "errors", { at = "p50_ms", format = ".1f" }, { at = "p90_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }, { at = "per_query.object_store_requests", format = ".2f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,lane=bm25,step_qps=128.0]"
-text = "| `cached` | `bm25` | 1 | {} | yes | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,lane=bm25,step_qps=256.0]"
-text = "| `cached` | `bm25` | 1 | {} | no | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,lane=bm25,step_qps=128.0]"
-text = "| `cached` | `bm25` | 2 | {} | yes | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,lane=bm25,step_qps=256.0]"
-text = "| `cached` | `bm25` | 2 | {} | no | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,lane=ann,step_qps=128.0]"
-text = "| `cached` | `ann` | 1 | {} | yes | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,lane=ann,step_qps=256.0]"
-text = "| `cached` | `ann` | 1 | {} | no | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,lane=ann,step_qps=128.0]"
-text = "| `cached` | `ann` | 2 | {} | yes | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,lane=ann,step_qps=256.0]"
-text = "| `cached` | `ann` | 2 | {} | no | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,lane=hybrid,step_qps=64.0]"
-text = "| `cached` | `hybrid` | 1 | {} | yes | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=cached,lane=hybrid,step_qps=128.0]"
-text = "| `cached` | `hybrid` | 1 | {} | no | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,lane=hybrid,step_qps=64.0]"
-text = "| `cached` | `hybrid` | 2 | {} | yes | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=cached,lane=hybrid,step_qps=128.0]"
-text = "| `cached` | `hybrid` | 2 | {} | no | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,lane=bm25,step_qps=128.0]"
-text = "| `strong` | `bm25` | 1 | {} | yes | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,lane=bm25,step_qps=256.0]"
-text = "| `strong` | `bm25` | 1 | {} | no | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,lane=bm25,step_qps=128.0]"
-text = "| `strong` | `bm25` | 2 | {} | yes | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,lane=bm25,step_qps=256.0]"
-text = "| `strong` | `bm25` | 2 | {} | no | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,lane=ann,step_qps=128.0]"
-text = "| `strong` | `ann` | 1 | {} | yes | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,lane=ann,step_qps=256.0]"
-text = "| `strong` | `ann` | 1 | {} | no | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,lane=ann,step_qps=32.0]"
-text = "| `strong` | `ann` | 2 | {} | yes | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,lane=ann,step_qps=64.0]"
-text = "| `strong` | `ann` | 2 | {} | no | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,lane=hybrid,step_qps=64.0]"
-text = "| `strong` | `hybrid` | 1 | {} | yes | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "results[consistency=strong,lane=hybrid,step_qps=128.0]"
-text = "| `strong` | `hybrid` | 1 | {} | no | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,lane=hybrid,step_qps=64.0]"
-text = "| `strong` | `hybrid` | 2 | {} | yes | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "results[consistency=strong,lane=hybrid,step_qps=128.0]"
-text = "| `strong` | `hybrid` | 2 | {} | no | {} | {} | {} | {} | {} |"
-values = ["step_qps", { at = "achieved_qps", format = ".1f" }, "errors", "timeouts", { at = "p50_ms", format = ".1f" }, { at = "p99_ms", format = ".1f" }]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "states[consistency=cached,state=first]"
-text = "| `cached` | `first` | 1 | {} | {} | {} |"
-values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "states[consistency=cached,state=first]"
-text = "| `cached` | `first` | 2 | {} | {} | {} |"
-values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "states[consistency=cached,state=restart]"
-text = "| `cached` | `restart` | 1 | {} | {} | {} |"
-values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "states[consistency=cached,state=restart]"
-text = "| `cached` | `restart` | 2 | {} | {} | {} |"
-values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "states[consistency=strong,state=first]"
-text = "| `strong` | `first` | 1 | {} | {} | {} |"
-values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "states[consistency=strong,state=first]"
-text = "| `strong` | `first` | 2 | {} | {} | {} |"
-values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-1/report.json"
-row = "states[consistency=strong,state=restart]"
-text = "| `strong` | `restart` | 1 | {} | {} | {} |"
-values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
-
-[[figure]]
-doc = "docs/investigations/query-10m-s3.md"
-results = "docs/investigations/query-10m-s3/trial-2/report.json"
-row = "states[consistency=strong,state=restart]"
-text = "| `strong` | `restart` | 2 | {} | {} | {} |"
-values = [{ at = "ready_s", format = ".1f" }, { at = "warm_s", format = ".0f" }, "peak_rss_mib"]
-
-[[example]]
-doc = "docs/investigations/contract-load.md"
-texts = [
-  "10,000 users make 6.4 MiB; 100,000 make 66 MiB.",
-  "An identity of 66 MiB is also larger",
-  "a manifest of 1,000 `FileRef`s (169 KiB)",
-  "1. bytes to a JSON value",
-  "The typical request has 168 bytes. The filter-heavy request (641,082 bytes)",
-]
-
-[[limit]]
-doc = "docs/investigations/contract-load.md"
-texts = [
-  "larger than the 32 MiB a reader process keeps (`ARTIFACT_BYTES_KEPT`)",
-]
-
-[[example]]
-doc = "docs/investigations/directory-pull-ordering.md"
-texts = [
-  "with the same 4 s membership delay on `4bb6d0c4a`",
-  "Compare zero delay with a 4 s delay on each membership request.",
-]
-
-[[example]]
-doc = "docs/investigations/reader-memory-budget.md"
-texts = [
-  "in four fresh-process arms: 2304 MiB, 1536 MiB, 1536 MiB, 2304 MiB.",
-  "Vector capture has a separate $0.10 cap",
-]
-
-[[limit]]
-doc = "docs/investigations/reader-memory-budget.md"
-texts = [
-  "the shared 128 MiB authorization-cache allowance",
-]
-
-[[example]]
-doc = "docs/investigations/reader-query-and-fetch.md"
-texts = [
-  "count stored UTF-8 bytes before it loads the next page of text",
-  "A local HTTP embedding provider waits 350 ms per call.",
-  "The connector fixture contains four dated documents and a 512 KiB document in 32 records.",
-  "The local HTTP reranker waits 200 ms per call.",
-  "an empty mirror and an 8 GiB reader memory limit",
-  "over full traversals of the 512 KiB document",
-  "The local provider waits 150 ms on success",
-]
-
-[[limit]]
-doc = "docs/investigations/reader-query-and-fetch.md"
-texts = [
-  "across eight 64 KiB pages",
-  "under the 5% and the former 10% Lance flat-search threshold",
-  "Both revisions use the 5% Lance flat-search threshold by default",
-]
-
-[[example]]
-doc = "docs/investigations/retrieval-evaluation.md"
-texts = [
-  "twenty `ř` (40 UTF-8 bytes)",
-]
-
-[[limit]]
-doc = "docs/investigations/write-latency.md"
-texts = [
-  "answers `503 outcome_unknown` after `ANSWER_DEADLINE` (600 s)",
-  "The SDK splits a batch at its default 8 MiB request bound.",
-]
-
-[[limit]]
-doc = "docs/investigations/writer-handoff.md"
-texts = [
-  "Reserve at most 512 MiB of Arrow array memory per write service",
-]
-
-[[example]]
-doc = "docs/investigations/million-row-query.md"
-texts = ["10,000,000 MS MARCO passages on AWS S3"]
-
-[[limit]]
-doc = "docs/investigations/million-row-query.md"
-texts = [
-  "`reader.memory_max_bytes` in three arms by default: the default **2304 MiB**,",
-]
-
-[[example]]
-doc = "docs/investigations/million-row-query.md"
-texts = [
-  "Three API keys read as `grp:all` (**100%** of the rows), `usr:p10` (**10%**, 300,000 rows) and `usr:p1` (**1%**, 30,000 rows).",
-  "is reported next to it for the 100% subject.",
-  "**6144 MiB** and **8192 MiB** (`--memory` takes the values in bytes).",
-  "The reader's own `POST /recall` (10 samples taken from the stored rows, 100% subject)",
-  "An even sample of 10% needs ten times the partitions, and one of 1% needs all of them,",
-]
-
-[[limit]]
-doc = "docs/connectors/postgresql.md"
-texts = [
-  "60 seconds",
-  "16 MiB",
-  "a document ID over 512 bytes fails",
-]
-
-[[limit]]
-doc = "docs/connectors/README.md"
-texts = [
-  "A document whose link is over 4,096 bytes",
-  "16 MiB for each response",
-  "one that takes the parser over 20 seconds",
-  "768 MiB of memory and 15 seconds of processor time",
-]
-
-[[limit]]
-doc = "docs/connectors/authoring.md"
-texts = [
-  "The section's text must be one chunk (at most 16 KiB).",
-  "1 byte to 16 KiB",
-  "256 MiB, or `writer.commit.group_max_bytes` where that is less",
-]
-
-[[limit]]
-doc = "docs/connectors/azure-blob.md"
-texts = ["blobs over 16 MiB or `writer.document_max_bytes`"]
-
-[[limit]]
-doc = "docs/connectors/box.md"
-texts = ["over 16 MiB"]
-
-[[limit]]
-doc = "docs/connectors/coda.md"
-texts = ["16 MiB of text"]
-
-[[limit]]
-doc = "docs/connectors/confluence.md"
-texts = ["`writer.document_max_bytes` or 16 MiB"]
-
-[[limit]]
-doc = "docs/connectors/dropbox.md"
-texts = ["A file over 16 MiB or `writer.document_max_bytes`"]
-
-[[limit]]
-doc = "docs/connectors/forgejo.md"
-texts = ["10 MiB blob limit", "16 MiB download limit"]
-
-[[limit]]
-doc = "docs/connectors/gitea.md"
-texts = ["10 MiB blob limit", "16 MiB download limit"]
-
-[[limit]]
-doc = "docs/connectors/gcs.md"
-texts = ["objects over 16 MiB or `writer.document_max_bytes`"]
-
-[[limit]]
-doc = "docs/connectors/gitlab.md"
-texts = ["16 MiB download limit"]
-
-[[limit]]
-doc = "docs/connectors/google-drive.md"
-texts = [
-  "each group of rows of a sheet, up to 16 KiB",
-  "Google exports a document of up to 10 MB.",
-]
-
-[[example]]
-doc = "docs/connectors/gmail.md"
-texts = ["100 ms per request"]
 
 [[derived]]
 doc = "docs/connectors/gmail.md"
@@ -2223,32 +987,6 @@ doc = "docs/connectors/gmail.md"
 text = "for {} requests, about {} seconds in total."
 values = ["1302 + 3 * 602 + 4 * 101", "(1302 + 3 * 602 + 4 * 101) * 0.1"]
 
-[[limit]]
-doc = "docs/connectors/gmail.md"
-texts = ["header value over 32 KiB", "individual mailbox over 1 KiB", "16 MiB response limit", "16 KiB cursor limit"]
-
-[[limit]]
-doc = "docs/connectors/granola.md"
-texts = ["Each response and the combined text are limited to 16 MiB"]
-
-[[limit]]
-doc = "docs/connectors/imap.md"
-texts = [
-  "header value over 32 KiB",
-  "individual mailbox over 1 KiB",
-  "subject exceeds 32 KiB",
-  "Header values can take up to 4 KiB each and 256 KiB across all parts.",
-  "A message over 16 MiB with its attachments",
-]
-
-[[limit]]
-doc = "docs/connectors/outlook.md"
-texts = ["name or address over 1 KiB", "16 MiB response limit", "positions exceed 16 KiB"]
-
-[[example]]
-doc = "docs/connectors/outlook.md"
-texts = ["At 100 ms per request"]
-
 [[derived]]
 doc = "docs/connectors/outlook.md"
 text = "| Content, permissions and members | {} | {} s |"
@@ -2259,69 +997,102 @@ doc = "docs/connectors/outlook.md"
 text = "| Default first sync including reconcile | {} | {} s |"
 values = ["1202 + 3 * 402 + 4", "(1202 + 3 * 402 + 4) * 0.1"]
 
-[[limit]]
-doc = "docs/connectors/jsonl.md"
-texts = [
-  "up to 512 bytes",
-  "to 4,096 bytes",
-  "1 GiB per file",
-  "16 MiB per line",
-  "8 MiB by default",
-]
+[limits]
+"docs/api-reference.md" = ["The token has at most 16 KiB"]
+"docs/architecture.md" = ["Each reader looks for a new version every 30 seconds (`reader.version_check_interval`)", "a tree over pages of 4 KiB", "For a file over 1 MiB the writer also stores that tree", "It copies a file of up to 2 MiB whole.", "only the pages of 4 KiB that it needs"]
+"docs/cli.md" = ["on stdin, at most 16 KiB", "a JSON object of at most 32 KiB", "at most 128 bytes in UTF-8", "within 60 seconds", "`writer.commit.coalescing_timer` (default 60 s)", "over about 3.7 TiB on S3, or 16 GiB on local storage"]
+"docs/configuration.md" = ["Each JSON body may take up to 1 MiB.", "The timeout is 1 ms to 30 s per document.", "| `model` | `BAAI/bge-m3` | 1–512 UTF-8 bytes. |", "Text before every document or query, at most 4096 UTF-8 bytes.", "1–128 UTF-8 bytes that are sent as `input_type`.", "| `timeout` | `30s` | Limit for one call with its retries.", "keeps the vectors of recent queries in memory, at most 16 MiB of them", "It holds up to 256 MiB for each source and namespace", "an interval of `\"0s\"` is refused."]
+"docs/connectors/README.md" = ["A document whose link is over 4,096 bytes", "16 MiB for each response", "one that takes the parser over 20 seconds", "768 MiB of memory and 15 seconds of processor time"]
+"docs/connectors/airtable.md" = ["30 seconds before retrying the same page."]
+"docs/connectors/authoring.md" = ["The section's text must be one chunk (at most 16 KiB).", "1 byte to 16 KiB", "256 MiB, or `writer.commit.group_max_bytes` where that is less"]
+"docs/connectors/azure-blob.md" = ["blobs over 16 MiB or `writer.document_max_bytes`"]
+"docs/connectors/azure-devops.md" = ["400 bytes in UTF-8"]
+"docs/connectors/box.md" = ["over 16 MiB"]
+"docs/connectors/coda.md" = ["16 MiB of text"]
+"docs/connectors/confluence-dc.md" = ["16 MiB, the connector retries the same offset with half as many pages"]
+"docs/connectors/confluence.md" = ["`writer.document_max_bytes` or 16 MiB"]
+"docs/connectors/dropbox.md" = ["A file over 16 MiB or `writer.document_max_bytes`"]
+"docs/connectors/forgejo.md" = ["10 MiB blob limit", "16 MiB download limit"]
+"docs/connectors/gcs.md" = ["objects over 16 MiB or `writer.document_max_bytes`"]
+"docs/connectors/gitea.md" = ["10 MiB blob limit", "16 MiB download limit"]
+"docs/connectors/gitlab.md" = ["16 MiB download limit"]
+"docs/connectors/gmail.md" = ["header value over 32 KiB", "individual mailbox over 1 KiB", "16 MiB response limit", "16 KiB cursor limit"]
+"docs/connectors/google-drive.md" = ["memberships of the directory together may take 16 MiB as", "each group of rows of a sheet, up to 16 KiB", "Google exports a document of up to 10 MB."]
+"docs/connectors/granola.md" = ["Each response and the combined text are limited to 16 MiB"]
+"docs/connectors/imap.md" = ["header value over 32 KiB", "individual mailbox over 1 KiB", "subject exceeds 32 KiB", "Header values can take up to 4 KiB each and 256 KiB across all parts.", "A message over 16 MiB with its attachments"]
+"docs/connectors/jira.md" = ["the 16 KiB cursor limit", "`writer.document_max_bytes` or 16 MiB"]
+"docs/connectors/jsonl.md" = ["up to 512 bytes", "to 4,096 bytes", "1 GiB per file", "16 MiB per line", "8 MiB by default"]
+"docs/connectors/linear.md" = ["16 MiB, fyrr retries the same page with half as many issues"]
+"docs/connectors/local-files.md" = ["such as one over 512 bytes or with a control character", "more than 60 seconds for that each time"]
+"docs/connectors/nextcloud.md" = ["The listing must fit in 16 MiB", "A file over 16 MiB or `writer.document_max_bytes`"]
+"docs/connectors/onedrive.md" = ["A file over 16 MiB or `writer.document_max_bytes`"]
+"docs/connectors/outlook.md" = ["name or address over 1 KiB", "16 MiB response limit", "positions exceed 16 KiB"]
+"docs/connectors/paperless-ngx.md" = ["Each response is limited to 16 MiB"]
+"docs/connectors/postgresql.md" = ["60 seconds", "16 MiB", "a document ID over 512 bytes fails"]
+"docs/connectors/rss.md" = ["A feed may have 16 MiB, 100,000 elements and attributes, and 64 levels."]
+"docs/connectors/s3.md" = ["An object over 16 MiB or `writer.document_max_bytes`"]
+"docs/connectors/salesforce.md" = ["its answer may have 16 MiB"]
+"docs/connectors/slack.md" = ["with up to 16 KiB of text", "`writer.document_max_bytes` or 16 MiB"]
+"docs/connectors/smb.md" = ["A file over 16 MiB or `writer.document_max_bytes`", "per read of at most 64 KiB", "File addresses longer than 4,096 bytes after URL encoding"]
+"docs/connectors/snowflake.md" = ["The query must finish within 25 seconds", "over 512 bytes"]
+"docs/connectors/web.md" = ["508 bytes in UTF-8", "beyond the 16 KiB cursor", "512 MiB of response bodies", "64 MiB of uncompressed sitemap XML", "at most 16 MiB"]
+"docs/connectors/zoom.md" = ["one over 16 MiB, or one that is not valid UTF-8 or WebVTT"]
+"docs/deployment.md" = ["`writer.commit.coalescing_timer` (60 s).", "asks `/readyz` every 10 s.", "It accepts connections for 5 s more", "finishes its requests for up to 302 s.", "`reader.terminationGracePeriodSeconds`, 310 s by default."]
+"docs/guarantees.md" = ["half a `writer.maintenance.step_max_duration` or 30 seconds, whichever is shorter", "two version checks of the reader, 60 s by default", "lets another waiting process in after about 10 seconds"]
+"docs/guides/bulk-loading.md" = ["A request is at most 50,000 rows and 256 MiB, and a row is at most 1 MiB, with at most 16 KiB of text", "clients of fyrr stop after 30 seconds by default"]
+"docs/http-api.md" = ["They share 256 MiB or `writer.commit.group_max_bytes`", "| Deadline | `deadline_ms`, default 10 s, at most 300 s |", "counted in UTF-8 bytes: see `x-maxUtf8Bytes`", "over HTTP. The body holds at most 1 MiB.", "The body is over 1 MiB.", "took longer than 301 seconds.", "| Body | 1 MiB | `413 invalid_argument` |", "| Headers | 64 fields, 32 KiB |", "each write of the answer | 5 s without progress |", "| 30 s in all, 5 s without data |", "for up to 800 ms or until", "waits up to 5 seconds until that one has stopped", "the body took longer than 5 s to arrive", "| Arrival of the whole body | 5 s |", "(performance.md#size-the-memory-of-a-reader) of 128 MiB", "the 8 others has 16 MiB", "is not finished within 200 ms"]
+"docs/http-search.md" = ["| `query` | The text to search, 1 to 4096 bytes. |", "| `text` | The phrase, 1–4096 UTF-8 bytes. |", "| `deadline_ms` | 1–300000; default 10 s. |", "share `reader.dedup_max_bytes` (default `128MiB`)", "every token of this text, 1–4096 UTF-8 bytes", "at least one token of this text, 1–4096 UTF-8 bytes", "the greater of 128 MiB and `dedup_max_bytes`", "A `dedup_max_bytes` below 128 MiB frees no memory", "share 256 MiB for `aggregate` results"]
+"docs/http-users.md" = ["| Size | At most 16 KiB |", "16 keys, 256 KiB, 3 seconds. Redirects are not followed", "at most 128 bytes. `alg`, `use` and `key_ops`", "one call in 5 seconds gets `429`", "60 seconds by default", "| `sub` | 1–512 bytes |", "at most once every 5 seconds"]
+"docs/http-write.md" = ["writer retries for about 5 s.", "A string of 1 to 512 bytes, without", "At most 16 KiB, without a NUL character.", "each at most 600 bytes. An open namespace", "URI to show and fetch, up to 4096 bytes", "Kind of document, up to 512 bytes", "`author`, `project` | Up to 1024 bytes each", "- **`set`** is a patch of at most 1 MiB", "A busy one publishes for about 10 seconds", "expect to wait about 10 seconds for each process", "| Body | 256 MiB, or", "| One row | 1 MiB |", "| Text of a row or section | 16 KiB |", "| `settings` | 64 KiB |", "with 512 bytes for each row | 1.5 GiB |", "| Pause while the body arrives | 30 seconds |", "The writer counts bytes as they arrive, rounded up to 1 KiB,", "and 8 MiB for each body", "A `string` holds 4096 bytes.", "the path exceeds 4096 bytes, or `If-Match` or `Idempotency-Key` exceeds 256 bytes.", "One row is over 1 MiB.", "One text is over 16 KiB.", "`settings` is over 64 KiB.", "it must arrive within 5 seconds."]
+"docs/identity.md" = ["| `max_state_bytes` | `16MiB` | 1 MiB to 256 MiB.", "| `max_snapshot_bytes` | `16MiB` | 1 MiB to 256 MiB.", "at least 43 characters from `[A-Za-z0-9_-]`, at most 16 KiB in all.", "The Keycloak realm, required for Keycloak: at most 256 bytes.", "fyrr waits 0.25 s, 0.5 s and 1 s before them, or as long as the `Retry-After` of Keycloak says, at most 30 s.", "`reader.version_check_interval` (30 s by default)", "`reader.version_check_interval` periods (60 seconds by default)", "an empty one or one over 4,096 bytes.", "The body is over 1 MiB, or the directory is over", "A change has 30 seconds to read and write what it publishes.", "| `identity.max_snapshot_bytes` | `16MiB` | The snapshot of every directory", "| `identity.max_state_bytes` | `16MiB` | The encrypted SCIM state", "may each hold 1 MiB."]
+"docs/investigations/contract-load.md" = ["larger than the 32 MiB a reader process keeps (`ARTIFACT_BYTES_KEPT`)"]
+"docs/investigations/million-row-query.md" = ["`reader.memory_max_bytes` in three arms by default: the default **2304 MiB**,"]
+"docs/investigations/query-10m-s3.md" = ["its text is over 16 KiB", "or less than 95% of its rate answered", "alerts at 50% and 100% of the ceiling", "inbound from Hugging Face | $0 |", "We recommend a ceiling of **$100**.", "at the default 10 s request deadline", "| `reader.memory_max_bytes` | `98304MiB` | `2304MiB` |", "| `reader.dedup_max_bytes` | `\"4GiB\"` | `128MiB` |"]
+"docs/investigations/reader-memory-budget.md" = ["the shared 128 MiB authorization-cache allowance"]
+"docs/investigations/reader-query-and-fetch.md" = ["across eight 64 KiB pages", "under the 5% and the former 10% Lance flat-search threshold", "Both revisions use the 5% Lance flat-search threshold by default"]
+"docs/investigations/write-latency.md" = ["answers `503 outcome_unknown` after `ANSWER_DEADLINE` (600 s)", "The SDK splits a batch at its default 8 MiB request bound."]
+"docs/investigations/writer-handoff.md" = ["Reserve at most 512 MiB of Arrow array memory per write service"]
+"docs/lambda.md" = ["(`reader.version_check_interval`, 30 s), the reader checks first", "lets the request wait up to 2 s."]
+"docs/limits.md" = ["at most 5 documents, 32 records and 64 KiB of content", "10 s by default, and 300 s at most", "at most 50,000 rows and 256 MiB", "an ID of at most 512 bytes", "1,000 batches or 16 GiB of content", "a link of at most 4,096 bytes", "for a body over 1 MiB", "as JSON (16 KiB)", "of a connector (16 KiB)", "of a write request (256 MiB)", "after compiling (256 KiB)", "of a request (10 s)", "on one page of `fetch` (64 KiB)", "A `fetch` cursor (16 KiB)", "wait for a commit (16 GiB)"]
+"docs/local-cache.md" = ["gives vector matches 80% of the weight in [hybrid search]", "fyrr looks at the folder every 30 seconds", "into chunks of up to 16 KiB"]
+"docs/mcp-tools.md" = ["| `queries` | 2–16 query texts of 1–4096 bytes instead of `query`", "Frames over 1 MiB close the", "up to 800 ms (capped by `deadline_ms`, up to 48–64 waiters per namespace)", "Exact-match filters, 1–64 values of 1–512 UTF-8 bytes each.", "Exact-match filters, 1–64 values of 1–1024 UTF-8 bytes each.", "| `deadline_ms` | 1–300000; default 10 s. |", "16 bytes, which is the order of its digits.", "A page holds at most 5 documents, 32 records and 64 KiB of text.", "share `reader.dedup_max_bytes` (default `128MiB`)", "1–4 scalar fields, 1–128 bytes each", "The [256 MiB aggregate result limit]", "The document in order, up to 64 KiB", "default to 10 s and cannot exceed 300 s.", "The text to search: 1–4096 bytes of UTF-8 text", "a hit holds the words of `text`, 1–4096 UTF-8 bytes", "It takes at most 512 bytes. One that does not compile, or whose compiled form is over 256 KiB", "**`search`** takes `query` (1–4096 UTF-8 bytes)", "**`fetch`** takes `id` (1–1497 bytes, up to 1367 before v0.3.0)", "with 1–64 values of 1–384 UTF-8 bytes each.", "1–4096 UTF-8 bytes: the exact", "1–512 UTF-8 bytes each: one document.", "1–16384 UTF-8 bytes: the"]
+"docs/operations.md" = ["Histogram buckets are 5 ms to 120 s.", "The reader waits up to 5 s for the next bytes of an answer from S3.", "can need more than 5 s before each first byte", "for example `AWS_READ_TIMEOUT=20s`", "every `reader.version_check_interval` (30 s)", "about 5.3 MiB for a 20 GiB file", "waits up to 30 s for its sidecars", "half a `step_max_duration` or 30 seconds, whichever is shorter", "clients default to 30 seconds", "Set the directory provider's HTTP timeout above 30 seconds.", "take precedence for 10 seconds", "is 60 seconds by default", "Every file over 1 MiB of a published version gets one", "about 16 GiB on local storage", "smallest of 512 MiB, a quarter of", "other old files for about 20 seconds", "the writer builds sidecars within 64 MiB"]
+"docs/performance.md" = ["the budget counts 3 bytes per physical row and 1 KiB per data file", "`32 MiB + (3 * R + 1024 * F) * (1 + C * (1 + reader_live))` bytes", "4 bytes per physical row, and up to 2 more in data files below 65,536 rows (at most 8 KiB for every 65,536 rows of a larger one), - 392 bytes per data file", "128 bytes per vector segment", "The claim is 16 MiB, plus 160 bytes and 10 per frequency slot", "Each claims 4 MiB, 1,200 stored vectors and the row state of one prepared reader", "about one segment for each 300 MB", "| `memory_max_bytes` | `2304MiB` | Memory budget for caches, the preparation of versions, and requests. Must exceed both 128 MiB", "| `dedup_max_bytes` | `128MiB` | What the whole process may use for [document deduplication](http-search.md#aggregate). At least 4 KiB, rounded down to whole 4 KiB pages.", "That is 300 MB with the default", "takes more than a whole step to read (600 MB by default)", "the greater of 128 MiB and `dedup_max_bytes` |", "At least 16 MiB for each scan while it runs", "| Authorization cache of the configured namespace | 128 MiB |", "with HTTP API keys | 128 MiB together |", "**Up to 256 MiB** for all namespaces together", "this comes on top of 32 MiB per namespace", "the memory left for these scans is 128 MiB smaller", "5 bytes more per term for each position", "A row holds at most 16,384 bytes of text", "at 8 bytes per number", "batches of about 1 MiB of vectors", "The [256 MiB](#size-the-memory-of-a-reader) hold the group keys", "charged in 4 KiB pages"]
+"docs/reader-writer.md" = ["Disk limit of the mirror in bytes (8 GiB).", "a sixteenth of its disk free, at least 1 MiB and at most 16 MiB", "| `version_check_interval` | `30s` |", "30 seconds later at the earliest", "| `document_max_bytes` | `8MiB` |", "| `worker_memory_max_bytes` | `2GiB` |", "| `group_max_bytes` | `4GiB` |", "and 5 KiB for the rest of a quarantine marker", "or 16 GiB of its content", "Requests wait up to 2 s for that check", "It must be below 256 MiB and", "Each holds up to 2 GiB while it builds", "Below 256 MiB it has more effects", "ends a permissions read, about 193 KiB", "300 MB of index files", "A value above 30 s only delays the start", "further requests wait up to 800 ms for a place", "1–2048 bytes: the", "company login, 1–2048 bytes.", "need more than 1.5 GiB for one field", "16 to 8192 bytes. Both"]
+"docs/security.md" = ["| Up to `reader.version_check_interval`, at most 30 s. At the latest two intervals after the publication, 60 s by default |", "or one with a name over 256 bytes.", "at most 60 seconds later", "at most 60 seconds after publication"]
+"docs/sizing.md" = ["separate 16 MiB members limit", "Reader checks every 30 seconds"]
+"docs/software-factory.md" = ["start of the ticket body, at most 4,096 bytes", "It has a deadline (`deadline_ms`, default 10 s)", "to 4,096 bytes of UTF-8"]
+"docs/storage-costs.md" = ["`reader.version_check_interval` (30 s by default)", "index files up to 4 KiB with the same size and digest", "A data file of up to 2 MiB is downloaded whole", "`writer.commit.coalescing_timer` (60 s by default)", "A scan of a publication without a file above 1 MiB", "one `PUT` and two `GET`s per new file above 1 MiB", "`reader.version_check_interval` than 30 s saves nothing", "up to 64 KiB, costs one `GET`", "each data or index file above 1 MiB.", "for a file above about 1.25 GiB", "one `PUT` for each 5 MiB of the sidecar"]
+"docs/team-login.md" = ["every `30s`", "another `5s` for batching", "two `5s` reader checks"]
+"docs/tuning.md" = ["lowercase letters, digits and `-`, at most 63 bytes", "lowercase, tokens under 40 bytes, no stemming", "the request deadline (`deadline_ms`, 10 s by default)", "lowercase letters, digits and `_`, at most 128 bytes", "A list of at most 1024 words of 1–64 bytes", "One deadline for every provider call of a search (1ms–300s).", "Text of at most 4096 bytes", "in either case. Stored in 16 bytes.", "at 2 bytes per dimension, or 4 with `dense_element = \"f32\"`", "the Base64 of `bytes` over 4096 bytes", "at most 2048 bytes, without credentials", "sent to the provider, at most 256 bytes"]
+"docs/upgrades.md" = ["At their next version check, within 60 seconds,"]
+"site/src/blog/a-million-documents-in-13-ms.html" = ["Looks at the head every 30 s.", "Every 30 seconds the reader looks at the head.", "A reader looks for a new version every 30 seconds", "The copy may take 8 GiB of disk unless you set another limit"]
 
-[[limit]]
-doc = "docs/connectors/local-files.md"
-texts = [
-  "such as one over 512 bytes or with a control character",
-  "more than 60 seconds for that each time",
-]
+[requirements]
+"docs/investigations/query-10m-s3.md" = ["`r6id.4xlarge` (16 vCPU, 128 GiB, one 950 GB NVMe)", "with a 100 GiB gp3 root volume", "The download is 26.0 GB"]
+"docs/lambda.md" = ["| Memory | 1024 MB (1 GiB) |", "| Timeout | 60 seconds |", "| Ephemeral storage | 512 MiB |"]
+"docs/local-cache.md" = ["[Bekko A25M Q8_0 (137 MB)]"]
+"docs/quickstart.md" = ["jq, binutils and about 10 GiB free."]
 
-[[limit]]
-doc = "docs/connectors/nextcloud.md"
-texts = [
-  "The listing must fit in 16 MiB",
-  "A file over 16 MiB or `writer.document_max_bytes`",
-]
-
-[[limit]]
-doc = "docs/connectors/onedrive.md"
-texts = ["A file over 16 MiB or `writer.document_max_bytes`"]
-
-[[limit]]
-doc = "docs/connectors/paperless-ngx.md"
-texts = ["Each response is limited to 16 MiB"]
-
-[[limit]]
-doc = "docs/connectors/rss.md"
-texts = ["A feed may have 16 MiB, 100,000 elements and attributes, and 64 levels."]
-
-[[limit]]
-doc = "docs/connectors/s3.md"
-texts = ["An object over 16 MiB or `writer.document_max_bytes`"]
-
-[[limit]]
-doc = "docs/connectors/salesforce.md"
-texts = ["its answer may have 16 MiB"]
-
-[[limit]]
-doc = "docs/connectors/slack.md"
-texts = ["with up to 16 KiB of text", "`writer.document_max_bytes` or 16 MiB"]
-
-[[limit]]
-doc = "docs/connectors/smb.md"
-texts = [
-  "A file over 16 MiB or `writer.document_max_bytes`",
-  "per read of at most 64 KiB",
-  "File addresses longer than 4,096 bytes after URL encoding",
-]
-
-[[limit]]
-doc = "docs/connectors/snowflake.md"
-texts = [
-  "The query must finish within 25 seconds",
-  "over 512 bytes",
-]
-
-[[limit]]
-doc = "docs/connectors/zoom.md"
-texts = ["one over 16 MiB, or one that is not valid UTF-8 or WebVTT"]
+[examples]
+"docs/configuration.md" = ["timeout = \"2s\"", "| `\"500ms\"`, `\"30s\"`, `\"15m\"`, `\"1h\"`, `\"1d\"` |", "| `\"16MiB\"`, `\"4096\"` |"]
+"docs/connectors/gmail.md" = ["100 ms per request"]
+"docs/connectors/linear.md" = ["100 ms per request"]
+"docs/connectors/outlook.md" = ["At 100 ms per request"]
+"docs/http-search.md" = ["jq -n --argjson extra \"$1\"", "to go from `128MiB` to `256MiB`, add 128 MiB to `memory_max_bytes`", "found 97% of the 10 nearest rows"]
+"docs/http-users.md" = ["proxy_read_timeout 310s;"]
+"docs/investigations/contract-load.md" = ["10,000 users make 6.4 MiB; 100,000 make 66 MiB.", "An identity of 66 MiB is also larger", "a manifest of 1,000 `FileRef`s (169 KiB)", "1. bytes to a JSON value", "The typical request has 168 bytes. The filter-heavy request (641,082 bytes)"]
+"docs/investigations/directory-pull-ordering.md" = ["with the same 4 s membership delay on `4bb6d0c4a`", "Compare zero delay with a 4 s delay on each membership request."]
+"docs/investigations/million-row-query.md" = ["10,000,000 MS MARCO passages on AWS S3", "Three API keys read as `grp:all` (**100%** of the rows), `usr:p10` (**10%**, 300,000 rows) and `usr:p1` (**1%**, 30,000 rows).", "is reported next to it for the 100% subject.", "**6144 MiB** and **8192 MiB** (`--memory` takes the values in bytes).", "The reader's own `POST /recall` (10 samples taken from the stored rows, 100% subject)", "An even sample of 10% needs ten times the partitions, and one of 1% needs all of them,"]
+"docs/investigations/query-10m-s3.md" = ["Up to ~100 GB before cleanup", "with 60 s steps.", "The client timeout is 15 s", "--reader-setting 'dedup_max_bytes=\"4GiB\"'", "far below the 98,304 MiB budget the run set", "over 10,000,000 MS MARCO passages"]
+"docs/investigations/reader-memory-budget.md" = ["in four fresh-process arms: 2304 MiB, 1536 MiB, 1536 MiB, 2304 MiB.", "Vector capture has a separate $0.10 cap"]
+"docs/investigations/reader-query-and-fetch.md" = ["count stored UTF-8 bytes before it loads the next page of text", "A local HTTP embedding provider waits 350 ms per call.", "The connector fixture contains four dated documents and a 512 KiB document in 32 records.", "The local HTTP reranker waits 200 ms per call.", "an empty mirror and an 8 GiB reader memory limit", "over full traversals of the 512 KiB document", "The local provider waits 150 ms on success"]
+"docs/investigations/retrieval-evaluation.md" = ["twenty `ř` (40 UTF-8 bytes)"]
+"docs/lambda.md" = ["memory_max_bytes = \"832MiB\""]
+"docs/local-cache.md" = ["awk '$1 <= 10001 && 10001 < $1 + $3 {print $2 + 10001 - $1}'", "awk '$1 == \"full\" {print \"FYRR_IMAGE=\" $2}'"]
+"docs/performance.md" = ["The driver sleeps 5 ms between probes.", "at 100%, 50%, 10%, 1% and 0.1% of the rows", "delays the provider by 50 milliseconds"]
+"docs/reader-writer.md" = ["for example `threads = 2` on 4 CPUs and 8 GiB"]
+"docs/sizing.md" = ["512 bytes of repetitive English text", "1% of documents need new vectors daily"]
+"docs/team-server.md" = ["awk '$1 <= 10001 && 10001 < $1 + $3 {print $2 + 10001 - $1}'"]
+"docs/tuning.md" = ["a token of that many UTF-8 bytes or more is dropped", "deadline = \"2s\""]
+"site/src/blog/a-million-documents-in-13-ms.html" = ["Slowest 5% from", "with the slowest 5% beside it", "an Intel i5-12500 with 64 GB of memory"]

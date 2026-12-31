@@ -409,6 +409,5 @@ mod tests {
             "a commit onto a re-created dataset writes no version"
         );
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

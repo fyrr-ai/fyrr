@@ -24,19 +24,16 @@ async fn identity_write_api_patches_the_text_with_its_vector_on_storage() {
         send_dimensions: false,
     }
     .fingerprint("BAAI/bge-m3", 16);
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                "dense-fixture",
-                &json!({
-                    "settings": {"embedding": {"dimensions": 16, "fingerprint": fingerprint}},
-                    "upserts": [{"id": "a", "text": "alpha", "vector": vector(0, 16)}],
-                })
-            )
-            .await,
-        (200, json!({"upserted": 1, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            "dense-fixture",
+            &json!({
+                "settings": {"embedding": {"dimensions": 16, "fingerprint": fingerprint}},
+                "upserts": [{"id": "a", "text": "alpha", "vector": vector(0, 16)}],
+            }),
+            1,
+        )
+        .await;
     let vector_before = stored(&config, "root_id = 'a'").await["vector"].to_data();
     // A text without its vector would keep the embedding of the old text.
     assert_eq!(
@@ -88,10 +85,7 @@ async fn identity_write_api_stores_the_vectors_a_caller_supplies_on_storage() {
         {"id": "c", "text": "charlie", "vector": vector(2, 1024)},
     ]});
     // A row that carries its vector makes no embedding call, though a provider is configured.
-    assert_eq!(
-        writer.post(WRITE_KEY, namespace, &rows).await,
-        (200, json!({"upserted": 3, "deleted": 0}))
-    );
+    writer.upsert(namespace, &rows, 3).await;
     assert_eq!(root.embedding.calls(), 0);
 
     // The stored vector is the caller's: a query that embeds to it finds its row first.
@@ -180,10 +174,7 @@ async fn identity_write_api_without_embedding_settings_takes_only_vectors_on_sto
             {"id": "b", "text": "bravo", "vector": vector(1, 16)},
         ],
     });
-    assert_eq!(
-        writer.post(WRITE_KEY, namespace, &create).await,
-        (200, json!({"upserted": 2, "deleted": 0}))
-    );
+    writer.upsert(namespace, &create, 2).await;
     let fetched = body(Mcp::open(&config).call("fetch", json!({"source_id":"_api","root_id":"b"})));
     assert!(fetched.to_string().contains("bravo"));
     // The settings are fixed, a fingerprint that differs from the namespace's included.
@@ -262,7 +253,7 @@ async fn identity_write_api_ends_a_first_publication_of_identical_vectors_on_sto
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_maintains_a_sparse_vector_attribute_on_storage() {
     const ROWS: usize = 1_100;
-    let (config, root, writer) = started("").await;
+    let (config, _root, writer) = started("").await;
     for first in [0, ROWS] {
         let mut upserts = Vec::new();
         for n in first..first + ROWS {
@@ -300,7 +291,6 @@ async fn identity_write_api_maintains_a_sparse_vector_attribute_on_storage() {
         "{small:?}"
     );
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A vector attribute that no row has a vector for has no index, and a search
@@ -311,18 +301,15 @@ async fn identity_write_api_maintains_a_sparse_vector_attribute_on_storage() {
 async fn identity_write_api_builds_a_vector_index_when_the_first_vector_arrives_on_storage() {
     let (config, _root, writer) = started("open = true").await;
     let settings = json!({"vectors": {"image": {"dimensions": 16}}});
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                "dense-fixture",
-                &json!({"settings": settings, "upserts": [
-                    {"id": "a", "text": "alpha", "vector": vector(0, 1024)},
-                ]})
-            )
-            .await,
-        (200, json!({"upserted": 1, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            "dense-fixture",
+            &json!({"settings": settings, "upserts": [
+                {"id": "a", "text": "alpha", "vector": vector(0, 1024)},
+            ]}),
+            1,
+        )
+        .await;
     let index_names = async || -> Vec<String> {
         let (_, manifest) = super::hosts::publication(&config).await;
         assert_eq!(manifest.schema_version.major, 6);
@@ -331,26 +318,18 @@ async fn identity_write_api_builds_a_vector_index_when_the_first_vector_arrives_
     assert!(!index_names().await.contains(&"vec_image_idx".to_owned()));
     // A new reader for each question: it serves the publication that is the latest.
     let query = |n: usize| {
-        body(Mcp::open(&config).call(
+        crate::dense_path::hit_roots(&body(Mcp::open(&config).call(
             "search",
             json!({"vector": vector(n, 16), "vector_attribute": "image", "output": "metadata"}),
-        ))["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>()
+        )))
     };
     assert!(query(40).is_empty());
     let rows: Vec<Value> = (0..3)
         .map(|n| json!({"id": format!("r{n}"), "text": format!("row{n}"), "vector": vector(n + 1, 1024), "image": vector(40 + n, 16)}))
         .collect();
-    assert_eq!(
-        writer
-            .post(WRITE_KEY, "dense-fixture", &json!({"upserts": rows}))
-            .await,
-        (200, json!({"upserted": 3, "deleted": 0}))
-    );
+    writer
+        .upsert("dense-fixture", &json!({"upserts": rows}), 3)
+        .await;
     assert!(index_names().await.contains(&"vec_image_idx".to_owned()));
     assert_eq!(query(41)[0], "r1");
 }
@@ -363,9 +342,7 @@ async fn identity_write_api_builds_a_vector_index_when_the_first_vector_arrives_
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_shares_one_spend_limit_in_a_process_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     let limited = text.replace(
         "spend = { limit_microusd = 1000000, max_call_microusd = 10 }",
@@ -446,9 +423,7 @@ async fn identity_write_api_shares_one_spend_limit_in_a_process_on_storage() {
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn identity_write_api_keeps_its_embedding_client_and_cache_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     let limited = text.replace(
         "spend = { limit_microusd = 1000000, max_call_microusd = 10 }",
@@ -484,9 +459,7 @@ async fn identity_write_api_keeps_its_embedding_client_and_cache_on_storage() {
 async fn identity_write_api_embeds_a_schema_change_once_whatever_its_cache_holds_on_storage() {
     // One vector more than the cache holds at 1024 dimensions.
     const TEXTS: usize = 21_846;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let base = std::fs::read_to_string(&config).unwrap();
     let limited = |limit: usize| {
         let text = base.replace(
@@ -558,9 +531,7 @@ async fn identity_write_api_embeds_a_schema_change_once_whatever_its_cache_holds
 async fn identity_write_api_embeds_ahead_step_by_step_as_main_does_on_storage() {
     // One vector more than the cache holds at 1024 dimensions.
     const TEXTS: usize = 21_846;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let texts: Vec<String> = (0..TEXTS).map(|n| format!("t{n}")).collect();
     for (n, text) in texts.iter().enumerate() {
         root.embedding.insert_both(text, vector(n, 1024));

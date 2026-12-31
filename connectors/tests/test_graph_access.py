@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from fake_http import JsonHandler, Serving, WorldAdapter
 
-from fyrr_connectors import _graph, _http, host, runtime, testkit
+from fyrr_connectors import _http, _snapshot_http, host, runtime, testkit
 from fyrr_connectors._graph_access import Settings
 from fyrr_connectors.config import ConfigError
 
@@ -260,7 +260,7 @@ def test_graph_app_renewal(monkeypatch, caplog, capsys):
         return opened
 
     monkeypatch.setattr(_http, "session", session)
-    monkeypatch.setattr(_graph, "monotonic", lambda: now, raising=False)
+    monkeypatch.setattr(_snapshot_http, "monotonic", lambda: now, raising=False)
     [(header, rows)] = runtime.run(source, "content", None)
     assert rows.to_pylist()[0]["root_id"] == ROOT
     assert [path for path, _ in calls] == [listing, download, download, DRIVE + "/01ABC", listing]

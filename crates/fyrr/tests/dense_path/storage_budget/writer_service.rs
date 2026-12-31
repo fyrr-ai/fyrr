@@ -38,7 +38,7 @@ async fn served_until(
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_writer_service_maintains_the_namespace_it_serves() {
-    use super::write_service::{WRITE_KEY, Writer, configure, embed};
+    use super::write_service::{Writer, configure, embed};
     // One deadline for the whole case, its budget in CI.
     let deadline = std::time::Instant::now() + Duration::from_secs(600);
     let (config, root) = setup_on(Backend::Local);
@@ -61,10 +61,7 @@ async fn a_writer_service_maintains_the_namespace_it_serves() {
         let body = json!({"upserts": [{"id": id.to_string(), "text": text}]});
         let writer = &writer;
         async move {
-            assert_eq!(
-                writer.post(WRITE_KEY, "dense-fixture", &body).await,
-                (200, json!({"upserted": 1, "deleted": 0}))
-            );
+            writer.upsert("dense-fixture", &body, 1).await;
         }
     };
     // Two documents in one fragment. A namespace never maintained is due.
@@ -72,10 +69,7 @@ async fn a_writer_service_maintains_the_namespace_it_serves() {
         {"id": "0", "text": texts[0]},
         {"id": "1", "text": texts[1]},
     ]});
-    assert_eq!(
-        writer.post(WRITE_KEY, "dense-fixture", &first).await,
-        (200, json!({"upserted": 2, "deleted": 0}))
-    );
+    writer.upsert("dense-fixture", &first, 2).await;
     served_until(&config, deadline, "the first maintenance", |manifest| {
         manifest.maintenance_completed_at.is_some()
     })
@@ -123,7 +117,6 @@ async fn a_writer_service_maintains_the_namespace_it_serves() {
     let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     assert!(!log.contains("maintenance_failed"), "{log}");
     success(&config, &["writer", "verify"]);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The storage requests of a writer service in each round of `rounds`: a write
@@ -544,7 +537,6 @@ async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() 
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A service can start on an unpublished namespace, then get a write for a
@@ -552,10 +544,8 @@ async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() 
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_wrong_key_write_is_refused_before_embedding_or_schema_changes() {
-    use super::write_service::{WRITE_KEY, Writer, configure, embed};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    use super::write_service::{WRITE_KEY, Writer, embed};
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     embed(&root, &["seed", "ledger"]);
     let writer = Writer::start(&config, &root, address).await;
     let seed = json!({"upserts":[{"id":"seed","text":"seed"}]});
@@ -604,5 +594,4 @@ async fn a_wrong_key_write_is_refused_before_embedding_or_schema_changes() {
     assert_eq!(after.content, published.content);
     stop.store(true, Ordering::SeqCst);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }

@@ -1,11 +1,4 @@
-"""Bundled Monday provider. Discovery does not load the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Monday"]
-
-
-def __getattr__(name):
-    if name == "Monday":
-        from .connector import Monday
-
-        return Monday
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

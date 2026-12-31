@@ -119,12 +119,7 @@ async fn notion_full_sync_indexes_the_title_of_a_page_published_without_it_on_st
         assert_eq!(result["isError"], false, "{result}");
         let body = &result["structuredContent"];
         assert_eq!(body["metadata"]["degraded"], json!(["dense"]));
-        body["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>()
+        crate::dense_path::hit_roots(body)
     };
 
     // The release before: its render format, and no title in the text.

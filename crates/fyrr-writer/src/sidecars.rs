@@ -1488,6 +1488,5 @@ mod repair_tests {
             err.is_storage_unavailable(),
             "expected scan storage error preserved over LeaseLost, got {err:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

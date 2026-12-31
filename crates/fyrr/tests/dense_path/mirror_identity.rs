@@ -98,7 +98,6 @@ async fn recreated_namespace_at_same_uri_never_serves_old_mirror_entries(backend
         !mirror_holds(&mirror, FIRST),
         "mirror entries of the replaced namespace are discarded"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 const DOOMED: &str = "doomed ledger entry of the first incarnation only";
@@ -245,7 +244,6 @@ async fn running_reader_never_serves_a_replaced_namespace_incarnation(backend: B
     let hits = await_publication(&mut client, &second.publication_id, &[DOOMED, EXTRA]);
     assert!(hits.contains(KEPT), "{hits}");
     drop(client);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A namespace created again reaches the Lance version of the one it
@@ -319,7 +317,6 @@ async fn running_reader_serves_a_replaced_namespace_at_the_same_lance_version_on
     drop(client);
     let log = std::fs::read_to_string(&log).unwrap();
     assert!(!log.contains("native_cache=degraded"), "{log}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A fetch cursor pages one incarnation, in any reader process. A namespace
@@ -434,7 +431,6 @@ async fn fetch_cursor_of_a_replaced_namespace_is_stale_at_the_same_lance_version
     );
     reader.stop().await;
     drop(client);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A namespace replaced between a version check's head read and the open of
@@ -610,7 +606,6 @@ async fn a_first_open_refuses_a_namespace_replaced_meanwhile_on_local_storage() 
     );
     drop(gate);
     drop(proxy);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The shipped behaviour: requests check the serving head the reader's last
@@ -670,7 +665,6 @@ async fn running_reader_with_a_shared_head_check_follows_the_head_within_its_int
         },
     );
     drop(client);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

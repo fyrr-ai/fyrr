@@ -10,7 +10,7 @@ from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
 from .._http import entries
 from .._profiles import Principal
 from .._snapshot import Document, Grant
-from .._snapshot_http import client
+from .._snapshot_http import bearer_client
 from .config import ID, Scope, Settings
 
 
@@ -120,8 +120,7 @@ class ClickUp(DelegatedSnapshot[Settings, Scope]):
             raise
 
     def _client(self):
-        settings = self.context.settings
-        return client(settings.api_endpoint, {"Authorization": settings.token.reveal()})
+        return bearer_client(self.context.settings, prefix="")
 
     def access(self) -> dict[str, Grant]:
         # DelegatedSnapshot skips the primary scan when clearing the last profile.

@@ -281,7 +281,6 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
 
     // The service has sources, so its head watch reads the head once a tick.
     assert_idle_window(requests, ticks, published, 1);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The idle window of a committer without workers.
@@ -355,7 +354,6 @@ async fn a_writer_service_without_sources_or_committer_reads_nothing() {
     let requests = seen.since(mark);
     drop(service);
     within("writer without sources or committer", requests, 0, 0);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A writer service of the write API without sources reads the head once an idle
@@ -395,7 +393,6 @@ async fn an_idle_writer_service_without_sources_reads_the_head_once_a_tick() {
     assert_idle_window(requests, ticks, published, 0);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A service that publishes while it keeps the dataset of the version served
@@ -453,7 +450,6 @@ async fn an_idle_writer_service_stays_idle_after_it_publishes_a_new_version() {
     assert_idle_window(requests, ticks, published, 0);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// On S3, an idle tick asks the dataset one thing: whether the version after
@@ -505,7 +501,6 @@ async fn an_idle_writer_service_probes_one_manifest_a_tick_on_real_s3() {
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// After a purge an idle tick reads no envelope of the sources that are left: the
@@ -537,7 +532,6 @@ async fn an_idle_writer_service_after_a_purge_stays_within_its_storage_request_b
     // The members of the source, and the listing for what a worker of the purged
     // source put late.
     assert_idle_window(requests, ticks, published, 2);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Reads of identity inputs, policies and identities by one idle tick of a
@@ -603,7 +597,6 @@ async fn an_idle_writer_service_with_a_directory_reads_no_identity_input() {
         "{ticks} ticks: {kinds:?}"
     );
     assert_idle_window(requests, ticks, published, 0);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// What one idle tick adds to `IDLE_TICK_BUDGET` while one content envelope is
@@ -637,7 +630,6 @@ async fn an_idle_writer_service_with_held_back_content_stays_within_its_storage_
     let status = success(&commit, &["writer", "status"]);
     assert_eq!(status["pending_envelopes"], 1, "{status}");
     assert_idle_window(requests, ticks, published, HELD_BACK_TICK_BUDGET);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Reads of a namespace nobody writes to on the first (cold) pass: its head and the manifest that
@@ -773,7 +765,6 @@ async fn sweep_stays_within_its_budget(idle: usize) {
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A writer that wrote to many namespaces costs, idle, what one namespace costs: between two looks
@@ -819,7 +810,6 @@ async fn an_idle_writer_service_that_wrote_to_many_namespaces_stays_within_the_b
     assert_idle_window(requests, ticks, published, 0);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -871,5 +861,4 @@ async fn a_writer_started_during_a_storage_outage_publishes_after_recovery() {
             .await
             .is_empty()
     );
-    std::fs::remove_dir_all(root).unwrap();
 }

@@ -1,11 +1,4 @@
-"""Discover SMB settings without loading the network client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["SMB"]
-
-
-def __getattr__(name):
-    if name == "SMB":
-        from .connector import SMB
-
-        return SMB
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

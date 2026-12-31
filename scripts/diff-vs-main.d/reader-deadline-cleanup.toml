@@ -6,6 +6,8 @@
 # guards the answers. `reader-deadline-slow-cleanup` holds the cleanup's own
 # read, and `reader-deadline-revoked` changes the rights meanwhile.
 
+snapshot = false
+
 [fixture]
 documents = 8
 env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
@@ -19,10 +21,6 @@ listen = "127.0.0.1:{port}"
 public_url = "http://127.0.0.1:{port}/mcp"
 """
 
-[[expect]]
-match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=689 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=681 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=897 accounted_bytes=2532 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=889 accounted_bytes=2532 capacity_subjects=1024 capacity_bytes=134217728")$'
-why = "A complete admission stores its row count as u64, saving 8 bytes per cached subject. The reservation is unchanged."
-
 [[step]]
 name = "initial"
 input = { epoch = 1, content = [[
@@ -33,19 +31,16 @@ input = { epoch = 1, content = [[
     { id = "b", revision = "p1", readers = ["grp:group"] },
   ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
 run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
-snapshot = false
 
 [[step]]
 name = "commit"
 host = "commit"
 run = ["writer", "commit"]
-snapshot = false
 
 [[step]]
 name = "publish the key"
 host = "commit"
 run = ["writer", "keys"]
-snapshot = false
 
 [[step]]
 name = "start the reader"
@@ -53,7 +48,6 @@ background = "reader"
 host = "worker"
 run = ["reader", "serve"]
 ready = "/readyz"
-snapshot = false
 
 [[step]]
 name = "stopped by its deadline"
@@ -63,20 +57,13 @@ events = [
   { method = "GET", path = 'head\.json$', nth = 3, do = "sleep", seconds = 2 },
 ]
 requests = false
-snapshot = false
 
 [[step]]
 name = "the next request"
 sleep = 5
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", deadline_ms = 60000 } }
 requests = false
-snapshot = false
 
 [[step]]
 name = "stop the reader"
 stop = "reader"
-snapshot = false
-
-[[expect]]
-match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 25 -> 24|commit \| requests by kind GET dataset\.lance: 101 -> 100)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

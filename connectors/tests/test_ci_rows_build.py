@@ -13,7 +13,7 @@ SCRIPT = Path(__file__).parents[2] / "scripts/ci-rows-build"
 def test_missing_manifest_fails_the_shard_instead_of_running_no_rows(tmp_path):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    for name in ("ci", "lib.sh", "pins.env", "ci-cases", "ci-cases.json", "ci-shards.json"):
+    for name in ("ci", "lib.sh", "pins.env", "ci-cases", "ci-cases.json"):
         shutil.copy(SCRIPT.parent / name, scripts)
     result = subprocess.run(
         ["scripts/ci", "--quick", "--prebuilt", "--case-shard=4/4", "--step=unit tests"],

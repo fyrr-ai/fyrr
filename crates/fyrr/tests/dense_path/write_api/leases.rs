@@ -20,7 +20,7 @@ async fn exits(writer: &mut Writer, timeout: Duration) {
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_storage() {
     let _spill = crate::common::park("api-memory");
-    let (config, root, mut writer) = started("open = true").await;
+    let (config, _root, mut writer) = started("open = true").await;
     let one = (200, json!({"upserted": 1, "deleted": 0}));
     let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
     let first = row("first");
@@ -106,7 +106,6 @@ async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_stor
     assert_eq!(objects(&config, "dataset.lance/data").len(), data);
     assert_eq!(count("stopped").await, 0);
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A Keycloak admin API that holds every request until it is opened, then
@@ -190,9 +189,7 @@ impl HeldKeycloak {
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_a_stop_ends_a_directory_pull_and_frees_the_lease_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let keycloak = HeldKeycloak::start();
     keycloak.configure(&config);
     success(&config, &["writer", "namespace", "create"]);
@@ -232,7 +229,6 @@ async fn identity_write_api_a_stop_ends_a_directory_pull_and_frees_the_lease_on_
     lease.release().await.unwrap();
     keycloak.open(true);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A directory pull that Keycloak answers with a 5xx on every try is logged
@@ -241,9 +237,7 @@ async fn identity_write_api_a_stop_ends_a_directory_pull_and_frees_the_lease_on_
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_a_failed_directory_pull_logs_its_cause_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let keycloak = HeldKeycloak::start();
     keycloak.open(true);
     keycloak.configure(&config);
@@ -271,7 +265,6 @@ async fn identity_write_api_a_failed_directory_pull_logs_its_cause_on_storage() 
         .unwrap();
     exits(&mut writer, Duration::from_secs(60)).await;
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A stop of `writer serve` while its directory pull writes the snapshot does
@@ -281,9 +274,7 @@ async fn identity_write_api_a_failed_directory_pull_logs_its_cause_on_storage() 
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_a_publication_refused_after_a_stop_is_logged_on_storage() {
     use super::boundary::{RequestGate, proxy_at_boundary};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     success(&config, &["writer", "namespace", "create"]);
     let loaded = fyrr_core::config::load(&config).unwrap();
     let mut directory = super::directory::snapshot(&loaded.config, "snapshot");
@@ -337,7 +328,6 @@ async fn identity_write_api_a_publication_refused_after_a_stop_is_logged_on_stor
     drop(gate);
     drop(observer);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A process whose clients never pause leaves the lease to another process that
@@ -348,9 +338,7 @@ async fn identity_write_api_two_processes_take_turns_on_storage() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     const CLIENTS: usize = 4;
     const LIMIT: Duration = Duration::from_secs(40);
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
     let writer = Writer::start(&config, &root, address).await;
@@ -408,7 +396,6 @@ async fn identity_write_api_two_processes_take_turns_on_storage() {
     );
     assert_eq!(rows("root_id LIKE 'second-%'").await, 2);
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Each process writes a namespace of its own without a pause, and one that has a
@@ -426,9 +413,7 @@ async fn identity_write_api_processes_take_turns_beside_their_other_namespaces_o
     // The turn of 10 s, the gap, and the publications in progress, on a busy host.
     const LIMIT: Duration = Duration::from_secs(25);
     let names = ["dense-fixture", "shop-b", "shop-c"];
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
     let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
@@ -497,5 +482,4 @@ async fn identity_write_api_processes_take_turns_beside_their_other_namespaces_o
     let waited = stored(&config, "root_id LIKE 'waits-%'").await.num_rows();
     assert_eq!(waited, 2);
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }

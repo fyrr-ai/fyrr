@@ -1,11 +1,4 @@
-"""Discover Google Cloud Storage settings without importing the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["GCS"]
-
-
-def __getattr__(name):
-    if name == "GCS":
-        from .connector import GCS
-
-        return GCS
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

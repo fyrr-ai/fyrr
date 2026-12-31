@@ -807,12 +807,7 @@ async fn incremental_waiting_permissions_are_judged_beside_an_oversized_snapshot
 
 /// The identity inputs of the head of a namespace, whether or not it has a publication.
 async fn identity_inputs_of(config: &Path) -> Vec<String> {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
-    let head = fyrr_storage::optional_head(&loaded.config)
-        .await
-        .unwrap()
-        .unwrap();
+    let (store, ns, head) = crate::dense_path::load_head(config).await;
     let identity: fyrr_core::identity::IdentityArtifact = fyrr_storage::read_contract(
         store.as_ref(),
         &object_store::path::Path::from(format!("{ns}/{}", head.identity.object)),

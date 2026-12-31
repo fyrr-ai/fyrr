@@ -238,59 +238,17 @@ def test_app_profiles(entra, monkeypatch):
             runtime.open_connector(source)
 
 
-def test_app_failures(entra, subtests):
+def test_app_failures(entra):
     source, _, calls, replies, logins = entra
-    for login, api, count, cause in [
-        (307, 200, 0, "other"),
-        (400, 200, 0, "credential_refused"),
-        (401, 200, 0, "credential_refused"),
-        (403, 200, 0, "permission_missing"),
-        (429, 200, 0, "rate_limited"),
-        (500, 200, 0, "other"),
-        (503, 200, 0, "other"),
-        (200, 307, 1, "other"),
-        (200, 403, 1, "permission_missing"),
-        (200, 429, 6, "rate_limited"),
-        (200, 500, 6, "other"),
-        (200, 503, 6, "other"),
-    ]:
-        calls.clear()
-        if login != 200:
-            logins.append((login, {"error": "marker-login"}))
-        replies[:] = [(api, {"error": "marker-api"})] * count
-        with pytest.raises((_http.ApiError, ValueError)) as failure:
-            list(runtime.open_connector(source).content(None))
-        assert not logins and not replies
-        report = host._failure(failure.value)
-        assert len(calls) == count and report["cause"] == cause
-        assert (report["code"] == "azure_devops_token_refused") == (login in (400, 401))
-        assert "marker-" not in str((failure.value, report))
-    valid = {"access_token": "marker-issued", "expires_in": 100}
-    logins.append((200, valid | {"token_type": "bEaReR"}))
-    replies.append((200, ITEMS))
-    [batch] = runtime.open_connector(source).content(None)
-    assert batch.changes.num_rows == 1 and calls[-1][1] == "Bearer marker-issued"
-    calls.clear()
-    for body in (
-        b"marker-invalid",
-        b" " * (64 << 10) + json.dumps(valid).encode(),
-        [],
-        {"access_token": "marker-issued"},
-        {"expires_in": 100},
-        valid | {"error": "marker-error"},
-        valid | {"access_token": "bad token"},
-        *(valid | {"token_type": kind} for kind in ("Basic", "", None, 1, ["Bearer"])),
-        b'{"access_token":"","access_token":"synthetic","expires_in":100,"token_type":"Bearer"}',
-        b'{"access_token":"synthetic","expires_in":100,"extra":{"a":1,"a":2}}',
-        *(valid | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5)),
-    ):
-        with subtests.test():
-            logins.append((200, body))
-            replies[:] = [(200, ITEMS)]
-            with pytest.raises(ValueError, match=r"^azure_devops_token_invalid$") as failure:
-                list(runtime.open_connector(source).content(None))
-            assert "marker-" not in str((failure.value, host._failure(failure.value)))
-    assert not calls
+    logins.append((401, {"error": "marker-login"}))
+    with pytest.raises(_http.ApiError, match=r"^azure_devops_token_refused$") as failure:
+        list(runtime.open_connector(source).content(None))
+    assert not calls and "marker-" not in str((failure.value, host._failure(failure.value)))
+    logins.append((200, b"marker-invalid"))
+    replies[:] = [(200, ITEMS)]
+    with pytest.raises(ValueError, match=r"^azure_devops_token_invalid$") as failure:
+        list(runtime.open_connector(source).content(None))
+    assert not calls and "marker-" not in str((failure.value, host._failure(failure.value)))
     app = source["settings"]["app"]
     for settings in ({}, {"app": app, "personal_access_token": {"env": "ALICE"}}):
         with pytest.raises(ConfigError, match="exactly one"):

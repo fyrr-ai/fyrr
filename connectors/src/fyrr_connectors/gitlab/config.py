@@ -19,8 +19,6 @@ class Settings(ConfigModel):
     )
 
     def __post_init__(self):
-        if self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
         if any(
             not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\.[a-z]{2,63}", domain)
             or ".." in domain
@@ -29,7 +27,9 @@ class Settings(ConfigModel):
             raise ConfigError("settings.corporate_domains", "must be lowercase domain names")
 
 
-class Scope(ConfigModel):
+class Scope(
+    ConfigModel, schema={"oneOf": [{"required": ["project_id"]}, {"required": ["group_id"]}]}
+):
     project_id: int | None = setting(
         description="Numeric GitLab project ID", minimum=1, default=None
     )
@@ -45,13 +45,6 @@ class Scope(ConfigModel):
         default=None,
         pattern=r"^[^\s\x00]+$",
     )
-
-    @classmethod
-    def json_schema(cls) -> dict:
-        return {
-            **super().json_schema(),
-            "oneOf": [{"required": ["project_id"]}, {"required": ["group_id"]}],
-        }
 
     def __post_init__(self):
         if (self.project_id is None) == (self.group_id is None):

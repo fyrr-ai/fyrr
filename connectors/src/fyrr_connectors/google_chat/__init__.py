@@ -1,11 +1,4 @@
-"""Discover Google Chat settings without importing the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["GoogleChat"]
-
-
-def __getattr__(name):
-    if name == "GoogleChat":
-        from .connector import GoogleChat
-
-        return GoogleChat
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

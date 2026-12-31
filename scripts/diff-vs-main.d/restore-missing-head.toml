@@ -8,10 +8,6 @@
 
 storage = ["local"]
 
-[[expect]]
-match = '^(writer status|writer restore --missing-head|writer status after|commit again|writer maintain|writer verify) \| '
-why = "main's namespace stays stuck (`storage_unavailable`) and has no `--missing-head`; here it is published again and every later command works"
-
 [fixture]
 documents = 8
 publish = true
@@ -63,7 +59,3 @@ snapshot = false
 name = "writer verify"
 host = "commit"
 run = ["writer", "verify"]
-
-[[expect]]
-match = '^(commit whose manifest goes \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit whose manifest goes \| requests by kind GET dataset\.lance: 65 -> 64)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

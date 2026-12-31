@@ -58,6 +58,7 @@ COPY --from=uv /uv /usr/local/bin/uv
 # The image pins Python independently of the development interpreter.
 ENV UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
     UV_PYTHON=/usr/local/bin/python3.13
+COPY schemas/connector-batch.schema.json schemas/connector-document-changes.arrow.json schemas/connector-provider.schema.json /src/schemas/
 COPY connectors /src/connectors
 RUN uv build --wheel --out-dir /dist /src/connectors \
     && uv export --project /src/connectors --frozen --no-dev --no-emit-project \

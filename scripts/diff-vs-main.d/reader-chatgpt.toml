@@ -1,6 +1,8 @@
 # Follow the result id each reader issued. Both must still accept a bare document id.
 storage = ["local"]
 
+snapshot = false
+
 [fixture]
 documents = 1
 embedding = false
@@ -24,19 +26,16 @@ input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = [
     false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false
 ] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
 run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
-snapshot = false
 
 [[step]]
 name = "commit"
 host = "commit"
 run = ["writer", "commit"]
-snapshot = false
 
 [[step]]
 name = "publish the key"
 host = "commit"
 run = ["writer", "keys"]
-snapshot = false
 
 [[step]]
 name = "start the reader"
@@ -44,43 +43,22 @@ bin = "reader"
 background = "reader"
 run = ["reader", "serve"]
 ready = { path = "/readyz", field = "warm_ready" }
-snapshot = false
 
 [[step]]
 name = "search"
 http = { method = "POST", path = "/mcp/chatgpt", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/call", params = { name = "search", arguments = { query = "koník" } } }, save = { HIT = "result.structuredContent.results.0.id" } }
 requests = "local"
-snapshot = false
 
 [[step]]
 name = "fetch"
 http = { method = "POST", path = "/mcp/chatgpt", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "fetch", arguments = { id = "$HIT" } } } }
 requests = "local"
-snapshot = false
 
 [[step]]
 name = "legacy id"
 http = { method = "POST", path = "/mcp/chatgpt", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 3, method = "tools/call", params = { name = "fetch", arguments = { id = "aW5jcmVtZW50YWw.YQ" } } } }
 requests = "local"
-snapshot = false
 
 [[step]]
 name = "stop the reader"
 stop = "reader"
-snapshot = false
-
-[[expect]]
-match = '^search \| answer\.result\.(?:content|structuredContent\.results): (.*aW5jcmVtZW50YWw\.YQ)(.*) -> \1\.\{hex\}\.\{hex\}\2$'
-why = "The search ID includes the place and its signature."
-
-[[expect]]
-match = '^fetch \| answer\.result\.structuredContent\.id: "(aW5jcmVtZW50YWw\.YQ)" -> "\1\.\{hex\}\.\{hex\}"$'
-why = "Fetch echoes the ID from search."
-
-[[expect]]
-match = '^fetch \| answer\.result\.structuredContent\.text: "p{32}" -> "p{31}\\ud83d\\ude00 kon\\u00edk"$'
-why = "Fetch returns the last 32 records, including the match."
-
-[[expect]]
-match = '^fetch \| answer\.result\.content: (.*aW5jcmVtZW50YWw\.YQ)(.*)p{32}(.*) -> \1\.\{hex\}\.\{hex\}\2p{31}\\ud83d\\ude00 kon\\u00edk\3$'
-why = "The text copy carries the same ID and matching record."

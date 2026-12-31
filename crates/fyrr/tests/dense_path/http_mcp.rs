@@ -1979,7 +1979,7 @@ async fn tools_open_under_way_is_not_an_open_namespace_on_storage() {
 async fn scheduler_test(name: &str) {
     let (_, issuer_root) = setup();
     let issuer = Issuer::new(&issuer_root).await;
-    let (_, config, root, _) = fixture(&issuer).await;
+    let (_, config, _root, _) = fixture(&issuer).await;
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, format!(
         "{text}\n[identity.oidc]\nissuer='{}'\naudience='fyrr-http-test'\njwks_url='{}/jwks'\n[reader.http]\nlisten='127.0.0.1:0'\npublic_url='http://127.0.0.1:1/mcp'\noperator_credential={{env='FYRR_HTTP_OPERATOR'}}\n",
@@ -2001,5 +2001,4 @@ async fn scheduler_test(name: &str) {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
-    std::fs::remove_dir_all(root).unwrap();
 }

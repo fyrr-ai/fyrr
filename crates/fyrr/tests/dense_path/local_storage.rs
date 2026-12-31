@@ -455,15 +455,7 @@ async fn lifetime_history_keeps_maintenance_and_receipts_available() {
         for id in 0..RECEIPTS_PER_PUBLICATION {
             let mut envelope = member.clone();
             envelope.sequence = 1_000_000 + offset * RECEIPTS_PER_PUBLICATION + id;
-            envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
-                &envelope.namespace,
-                &envelope.source_id,
-                envelope.kind,
-                envelope.sequence,
-                envelope.rejection_generation,
-                envelope.cursor.start.as_deref(),
-                envelope.lease_generation,
-            );
+            envelope.envelope_id = envelope.derived_id();
             envelope.created_at = fyrr_core::clock::now() - chrono::Duration::days(4);
             envelope.validate().unwrap();
             let path = namespace
@@ -556,7 +548,6 @@ async fn lifetime_history_keeps_maintenance_and_receipts_available() {
     );
 
     std::fs::remove_dir_all(storage).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A 0.2 identity has no key check. Even an otherwise idle commit adds it.
@@ -673,5 +664,4 @@ async fn a_commit_binds_the_hashing_key_of_a_legacy_identity() {
     success(&commit, &["writer", "commit"]);
     visible(true);
     std::fs::remove_dir_all(namespaces::storage_of(&commit)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }

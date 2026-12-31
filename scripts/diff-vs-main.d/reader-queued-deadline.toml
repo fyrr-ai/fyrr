@@ -1,6 +1,8 @@
 # With concurrency one, A occupies the pending queue during a version
 # check. C must receive deadline_exceeded while that check is still held.
 
+snapshot = false
+
 [fixture]
 documents = 8
 reader = "concurrency = 1\n"
@@ -15,10 +17,6 @@ listen = "127.0.0.1:{port}"
 public_url = "http://127.0.0.1:{port}/mcp"
 """
 
-[[expect]]
-match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=689 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=681 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=897 accounted_bytes=2532 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=889 accounted_bytes=2532 capacity_subjects=1024 capacity_bytes=134217728")$'
-why = "A complete admission stores its row count as u64, saving 8 bytes per cached subject. The reservation is unchanged."
-
 [[step]]
 name = "initial"
 input = { epoch = 1, content = [[
@@ -29,19 +27,16 @@ input = { epoch = 1, content = [[
     { id = "b", revision = "p1", readers = ["grp:group"] },
   ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
 run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
-snapshot = false
 
 [[step]]
 name = "commit"
 host = "commit"
 run = ["writer", "commit"]
-snapshot = false
 
 [[step]]
 name = "publish the key"
 host = "commit"
 run = ["writer", "keys"]
-snapshot = false
 
 [[step]]
 name = "start the reader"
@@ -49,7 +44,6 @@ background = "reader"
 host = "worker"
 run = ["reader", "serve"]
 ready = { path = "/readyz", field = "warm_ready" }
-snapshot = false
 
 # Wait for warm_ready so warming cannot consume either head read. The
 # first admits A. The second runs A's version check. Hold it until C
@@ -57,7 +51,6 @@ snapshot = false
 [[step]]
 name = "A waits for a slow check"
 http = { async = "a", method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 60000 } }
-snapshot = false
 
 [[step.events]]
 method = "GET"
@@ -69,41 +62,30 @@ steps = [{ name = "C waits behind A", http = { method = "POST", want = 408, path
 [[step]]
 name = "A's answer"
 collect = "a"
-snapshot = false
 
 # Hold one MCP call so its ID stays registered through the duplicate and cancellation.
 [[step]]
 name = "an MCP call waits for its embedding"
 embeddings = "hold"
 http = { async = "m", method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/call", params = { name = "search", arguments = { query = "held mcp query", output = "metadata", deadline_ms = 60000 } } } }
-snapshot = false
 
 [[step]]
 name = "its ID again is refused"
 wait_held = 1
 http = { method = "POST", path = "/mcp", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/call", params = { name = "search", arguments = { query = "fixture document 0", output = "metadata" } } } }
-snapshot = false
 
 [[step]]
 name = "cancel the waiting call"
 http = { method = "POST", path = "/mcp", want = 202, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", method = "notifications/cancelled", params = { requestId = 1 } } }
-snapshot = false
 
 [[step]]
 name = "the cancelled call's answer"
 collect = "m"
-snapshot = false
 
 [[step]]
 name = "release the embedding"
 embeddings = "release"
-snapshot = false
 
 [[step]]
 name = "stop the reader"
 stop = "reader"
-snapshot = false
-
-[[expect]]
-match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 25 -> 24|commit \| requests by kind GET dataset\.lance: 101 -> 100)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

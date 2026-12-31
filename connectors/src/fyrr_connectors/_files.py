@@ -9,11 +9,12 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from importlib.util import find_spec
+from typing import ClassVar
 
 from ._html import MAX_HTML_SECTIONS
 from ._local_probe import SUBTITLES
 from .arrow import Location, Section
-from .config import ConfigModel, setting
+from .config import ConfigError, ConfigModel, setting
 from .validate import MAX_METADATA_VALUE_BYTES
 
 HTML = (".html", ".htm")
@@ -25,6 +26,36 @@ class FileScope(ConfigModel):
     include_documents: bool = setting(
         default=False, description="Also extract PDF, DOCX, XLSX and PPTX with the documents extra"
     )
+
+
+class SubtreeScope(FileScope):
+    """FileScope with a root folder field optional when include_subfolders is true."""
+
+    _folder_field: ClassVar[str] = ""
+    include_subfolders: bool = setting(
+        description="Read the tree below the folder or root", default=False
+    )
+
+    @classmethod
+    def json_schema(cls) -> dict:
+        schema = super().json_schema()
+        if cls._folder_field:
+            schema["if"] = {
+                "required": ["include_subfolders"],
+                "properties": {"include_subfolders": {"const": True}},
+            }
+            schema["else"] = {"required": [cls._folder_field]}
+        return schema
+
+    def __post_init__(self) -> None:
+        if (
+            self._folder_field
+            and getattr(self, self._folder_field) is None
+            and not self.include_subfolders
+        ):
+            raise ConfigError(
+                f"scope.{self._folder_field}", "required unless include_subfolders is true"
+            )
 
 
 def require_documents() -> None:

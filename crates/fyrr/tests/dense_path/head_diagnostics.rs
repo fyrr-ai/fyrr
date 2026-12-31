@@ -99,7 +99,7 @@ async fn conditional_head_failure_classifies_untrusted_storage_error_on_real_s3(
 
     // The service counts the same failure on its metrics listener, without the
     // namespace or the answer of the store.
-    let (config, root) = setup_sized(Backend::S3, 1);
+    let (config, _root) = setup_sized(Backend::S3, 1);
     success(&config, &["writer", "namespace", "create"]);
     let synced = run(&config, &["writer", "sync"]);
     assert!(synced.status.success(), "{}", report(&synced));
@@ -139,7 +139,6 @@ async fn conditional_head_failure_classifies_untrusted_storage_error_on_real_s3(
     for private in [namespace.as_str(), private_marker.as_str()] {
         assert!(!body.contains(private), "{private}\n{body}");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -66,9 +66,7 @@ fn nearness(metric: &str, query: &[f32], row: &[f32]) -> f32 {
 async fn metric_recall(metric: &str, element: &str) {
     const ROWS: usize = 200;
     const QUERIES: usize = 12;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     // Every partition of the index is probed: the recall is that of the metric.
     std::fs::write(
@@ -235,7 +233,6 @@ async fn metric_recall(metric: &str, element: &str) {
     let recall = recall / QUERIES as f64;
     assert!(recall >= 0.90, "{metric} {element}: recall@10 {recall}");
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -293,26 +290,12 @@ async fn identity_write_api_orders_a_listing_by_attributes_on_storage() {
         // The cheapest of all, but nobody may read it.
         row("hidden", texts[5], Some(0.5), Some(9), "usr:nobody"),
     ];
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                "dense-fixture",
-                &json!({"settings": {"attributes": {"price": "float", "stock": "int"}}, "upserts": upserts})
-            )
-            .await,
-        (200, json!({"upserted": 6, "deleted": 0}))
-    );
+    writer.upsert("dense-fixture", &json!({"settings": {"attributes": {"price": "float", "stock": "int"}}, "upserts": upserts}), 6).await;
     let mut client = Mcp::open(&config);
     let mut listed = |arguments: Value| -> Vec<String> {
         let mut arguments = arguments;
         arguments["output"] = json!("metadata");
-        body(client.call("search", arguments))["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
-            .collect()
+        crate::dense_path::hit_roots(&body(client.call("search", arguments)))
     };
     let key = |field: &str, direction: &str| json!({"field": field, "direction": direction});
     assert_eq!(
@@ -376,16 +359,13 @@ async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage()
     ];
     let settings = json!({"attributes": {
         "price": "float", "stock": "int", "tag": "string", "seen": "datetime"}});
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                "dense-fixture",
-                &json!({"settings": settings, "upserts": upserts})
-            )
-            .await,
-        (200, json!({"upserted": 5, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            "dense-fixture",
+            &json!({"settings": settings, "upserts": upserts}),
+            5,
+        )
+        .await;
     let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let ask = async |reader: &super::http_reader::Reader, body: Value| -> (u16, Value) {
         reader
@@ -665,16 +645,13 @@ async fn identity_write_api_reports_recall_to_an_admin_key_on_storage() {
         // Nobody the keys act for may read it: it is no row of any sample or count.
         json!({"id": "hidden", "text": texts[4], "readers": ["usr:nobody"], "tag": "secret"}),
     ];
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                "dense-fixture",
-                &json!({"settings": {"attributes": {"tag": "string"}}, "upserts": upserts})
-            )
-            .await,
-        (200, json!({"upserted": 5, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            "dense-fixture",
+            &json!({"settings": {"attributes": {"tag": "string"}}, "upserts": upserts}),
+            5,
+        )
+        .await;
     let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let ask = async |key: usize, body: Value| -> (u16, Value) {
         reader
@@ -848,22 +825,19 @@ async fn identity_write_api_filters_strings_by_prefix_substring_and_expression_o
             json!({"id": id, "text": texts[n], "readers": readers, "note": notes[n], "price": 1.5})
         })
         .collect();
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                "dense-fixture",
-                &json!({
-                    "settings": {
-                        "attributes": {"note": "string", "price": "float"},
-                        "attribute_indexes": {"note": {"ngram": true}},
-                    },
-                    "upserts": upserts,
-                })
-            )
-            .await,
-        (200, json!({"upserted": 6, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            "dense-fixture",
+            &json!({
+                "settings": {
+                    "attributes": {"note": "string", "price": "float"},
+                    "attribute_indexes": {"note": {"ngram": true}},
+                },
+                "upserts": upserts,
+            }),
+            6,
+        )
+        .await;
     let on = |op: &str, value: Value| json!({"field": "note", "op": op, "value": value});
     let mut client = Mcp::open(&config);
     for (op, value, expected) in [
@@ -937,9 +911,7 @@ async fn identity_write_api_filters_strings_by_prefix_substring_and_expression_o
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_takes_the_two_zeros_of_an_array_for_one_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, address) = crate::dense_path::write_service::configured("");
     let rows = [
         ("minus", json!([-0.0])),
         ("plus", json!([0.0])),
@@ -1005,12 +977,7 @@ async fn identity_write_api_takes_the_two_zeros_of_an_array_for_one_on_storage()
                                       "filter": filter.clone()});
                     let (status, answer) = super::write_service::ask(&reader, body).await;
                     assert_eq!(status, 200);
-                    let mut found: Vec<String> = answer["hits"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
-                        .collect();
+                    let mut found: Vec<String> = crate::dense_path::hit_roots(&answer);
                     found.sort();
                     assert_eq!(found, expected, "{filter}");
                 }
@@ -1123,16 +1090,13 @@ async fn identity_write_api_stores_filters_and_orders_the_other_attribute_types_
             row
         })
         .collect();
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                "dense-fixture",
-                &json!({"settings": {"attributes": attributes}, "upserts": upserts})
-            )
-            .await,
-        (200, json!({"upserted": 5, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            "dense-fixture",
+            &json!({"settings": {"attributes": attributes}, "upserts": upserts}),
+            5,
+        )
+        .await;
 
     // The columns are of the types the schema names, `bytes` holds its bytes
     // and has no index, and every other attribute has the index of its kind.
@@ -1173,12 +1137,7 @@ async fn identity_write_api_stores_filters_and_orders_the_other_attribute_types_
     let mut listed = |arguments: Value| -> Vec<String> {
         let mut arguments = arguments;
         arguments["output"] = json!("metadata");
-        body(client.call("search", arguments))["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
-            .collect()
+        crate::dense_path::hit_roots(&body(client.call("search", arguments)))
     };
     let sorted = |mut found: Vec<String>| {
         found.sort();
@@ -1378,16 +1337,13 @@ async fn identity_write_api_returns_the_attributes_vectors_and_scores_a_query_as
     ];
     let settings = json!({"attributes": {
         "price": "float", "stock": "int", "tag": "string", "ok": "bool", "seen": "datetime"}});
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                "dense-fixture",
-                &json!({"settings": settings, "upserts": upserts})
-            )
-            .await,
-        (200, json!({"upserted": 4, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            "dense-fixture",
+            &json!({"settings": settings, "upserts": upserts}),
+            4,
+        )
+        .await;
     let mut reader = super::http_reader::Reader::start_http(&config, &root).await;
     let ask = async |body: Value| super::write_service::ask(&reader, body).await;
     let search = |fields: Value| json!({"query": "alpha", "vector": vector(0, 1024), "output": "metadata", "fields": fields});
@@ -1634,12 +1590,7 @@ async fn identity_write_api_pages_a_listing_and_scans_by_the_document_key_on_sto
         json!({"order_by": by_key, "limit": window, "output": "metadata"}),
     ));
     assert!(result["truncated"]["hits_dropped"].as_u64().unwrap() > 0);
-    let kept: Vec<_> = result["hits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
-        .collect();
+    let kept: Vec<_> = crate::dense_path::hit_roots(&result);
     assert!(kept.len() < window);
     assert_eq!(kept, readable[..kept.len()]);
 }
@@ -1653,9 +1604,7 @@ async fn identity_write_api_pages_a_listing_and_scans_by_the_document_key_on_sto
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_changes_the_schema_of_a_live_namespace_on_storage() {
     use std::collections::BTreeSet;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, address) = crate::dense_path::write_service::configured("");
     // The maintenance of this test is the one it runs (`configure` builds on 2 threads).
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
@@ -1889,9 +1838,7 @@ async fn identity_write_api_replaces_a_string_index_on_storage() {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, address) = crate::dense_path::write_service::configured("");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
@@ -2080,9 +2027,7 @@ async fn identity_write_api_replaces_a_string_index_on_storage() {
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_rebuilds_a_full_text_index_for_a_changed_analyzer_on_storage() {
     use lance::index::DatasetIndexExt;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, address) = crate::dense_path::write_service::configured("");
     // The maintenance of this test is the one it runs (`configure` builds on 2 threads).
     let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
@@ -2273,9 +2218,7 @@ async fn identity_write_api_rebuilds_a_full_text_index_for_a_changed_analyzer_on
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_restore_brings_back_no_disabled_index_on_storage() {
     use super::write_service::{NO_READ_BACK, digests_hold, storage};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, address) = crate::dense_path::write_service::configured("");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
@@ -2392,16 +2335,11 @@ async fn identity_write_api_restore_brings_back_no_disabled_index_on_storage() {
 /// The ids a listing of the namespace returns under `filter`, in order.
 fn listing(config: &Path, filter: Value) -> Vec<String> {
     let mut client = Mcp::open(config);
-    body(client.call(
+    crate::dense_path::hit_roots(&body(client.call(
         "search",
         json!({"output": "metadata", "filter": filter,
                "order_by": [{"field": "root_id", "direction": "asc"}]}),
-    ))["hits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
-        .collect()
+    )))
 }
 
 /// A column added to a table that already has columns takes the next field id,
@@ -2666,9 +2604,7 @@ async fn identity_write_api_infers_undeclared_attributes_on_storage() {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_bounds_the_inferred_attributes_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, address) = crate::dense_path::write_service::configured("");
     // Indexes of the attributes are not built here: that is maintenance's work.
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(

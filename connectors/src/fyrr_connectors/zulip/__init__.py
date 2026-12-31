@@ -1,11 +1,4 @@
-"""Bundled Zulip provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Zulip"]
-
-
-def __getattr__(name):
-    if name == "Zulip":
-        from .connector import Zulip
-
-        return Zulip
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

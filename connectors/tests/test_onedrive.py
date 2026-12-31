@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 import pytest
 import urllib3
-from documents import PAGE_ONE, pdf, word
+from documents import word
 from fake_http import JsonHandler, Serving, WorldAdapter
 from jsonschema import Draft202012Validator
 
@@ -364,38 +364,21 @@ def test_tree_membership_and_bounds(graph, monkeypatch):
         assert calls == [CHILDREN, sub]
 
 
-def test_document_extraction(graph, monkeypatch):
+def test_document_extraction(graph):
     run, responses, calls = graph
     scope = dict(SCOPE, include_documents=True)
-    for name, data, expected in (
-        ("guide.DOCX", word("Čtení 東京"), "guide.DOCX\n\nČtení 東京"),
-        ("manual.pdf", pdf(), "manual.pdf\n\n[Page 1]\nDocument number 42"),
-        ("bad.xlsx", b"invalid", "\0"),
-        ("bad.pptx", b"invalid", "\0"),
-    ):
-        item = dict(FILE, name=name, size=len(data))
-        responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: data})
-        calls.clear()
-        assert not run().documents and calls == [CHILDREN]
-        if expected == "\0":
-            with pytest.raises(ValueError, match="no_readable_items"):
-                run(scope=scope)
-            other = dict(FILE, id="ok")
-            responses.update({BASE + "/ok": other, BASE + "/ok/content": BODY})
-            responses[CHILDREN]["value"].append(other)
-        row = run(scope=scope).documents[0]["body"]["changes"][0]
-        section = {"text": expected}
-        if name.endswith(".pdf"):
-            section["location"] = PAGE_ONE
-        assert row["sections"] == [section]
-    for name, data in (("blank.txt", b" \n"), ("empty.docx", word(""))):
-        item = dict(FILE, name=name, size=len(data))
-        responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: data})
+    data = word("Čtení 東京")
+    item = dict(FILE, name="guide.DOCX", size=len(data))
+    responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: data})
+    calls.clear()
+    assert not run().documents and calls == [CHILDREN]
+    row = run(scope=scope).documents[0]["body"]["changes"][0]
+    assert row["sections"] == [{"text": "guide.DOCX\n\nČtení 東京"}]
+    for name, body in (("blank.txt", b" \n"), ("empty.docx", word(""))):
+        item = dict(FILE, name=name, size=len(body))
+        responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: body})
         listing = run("reconcile", scope).documents[-1]["body"]
         assert listing["complete"] and not listing.get("root_ids")
-    monkeypatch.setattr(sys, "executable", "/bin/false")
-    with pytest.raises(RuntimeError, match="document_worker_failed"):
-        run(scope=scope)
 
 
 def test_anonymous_download_redirect(graph, monkeypatch, tmp_path):

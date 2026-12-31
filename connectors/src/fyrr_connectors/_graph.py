@@ -2,7 +2,6 @@
 
 import re
 from collections.abc import Iterator
-from time import monotonic
 from urllib.parse import unquote, urlsplit
 
 from .config import ORIGIN, ConfigModel, Secret, secret, setting
@@ -47,43 +46,20 @@ class App(ConfigModel):
 
 class AppToken:
     def __init__(self, app: App):
-        self.app = app
-        self._token = ""
-        self._renew_at = 0.0
+        from ._snapshot_http import OAuthToken
+
+        self._oauth = OAuthToken(
+            "graph",
+            f"https://login.microsoftonline.com/{app.tenant_id}/oauth2/v2.0/token",
+            all_errors_refused=True,
+            grant_type="client_credentials",
+            scope="https://graph.microsoft.com/.default",
+            client_id=app.client_id,
+            client_secret=app.client_secret,
+        )
 
     def __call__(self, refresh: bool) -> str:
-        from . import _http
-
-        now = monotonic()
-        if not refresh and self._token and now < self._renew_at:
-            return self._token
-        if budget := _http.source_check_budget():
-            # The Graph request has its own reservation. Count the login too
-            # and report a rejected bearer without retrying either request.
-            if refresh:
-                raise _http.ApiError("http_failure", status=401)
-            budget.consume()
-        self._token = ""
-        url = f"https://login.microsoftonline.com/{self.app.tenant_id}/oauth2/v2.0/token"
-        form = {
-            "grant_type": "client_credentials",
-            "scope": "https://graph.microsoft.com/.default",
-            "client_id": self.app.client_id,
-            "client_secret": self.app.client_secret.reveal(),
-        }
-        # Keep Graph headers, cookies and .netrc credentials out of the token exchange.
-        with _http.session() as login:
-            login.auth = lambda request: request
-            with _http.response(login, "POST", url, data=form) as response:
-                if response.status_code != 200:
-                    status = 401 if response.status_code == 400 else response.status_code
-                    raise _http.ApiError("graph_token_refused", status=status)
-                invalid = ValueError("graph_token_invalid")
-                raw = _http.read_body(response, 64 << 10, invalid)
-        token, seconds = _http.bearer_token(raw, invalid)
-        self._token = token
-        self._renew_at = now + seconds - min(60, seconds / 10)
-        return token
+        return self._oauth(refresh)
 
 
 def pages(

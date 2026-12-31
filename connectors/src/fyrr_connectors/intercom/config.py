@@ -1,10 +1,10 @@
 """Published articles from one Intercom Help Center collection."""
 
-from .._profiles import Principal
-from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
+from .._profiles import Principal, ProfiledSettings
+from ..config import ORIGIN, ConfigModel, Secret, secret, setting
 
 
-class Settings(ConfigModel):
+class Settings(ProfiledSettings):
     profiles: list[Principal] = setting(
         description="Local readers of public articles, each identified by user_id",
         default_factory=list,
@@ -16,12 +16,6 @@ class Settings(ConfigModel):
         default="https://api.intercom.io",
         pattern=ORIGIN,
     )
-
-    def __post_init__(self):
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        if any(p.user_id != p.user_id.strip() for p in self.profiles):
-            raise ConfigError("settings.profiles", "invalid user ID")
 
 
 class Scope(ConfigModel):

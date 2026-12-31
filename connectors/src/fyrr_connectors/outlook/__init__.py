@@ -1,11 +1,4 @@
-"""Bundled Outlook provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Outlook"]
-
-
-def __getattr__(name):
-    if name == "Outlook":
-        from .connector import Outlook
-
-        return Outlook
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

@@ -2,7 +2,8 @@
   "type": "object",
   "properties": {
     "schema_version": {
-      "$ref": "#/$defs/SchemaVersion"
+      "$ref": "#/$defs/SchemaVersion",
+      "pattern": "^(6|7)[.]"
     },
     "namespace": {
       "type": "string"
@@ -167,7 +168,14 @@
       "type": "object",
       "properties": {
         "embedding": {
-          "$ref": "#/$defs/EmbeddingIdentity"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EmbeddingIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "rerank": {
           "anyOf": [
@@ -1040,5 +1048,60 @@
     }
   },
   "x-fyrr-contract": "content-manifest",
-  "x-fyrr-schema-version": "6.1"
+  "x-fyrr-schema-version": "6.1",
+  "x-fyrr-schema-versions": [
+    "6.1",
+    "7.0"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "pattern": "^7[.]"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "settings": {
+            "properties": {
+              "embedding": {
+                "type": "null"
+              },
+              "vectors": {
+                "type": "object",
+                "maxProperties": 0
+              }
+            }
+          },
+          "indexes": {
+            "items": {
+              "properties": {
+                "partitions": {
+                  "type": "null"
+                },
+                "name": {
+                  "not": {
+                    "const": "vector_idx"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "settings": {
+            "properties": {
+              "embedding": {
+                "$ref": "#/$defs/EmbeddingIdentity"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

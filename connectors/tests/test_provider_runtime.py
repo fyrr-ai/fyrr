@@ -328,12 +328,22 @@ assert not any(name in sys.modules for name in ['requests', 'jwt', 'google.auth'
     "provider", json.loads(runtime.discover())["providers"], ids=lambda entry: entry["entry_point"]
 )
 def test_bundled_lazy_metadata_matches_the_real_connector_contract(provider):
+    from importlib import import_module
+
     from fyrr_connectors.runtime import connector_class
 
     info = provider["info"]
+    connector = connector_class(info)
+    package = import_module(connector.__module__.removesuffix(".connector"))
+    # Preserve the SDK's package imports independently of entry point discovery.
+    factory_only = {"discourse-api", "granola", "mattermost", "paperless-ngx", "shortcut"}
+    if info["name"] in factory_only | {"forgejo", "gitea"}:
+        assert package.provider_info() == info
+    if info["name"] not in factory_only | {"mediawiki-bot"}:
+        assert getattr(package, connector.__name__) is connector
     real = provider_info(
         name=info["name"],
-        connector=connector_class(info),
+        connector=connector,
         min_sdk_version=info["min_sdk_version"],
         connection_types=info["connection_types"],
         description=info["description"],

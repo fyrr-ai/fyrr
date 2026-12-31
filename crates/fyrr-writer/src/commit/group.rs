@@ -577,7 +577,6 @@ mod tests {
         assert!(rejected.is_empty(), "{rejected:?}");
         assert_eq!(verify(&mut rejected).await, Ok(true));
         assert!(rejected.is_empty() && !root.join("namespaces/verify-read/rejections").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A row of `root` as its source `source` stages it, of revision `rev-0`,
@@ -706,7 +705,6 @@ mod tests {
         assert_eq!(rows(&kept).await, Ok(1));
         assert_eq!(rows(&changed).await, Err(WriterError::ChangedRowsInvalid));
         assert_eq!(rows(&gone).await, Err(WriterError::ChangedRowsInvalid));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Once content is published, `accept::refusal` checks only fragment
@@ -962,14 +960,13 @@ mod tests {
             after_mixed.sequence + 1
         );
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Publish below the admission guard so the second source can invalidate
     /// both the API's metadata proof and its root-only lookup.
     #[tokio::test]
     async fn a_connector_after_api_rows_builds_the_omitted_indexes() {
-        let (mut config, root) = crate::lease::tests::local_config("metadata-transition");
+        let (mut config, _root) = crate::lease::tests::local_config("metadata-transition");
         config.namespace.settings = serde_json::from_str(r#"{"write_api":{"open":true}}"#).unwrap();
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
         crate::commit::create(&config).await.unwrap();
@@ -1051,7 +1048,6 @@ mod tests {
             previous = Some(manifest);
         }
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Exercise the writer below the namespace admission guard. Both sources
@@ -1060,7 +1056,7 @@ mod tests {
     async fn a_step_keeps_conditions_rows_and_grants_with_their_source() {
         use crate::apply::{PermissionState, strings, tokens, with_state};
         use fyrr_core::connector::API_SOURCE_ID as API;
-        let (mut config, root) = crate::lease::tests::created("source-step").await;
+        let (mut config, _root) = crate::lease::tests::created("source-step").await;
         config.namespace.settings.attributes.clear();
         let lease = LeaseGuard::acquire(&config).await.unwrap();
         let head = lease.head().await.unwrap();
@@ -1217,7 +1213,6 @@ mod tests {
         check(dataset, API, "b", "reader-_api").await;
         drop(work);
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A step deletes the stored rows of the documents it changes and names no
@@ -1373,7 +1368,6 @@ mod tests {
             [one("never", Some("back"), false)]
         );
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Deferred `verify_files` on a warm commit preserves `main`'s connector
@@ -1408,15 +1402,7 @@ mod tests {
         let chain_env = |mut env: PreparedEnvelope, source: &str, seq: u64| {
             env.source_id = source.into();
             env.sequence = seq;
-            env.envelope_id = fyrr_core::envelope::leased_envelope_id(
-                &env.namespace,
-                source,
-                env.kind,
-                seq,
-                env.rejection_generation,
-                env.cursor.start.as_deref(),
-                env.lease_generation,
-            );
+            env.envelope_id = env.derived_id();
             env
         };
 
@@ -1779,15 +1765,7 @@ mod tests {
             if cond && let EnvelopePayload::Content(p) = &mut env.payload {
                 p.documents[0].expected_prior_revision = Some("rev-0".into());
             }
-            env.envelope_id = fyrr_core::envelope::leased_envelope_id(
-                &env.namespace,
-                api,
-                env.kind,
-                seq,
-                env.rejection_generation,
-                env.cursor.start.as_deref(),
-                env.lease_generation,
-            );
+            env.envelope_id = env.derived_id();
             env
         };
         let (ax, _) = staged_envelope(&api_config, staged_row(&api_config, api, "ax", "x")).await;
@@ -1999,7 +1977,6 @@ mod tests {
         );
 
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A first publication of connectors whose staged rows storage fails to give
@@ -2050,13 +2027,12 @@ mod tests {
         // Read again, the rows are those staged.
         let staged = crate::apply::verified_staged(&config, &dataset, &envelopes[0], true);
         assert_eq!(staged.await.map(|rows| rows.num_rows()).ok(), Some(1));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// An identity is not built past its last generation.
     #[tokio::test]
     async fn an_identity_at_its_last_generation_is_not_built_again() {
-        let (config, root) = crate::lease::tests::created("identity-limit").await;
+        let (config, _root) = crate::lease::tests::created("identity-limit").await;
         let (store, namespace) = namespace_store(&config).unwrap();
         let mut head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
         let policy = rewritable_policy(&config, store.as_ref(), &namespace, &head)
@@ -2078,7 +2054,6 @@ mod tests {
         )
         .await;
         assert_eq!(next.err(), Some(WriterError::IdentityGenerationOverflow));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A policy-only commit on an already-published namespace (no envelopes, no
@@ -2136,7 +2111,6 @@ mod tests {
             pointer.sequence + 1
         );
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

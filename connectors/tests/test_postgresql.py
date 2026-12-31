@@ -7,8 +7,8 @@ import pytest
 
 from fyrr_connectors import SourceContext, testkit
 from fyrr_connectors.config import ConfigError
-from fyrr_connectors.postgresql import PostgreSQL
 from fyrr_connectors.postgresql.config import Scope, Settings
+from fyrr_connectors.postgresql.connector import PostgreSQL
 
 SETTINGS = {
     "host": "db.example.com",

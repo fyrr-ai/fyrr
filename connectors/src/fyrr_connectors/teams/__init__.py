@@ -1,11 +1,4 @@
-"""Bundled Microsoft Teams provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Teams"]
-
-
-def __getattr__(name):
-    if name == "Teams":
-        from .connector import Teams
-
-        return Teams
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)
