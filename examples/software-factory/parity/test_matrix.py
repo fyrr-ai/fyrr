@@ -64,6 +64,7 @@ def test_reader(rows):
         }
     )
     resolved = {"a.rs", "a.py", "a.ts", "a.tsx", "a.js", "a.jsx", "a.c", "a.cpp", "a.go"}
+    resolved.update({"A.java", "A.cs", "A.kt", "A.scala", "a.swift", "a.php", "a.lua"})
     for path, row, source, _ in matrix.fixtures(False):
         if row["language"] in {"C", "C++", "Scala", "Swift", "Ruby", "Lua", "Shell"}:
             added.add(path)
@@ -75,7 +76,9 @@ def test_reader(rows):
         ):
             assert (rows[f"fyrr/{path}/{capability}"]["status"] == "passed") == (path in paths)
         if "call" in row["edges"].split():
-            assert (rows[f"fyrr/{path}/call"]["status"] == "passed") == (path in resolved)
+            assert (rows[f"fyrr/{path}/call"]["status"] == "passed") == (
+                path in resolved | {"a.rb", "a.sh"}
+            )
         if source is not None:
             for arm in ("native", "fyrr"):
                 assert rows[f"{arm}/{path}/text"]["status"] == "passed", path

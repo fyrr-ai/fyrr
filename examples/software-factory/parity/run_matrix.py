@@ -309,7 +309,43 @@ def syntax(path, data, info):
 SCIP = FACTORY / "code_scip/fixtures"
 # Independent call token and definition byte spans. None requires uncertain dispatch.
 BINDING = ("generated.ts", (44, 49))
-CALLS = {
+ByteSpan = tuple[int, int]
+CALLS: dict[str, tuple[str, dict[ByteSpan, tuple[str, ByteSpan] | None]]] = {
+    **{
+        f"A.{ext}": (
+            path,
+            {(180, 185): (path, (72, 77)), (198, 203): (path, (104, 109)), (222, 227): None},
+        )
+        for ext, path in (("java", "Orders.java"), ("cs", "Orders.cs"))
+    },
+    "A.kt": (
+        "Orders.kt",
+        {
+            (128, 133): ("Orders.kt", (45, 50)),
+            (141, 146): ("Orders.kt", (66, 71)),
+            (160, 165): None,
+        },
+    ),
+    "A.scala": (
+        "Orders.scala",
+        {
+            (190, 195): ("Orders.scala", (71, 76)),
+            (203, 208): ("Orders.scala", (110, 115)),
+            (222, 227): None,
+        },
+    ),
+    "a.swift": (
+        "orders.swift",
+        {
+            (138, 143): ("orders.swift", (47, 52)),
+            (151, 156): ("orders.swift", (71, 76)),
+            (170, 175): None,
+        },
+    ),
+    "a.php": ("orders.php", {(71, 76): ("orders.php", (15, 20)), (91, 96): None}),
+    "a.lua": ("orders.lua", {(71, 76): ("orders.lua", (15, 20)), (88, 93): None}),
+    "a.rb": ("orders.rb", {(71, 81): None, (93, 103): None}),
+    "a.sh": ("orders.sh", {(44, 49): None, (56, 60): None}),
     "a.c": ("meter.c", {(134, 139): ("meter.c", (36, 41)), (145, 151): None}),
     "a.cpp": (
         "orders.cpp",
@@ -456,7 +492,7 @@ def contract_checks(rows, web, api, schema):
     origin = (client, *BINDING)
     handler = (service, "service.py", (4, 9))
 
-    def links(stamp, data):
+    def links(stamp, data, *, hidden=None, current=heads):
         contract = (
             (client, web.stamp),
             (service, stamp),
@@ -466,8 +502,12 @@ def contract_checks(rows, web, api, schema):
             digest,
             data,
         )
-        view = graph.View(indexes, heads, lambda *_: True, contract=contract)
-        return [e for e in view.edges if e.kind == "service_contract"]
+
+        def allowed(p, path):
+            return (p, path) != hidden
+
+        view = graph.View(indexes, current, allowed, contract=contract if data else None)
+        return [e for e in view.edges if e.target and e.target[0] != e.use[0]]
 
     try:
         rejected = not links(api.stamp, schema + b" ")
@@ -479,6 +519,15 @@ def contract_checks(rows, web, api, schema):
         linked=links(api.stamp, schema)
         == [graph.Edge(origin, origin, handler, "service_contract")],
         schema=rejected,
+        isolated=not links(api.stamp, None),
+        revoked=all(
+            not links(api.stamp, schema, hidden=site)
+            for site in ((client, "openapi.json"), origin[:2], handler[:2])
+        ),
+        stale=all(
+            not links(api.stamp, schema, current=heads | {p: replace(head, dependencies="new")})
+            for p, head in heads.items()
+        ),
         build=not links(replace(api.stamp, config="other"), schema),
     )
 
@@ -533,11 +582,20 @@ def references(rows, files, read):
             stamp = graph.Stamp(path, "matrix", "lock")
             companion = excerpts.companion(path, stamp, hashes, read)
             current = graph.View({PROJECT: companion}, {PROJECT: stamp}, lambda *_: True)
+        elif key == "a.sh":
+            stamp = graph.Stamp(path, "syntax", "lock")
+            source = read({path: (matrix / path).read_bytes()})
+            shell = graph.load(stamp, source, parse, artifact=None)
+            current = graph.View({PROJECT: shell}, {PROJECT: stamp}, lambda *_: True)
         else:
             current = views[key]
+        # Dynamic-only probes must also have zero exact references.
+        if not any(gold.values()):
+            rows[f"fyrr/{key}/call"] = calls(current, path, gold, {})
+            continue
         rows[f"fyrr/{key}/call"] = calls(current, path, gold)
         covered = current.coverage[PROJECT, path].semantic_coverage
-        resolved = calls(current, path, gold, USES[key])
+        resolved = calls(current, path, gold, USES.get(key, {}))
         resolved["metrics"]["coverage"] = covered
         if covered != (sum(bool(t) for t in gold.values()), len(gold)):
             resolved["status"] = "failed"
