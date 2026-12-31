@@ -592,6 +592,83 @@ def go_implementation(view):
     )
 
 
+WEB_CALLERS = {
+    "a.ts": ((218, 223), (312, 317)),
+    "a.tsx": ((49, 53),),
+    "a.jsx": ((49, 54),),
+    "a.js": ((49, 53),),
+}
+
+
+def web_imports(rows, web, sources, read, parse):
+    matrix = SCIP / "matrix"
+    pins = json.loads((matrix / "ts-rebound.json").read_bytes())
+    raw = (matrix / "ts-rebound.scip").read_bytes()
+    stamp = graph.Stamp("ts-rebound", "debug", "lock")
+    edited = sources["public.ts"].replace(b"./generated", b"./rebound")
+    fetched = read(sources | {"public.ts": edited})
+    index = graph.load(stamp, fetched, parse, artifact=(stamp, pins, pins["ts-rebound.scip"], raw))
+    rebound = graph.View({PROJECT: index}, {PROJECT: stamp}, lambda _, path: path in fetched)
+    mutable = "scip-typescript npm client 1.0.0 `rebound.js`/retry()."
+
+    for key, owners in WEB_CALLERS.items():
+        path, calls = CALLS[key]
+        file = PROJECT, path
+        local = {(*file, span) for span, target in USES[key].items() if target != BINDING}
+        expected: list[tuple[bool, object, str | None]] = []
+        observed = []
+        for view, target, symbol in (
+            (web, BINDING, "scip-typescript npm client 1.0.0 `generated.ts`/retry()."),
+            (rebound, ("rebound.js", (16, 21)), mutable),
+        ):
+            changed = view is rebound
+            destination = PROJECT, *target
+            for span in ((9, 14), (18, 22)):
+                export = graph.Edge(None, (PROJECT, "public.ts", span), destination, "reference")
+                expected.append((changed, export, symbol))
+            for span, origin in USES[key].items():
+                if origin == BINDING:
+                    # Only the function value inside start has an enclosing caller.
+                    owner = (*file, owners[-1]) if span == (416, 421) else None
+                    ref = graph.Edge(owner, (*file, span), destination, "reference")
+                    expected.append((changed, ref, symbol))
+            direct = iter(owners)
+            for span, binding in sorted(calls.items()):
+                caller = (*file, next(direct) if binding else owners[-1])
+                confirmed = binding is not None and not changed
+                kind = "confirmed_call" if confirmed else "possible_invocation"
+                edge = graph.Edge(caller, (*file, span), destination if confirmed else None, kind)
+                expected.append((changed, edge, symbol if confirmed else None))
+
+            for edge in view.edges:
+                if edge.use[1] not in (path, "public.ts"):
+                    continue
+                # Local type and parameter references belong to the resolved row.
+                if (
+                    edge.use in local
+                    and edge.kind == "reference"
+                    and edge.target
+                    and edge.target[:2] == file
+                ):
+                    continue
+                definition = view.definitions.get(edge.target)
+                observed.append((changed, edge, definition.symbol if definition else None))
+        row = check(
+            2238,
+            "Miss a re-export, retain an obsolete binding or confirm a mutable call or callback",
+            expected,
+            observed,
+        )
+        # A missing occurrence would also leave the call uncertain. Require the
+        # new static binding separately, without giving it a confirmed call.
+        _, occurrences = index.documents.get(path, (None, []))
+        sites = {span for span, target in calls.items() if target}
+        bound = {o.span for o in occurrences if not o.definition and o.symbol == mutable}
+        if not sites <= bound:
+            row["status"] = "failed"
+        rows[f"fyrr/{key}/import"] = row
+
+
 def walks(rows, original, changed, python, web, go):
     def call(path, caller, use, target):
         owner = (PROJECT, path, caller) if caller else None
@@ -615,12 +692,7 @@ def walks(rows, original, changed, python, web, go):
         call("rebound.py", None, (435, 439), ("rebound.py", (366, 370))),
         call("rebound.py", None, (693, 699), retry.target[1:]),
     ]
-    client = [
-        *labelled("a.ts", (218, 223), (312, 317)),
-        *labelled("a.tsx", (49, 53)),
-        *labelled("a.jsx", (49, 54)),
-        *labelled("a.js", (49, 53)),
-    ]
+    client = [e for key, owners in WEB_CALLERS.items() for e in labelled(key, *owners)]
     go_calls = labelled("a.go", (116, 122), (169, 172), (391, 399))
     rows["fyrr/a.go/implement"] = go_implementation(go)
     builds = [
@@ -788,7 +860,8 @@ def references(rows, files, read):
     rust_dispatch(rows, read, parse)
     rust, index, manifest, _ = build("a", (".rs",))
     python, api, _, _ = build("py", (".py",))
-    web, client, _, _ = build("ts", (".ts", ".tsx", ".js", ".jsx"))
+    web, client, _, sources = build("ts", (".ts", ".tsx", ".js", ".jsx"))
+    web_imports(rows, web, sources, read, parse)
     schema = read({"openapi.json": (matrix / "openapi.json").read_bytes()})
     contract_checks(rows, client, api, schema["openapi.json"])
     views = {"a.rs": rust, "a.py": python, "a.ts": web, "a.tsx": web, "a.js": web, "a.jsx": web}
