@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 733 | 0 | 2,358 | 357 | 2 |
-| With held-out files | 742 | 0 | 2,349 | 357 | 2 |
+| Offline | 735 | 0 | 2,356 | 357 | 2 |
+| With held-out files | 744 | 0 | 2,347 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -43,8 +43,8 @@ HTTP errors by status.
 
 ## Frozen inputs and integrations
 
-- [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52934416563)
-  from merge group `e4cde7b51`, reused at `b0603b4fd` on main.
+- [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52990629447)
+  from merge group `8162902cd` on main.
   Full and reader-only 0.2.1, extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
   Each main deployment uses a full writer with background
   maintenance disabled, two synthetic readers and a trusted administrator.
@@ -142,6 +142,10 @@ three windows have no structural labels. Null means unmeasured.
   the two type references from `Client` through `Alias` to `Worker` and
   the promoted call to `Worker.Retry`. Dispatch through `Runner` stays
   uncertain. The `implement` row remains untested.
+  The Python `inherit` and `override` rows check each base reference,
+  the receiver and the selected method value in `methods()`. Both require
+  `svc.run(order)` to remain uncertain despite its static `Service.run`
+  symbol. These rows cover single inheritance in this fixture.
   SCIP fixtures also cover module and parameter references. In JavaScript
   and JSX, `scip-typescript` 0.6.2 resolves the import and call of `send` to
   `retry` in `generated.ts`. The callback `f()` stays uncertain. Both readers
@@ -167,7 +171,7 @@ three windows have no structural labels. Null means unmeasured.
   | `a.cpp` | `orders.cpp` | 2/5 | 1 | 3/3 | 3/3 |
   | `a.go` | `client.go` | 3/4 | 6 | 9/9 | 9/9 |
   | `a.rs` | `src/lib.rs` | 3/4 | 9 | 12/12 | 12/12 |
-  | `a.py` | `service.py` | 1/3 | 6 | 7/7 | 7/7 |
+  | `a.py` | `service.py` | 1/3 | 14 | 15/15 | 15/15 |
   | `a.ts` | `app.ts` | 2/5 | 8 | 10/10 | 10/10 |
   | `a.tsx` | `form.tsx` | 1/2 | 1 | 2/2 | 2/2 |
   | `a.js` | `worker.js` | 1/2 | 1 | 2/2 | 2/2 |
