@@ -74,9 +74,13 @@ mise exec go@1.27.3 -- go run ../emit.go "$module" | diff - client.types
   the function pointer call keep unknown targets.
 - In [Go](fixtures/matrix/client.go), the [exporter](fixtures/emit.go)
   uses the standard library parser, AST and `go/types` to emit byte offsets,
-  names, full function identities and roles in source order. The two
+  names, function and type identities and roles in source order. The two
   package calls resolve. Assigning `retry` to `fn` is a reference.
-  `runner.Retry` identifies an interface method and leaves the target unknown.
+  `Client` embeds `Alias`, a local alias of `Worker`. The selection path
+  from `go/types` marks `Client{}.Retry` as promoted. The loader checks
+  both type references and the concrete receiver of `Worker.Retry`.
+  The same name on `runner.Retry` identifies an interface method and
+  leaves the target unknown. This single-package example has no imports.
 
 The [loader](excerpts.py) accepts only these fixtures. It checks the build
 stamp and pinned hashes, including `meter.h` and `go.mod`, before matching
