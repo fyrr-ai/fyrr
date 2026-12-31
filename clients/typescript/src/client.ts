@@ -422,7 +422,17 @@ export function* upsertBatches(
       if (condition == null) throw new TypeError("an upsert condition cannot be null or undefined");
     }
     const rowBytes = Buffer.byteLength(JSON.stringify(row, serialize));
-    if (rowBytes > 1024 * 1024) throw new RangeError("upsert row exceeds 1 MiB");
+    if (rowBytes > 1024 * 1024) {
+      let counted = rowBytes;
+      for (const section of Array.isArray(row.sections) ? row.sections : []) {
+        const text = section?.text;
+        if (typeof text !== "string" || !text || text.includes("\0") || Buffer.byteLength(text) > 16 * 1024) {
+          throw new RangeError("section text must be 1 byte to 16 KiB without NUL");
+        }
+        counted -= Buffer.byteLength(JSON.stringify(text)) - 2; // Both JSON quotes count toward the row limit.
+      }
+      if (counted > 1024 * 1024) throw new RangeError("upsert row exceeds 1 MiB excluding section text");
+    }
 
     // Count the compact JSON delimiters once, without re-encoding earlier rows.
     let single = '{"upserts":[]}'.length + rowBytes;

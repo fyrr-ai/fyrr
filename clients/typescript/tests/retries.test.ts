@@ -217,6 +217,51 @@ test("upsertBatches bounds the body sent by write", async () => {
   }
 });
 
+test("upsertBatches streams whole sectioned documents", async () => {
+  const document = (kind: string, text: string, count: number) => ({
+    id: kind,
+    sections: Array.from({ length: count }, (_, index) => ({ text, location: { kind, index } })),
+  });
+  const code = document("code", 'print("č")\n'.repeat(1024), 100);
+  const guide = document("page", "ř".repeat(8192), 512);
+  const conditions = { page: { field: "name", op: "eq", value: "á" } } as const;
+  const fake = script(ok(), ok(), ok());
+  const writer = client(fake);
+  await writer.write("ns", { upserts: [guide], conditions });
+  const limit = Buffer.byteLength(fake.seen[0]!.body!);
+  assert.ok(limit > 8 * 1024 ** 2);
+  for (const request of upsertBatches([code, guide], { maxBytes: limit, conditions })) {
+    await writer.write("ns", request);
+  }
+  assert.deepEqual(JSON.parse(fake.seen[1]!.body!), { upserts: [code] });
+  assert.equal(fake.seen[2]!.body, fake.seen[0]!.body);
+
+  function* rows() {
+    yield code;
+    assert.ok(received);
+    yield guide;
+  }
+
+  let received = false;
+  const batches = upsertBatches(rows(), { maxRows: 1 });
+  assert.deepEqual(batches.next().value, { upserts: [code] });
+  received = true;
+  assert.throws(() => batches.next(), /maxBytes/);
+  assert.throws(() => upsertBatches([guide], { maxBytes: limit - 1, conditions }).next(), /maxBytes/);
+
+  const location = { kind: "page", label: 'č"' };
+  const section = { text: "", location, readers: ["usr:a"], vector: [1] };
+  const row = { id: "x", data: "", readers: ["usr:a"], sections: [section] };
+  row.data = "x".repeat(1024 ** 2 - Buffer.byteLength(JSON.stringify(row)));
+  section.text = '茶📦"\\\n';
+  assert.deepEqual([...upsertBatches([row])], [{ upserts: [row] }]);
+  location.label += "!";
+  assert.throws(() => upsertBatches([row]).next(), /1 MiB/);
+
+  code.sections.at(-1)!.text = "ř".repeat(8192) + "!";
+  assert.throws(() => upsertBatches([code]).next(), /16 KiB/);
+});
+
 /** The cases that the Python client tests too: `clients/retry-cases.json`. */
 const shared = JSON.parse(readFileSync(new URL("../../retry-cases.json", import.meta.url), "utf8")) as {
   conditions: Record<string, WriteRequest["conditions"] | null>;

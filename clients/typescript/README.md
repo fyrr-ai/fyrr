@@ -212,7 +212,19 @@ because the stored version is newer.
   that belong together in one `write`.
 - **Pass rows that are ready.** A batch waits until it is full or the rows end, so a live
   stream can hold a row back.
-- **`RangeError`** means that a row is over 1 MiB, or does not fit into `maxBytes` alone.
+- **Keep each document in one row.** The helper counts up to 1 MiB of UTF-8 JSON
+  per row, treating each `sections[].text` as `""`. Both quotes, separators, locations,
+  readers and vectors count. Each section can have up to 16 KiB of decoded UTF-8 text.
+- **Use the [existing schema](../../docs/http-write.md#sections-needs-v030)** if any
+  row exceeds 1 MiB including text and the namespace already exists. Omit `settings`
+  (even unchanged), `delete_where` and `patch_where`. Even a small row in that request
+  must use only existing attributes.
+- **The full request must fit `maxBytes`.** The helper raises `RangeError` if a row
+  exceeds the row limit or cannot fit with its condition and the JSON wrapper.
+  Raise `maxBytes` for bodies over 8 MiB. The writer separately limits the decoded
+  text of one document to [`writer.document_max_bytes`](../../docs/reader-writer.md#document-size)
+  (8 MiB by default). Writers that count the whole row toward 1 MiB reject larger
+  rows with `413 row_too_large`.
 
 ## See your write at once
 

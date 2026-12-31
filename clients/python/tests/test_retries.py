@@ -273,6 +273,58 @@ def test_upsert_batches_bound_the_body_sent_by_write() -> None:
             list(upsert_batches([], max_rows=count, max_bytes=size))
 
 
+def test_upsert_batches_stream_whole_sectioned_documents() -> None:
+    def document(kind: str, text: str, count: int) -> WriteRow:
+        return {
+            "id": kind,
+            "sections": [
+                {"text": text, "location": {"kind": kind, "index": i}} for i in range(count)
+            ],
+        }
+
+    code = document("code", 'print("č")\n' * 1024, 100)
+    guide = document("page", "ř" * 8192, 512)
+    conditions: dict[str, WriteCondition] = {"page": {"field": "name", "op": "eq", "value": "á"}}
+    expected: WriteRequest = {"upserts": [guide], "conditions": conditions}
+    script = Script(ok(), ok(), ok())
+    with client(script) as writer:
+        writer.write("ns", expected)
+        limit = len(script.requests[0].content)
+        assert limit > 8 * 1024**2
+        for request in upsert_batches([code, guide], max_bytes=limit, conditions=conditions):
+            writer.write("ns", request)
+    assert json.loads(script.requests[1].content) == {"upserts": [code]}
+    assert script.requests[2].content == script.requests[0].content
+
+    def rows() -> Iterator[WriteRow]:
+        yield code
+        assert received
+        yield guide
+
+    received = False
+    batches = upsert_batches(rows(), max_rows=1)
+    assert next(batches) == {"upserts": [code]}
+    received = True
+    with pytest.raises(ValueError, match="max_bytes"):
+        next(batches)
+    with pytest.raises(ValueError, match="max_bytes"):
+        next(upsert_batches([guide], max_bytes=limit - 1, conditions=conditions))
+
+    location = {"kind": "page", "label": 'č"'}
+    section = {"text": "", "location": location, "readers": ["usr:a"], "vector": [1]}
+    row: WriteRow = {"id": "x", "data": "", "readers": ["usr:a"], "sections": [section]}
+    row["data"] = "x" * (1024**2 - len(httpx.Request("POST", WRITER, json=row).content))
+    section["text"] = '茶📦"\\\n'
+    assert list(upsert_batches([row])) == [{"upserts": [row]}]
+    location["label"] += "!"
+    with pytest.raises(ValueError, match="1 MiB"):
+        next(upsert_batches([row]))
+
+    code["sections"][-1]["text"] = "ř" * 8192 + "!"
+    with pytest.raises(ValueError, match="16 KiB"):
+        next(upsert_batches([code]))
+
+
 def test_a_write_is_retried_as_the_shared_cases_say(slept: list[float]) -> None:
     """The cases that the TypeScript client tests too: `clients/retry-cases.json`."""
     shared = json.loads((Path(__file__).parents[2] / "retry-cases.json").read_text())
