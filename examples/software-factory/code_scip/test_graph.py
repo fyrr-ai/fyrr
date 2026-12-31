@@ -526,6 +526,24 @@ def test_excerpt_visibility(path, coverage):
         )
         assert len({e.target for e in current.edges if e.target}) == coverage[0]
 
+    if path == "orders.cpp":
+        child = site(current, "c:@S@Child@F@retry#I#")
+        base = site(current, "c:@S@Service@F@retry#I#")
+        (override,) = (
+            o for o in current.definitions.values() if isinstance(o, excerpts.CppOverride)
+        )
+        assert override == current.definitions[child] and child[2] == (113, 118)
+        assert override.base == base[2] == (32, 37)
+        assert not current.walk(child, references=True)
+        assert not current.walk(base, incoming=True, references=True)
+        assert [e.use[2] for e in current.edges if e.target is None] == [
+            (311, 316),
+            (327, 332),
+            (402, 407),
+        ]
+        missing = view(load(A, {path: (MATRIX / path).read_bytes()}, parse))
+        assert not missing.definitions and missing.coverage[APP, path].compiler == "missing"
+
     if path == "client.go":
         # A second definition remains ambiguous even if the other file is hidden.
         method = site(current, "(example.org/client.Worker).Retry")
@@ -657,8 +675,28 @@ def test_untrusted_excerpts():
                 ]
             )
         elif name == "orders.cpp":
+            with pytest.raises(ValueError):
+                load_excerpt(name, A, sources, (A, hashes | {artifact: "wrong"}, *build[2:]))
+            for changed in (
+                sources[name].replace(b": Service", b": Client "),
+                sources[name].replace(b"int) override", b"int) final   "),
+                sources[name].replace(b"retry(int) override", b"retry(double) override"),
+            ):
+                pins = hashes | {name: digest(changed)}
+                with pytest.raises(ValueError):
+                    load_excerpt(name, A, {name: changed}, (A, pins, *build[2:]))
             invalid.extend(
                 [
+                    data.replace(data.splitlines(keepends=True)[2], b""),
+                    data.replace(b" [Overrides @2:16]", b""),
+                    data.replace(b"attribute(override)", b"attribute(final)"),
+                    data.replace(b"Overrides @2:16", b"Overrides @2:16] [Overrides @3:16"),
+                    data.replace(b"Overrides @2:16", b"Overrides @3:16"),
+                    data.replace(b"Overrides @2:16", b"Overrides @9:15"),
+                    data.replace(b"Overrides @2:16", b"Overrides @1:33"),
+                    data.replace(b"retry:6:8", b"retry:6:9"),
+                    data.replace(b"Child:5:8", b"Client:8:8"),
+                    data.replace(b"Child@F@retry#I#", b"Child@F@retry#d#"),
                     data.replace(b"c++-static-method", b"c++-unknown"),
                     data.replace(b"ref call dyn", b"ref call"),
                     # Distinct definition spans with the same name and USR.
