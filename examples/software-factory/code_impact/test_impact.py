@@ -174,12 +174,22 @@ def test_reports() -> None:
         assert result["gaps"] == ([] if current else ["stale_coverage", "unknown_coverage"])
         build.links.pop()
     build.links.append(Link("coverage", TEST, "rev", "job"))
-    build.indexes[BRIDGE].syntax["bridge.rs"].calls[28, 33] = False
+    bridge = build.indexes[BRIDGE].syntax["bridge.rs"]
+    assert bridge is not None
+    bridge.calls[28, 33] = False
     unresolved = build.run()
     assert unresolved["gaps"] == ["unresolved_calls"]
     assert ["service.rs", "bridge.rs"] not in paths(unresolved)
     build.denied.add(BRIDGE)
     assert len(build.run()["pre_edit"]) == 1
+
+    # This caller retains records even for projects outside the reader's grants.
+    build = Build()
+    shop = ("shop", "main")
+    build.indexes[shop].syntax.clear()
+    assert "incomplete_index" in build.run()["gaps"]
+    build.denied.add(shop)
+    assert "incomplete_index" not in build.run()["gaps"]
 
 
 def test_limits() -> None:

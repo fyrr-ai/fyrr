@@ -15,6 +15,7 @@ from uuid import uuid4
 import pytest
 
 from fyrr_client import Client
+from fyrr_client.models import FetchOutput, FetchRequest
 
 from .conftest import ROOT, WRITE_TIMEOUT, Deployment
 from .test_factory_refs import context
@@ -178,9 +179,28 @@ def test_impact(
         )
         approvals = iter([job, None])
         assert json.loads(runner.tests_for(client, request, lambda *_: next(approvals))) == denied
+        with (
+            Client(deployment.reader_url, api_key=deployment.read_key) as retrying,
+            pytest.raises(ValueError, match="max_retries=0"),
+        ):
+            select(retrying)
+
+        fetch = client.fetch
+
+        def stale_page(name: str, lookup: FetchRequest) -> FetchOutput:
+            page = fetch(name, lookup)
+            page["metadata"]["stale_version"] = True
+            return page
+
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "fetch", stale_page)
+            assert select(client) == denied
 
         # Same bytes, changed dependency pin. Syntax alone cannot select the alias.
         original = job
+        empty = replace(build.stamp, revision="")
+        job = replace(original, heads={**original.heads, fixture.BRIDGE: empty})
+        assert select(client) == denied
         heads = dict(job.heads)
         heads[fixture.BRIDGE] = replace(build.stamp, dependencies="new")
         job = replace(job, heads=heads)
@@ -199,7 +219,28 @@ def test_impact(
         (current,) = measured["tests"][ci.MODULE]
         assert current["coverage"] == "measured_coverage" and not measured["gaps"]
         assert (current["source_revision"], current["build_id"]) == (ci.REVISION, ci.BUILD)
-        job = replace(job, change={fixture.HELPER[:2]})
+
+        # A measured app path cannot account for another visible but unindexed caller.
+        app_job = job
+        job = replace(
+            job,
+            tests={**job.tests, shop.caller: "suite_shop"},
+            links={fixture.HELPER: [hit, hit._replace(site=shop.caller)]},
+        )
+        both = select(client)
+        assert not both["gaps"] and set(both["tests"]) == {ci.MODULE, "suite_shop"}
+        (shop_proof,) = both["tests"]["suite_shop"]
+        assert shop_proof["coverage"] == "measured_coverage"
+        indexes = dict(job.indexes)
+        index = indexes.pop(shop.use[0])
+        for missing in (
+            indexes,
+            {**indexes, shop.use[0]: replace(index, syntax={}, documents={})},
+            {**indexes, shop.use[0]: replace(index, syntax={"shop.rs": None})},
+        ):
+            job = replace(job, indexes=missing)
+            assert select(client) == dict(measured, gaps=["incomplete_index", "unknown_coverage"])
+        job = replace(app_job, change={fixture.HELPER[:2]})
         partial = select(client)
         assert list(partial["tests"]) == [ci.MODULE]
         assert [p["coverage"] for p in partial["tests"][ci.MODULE]] == [

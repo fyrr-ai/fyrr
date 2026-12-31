@@ -34,6 +34,8 @@ def tests_for(
     budget_bytes: int = 6144,
 ) -> bytes:
     """The runner binds the client and assignment. Only the request comes from the agent."""
+    if client._max_retries:
+        raise ValueError("use a dedicated Client with max_retries=0")
     if type(budget_bytes) is not int or budget_bytes < 256:
         raise ValueError("reserve 256 bytes for gaps")
     try:

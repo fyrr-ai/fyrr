@@ -41,9 +41,12 @@ Keep the inputs and credentials outside the sandbox.
 
 Use a closed namespace with one to five distinct write API roots, one
 record each. Map each (project, path) to its root ID and indexed bytes.
-A single strong `fetch` checks the same publication for every hop. A missing
-grant removes the path. Changed bytes require a fresh index. Use a dedicated
-client with `max_retries=0` for one HTTP attempt per approved lookup.
+Use a dedicated client with `max_retries=0`. One strong `fetch` checks the
+same publication for every hop. All visible records must fit on one page
+(up to 64 KiB of content in total). A partial page returns `unavailable`.
+A missing grant removes the path. Changed bytes require a fresh index.
+If a visible file lacks an index, the reply keeps the other paths and
+reports `incomplete_index` and `unknown_coverage`.
 
 The JSON reply groups complete evidence paths by test target. Read the
 coverage on **each** path. A file can have one measured definition and
