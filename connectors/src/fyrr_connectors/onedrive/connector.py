@@ -118,6 +118,38 @@ def _drive_root(api, scope: Scope) -> tuple[str, int | None]:
     return root, _child_count(info["folder"])
 
 
+def delta_items(api, scope: Scope) -> dict[str, dict]:
+    """The last state of each live file in one complete library enumeration."""
+    files: dict[str, dict] = {}
+    path = f"/v1.0/drives/{scope.drive_id}/root/delta"
+    for item in pages(
+        api,
+        path,
+        params=_FIELDS,
+        entry_limit_error=ValueError("document_limit"),
+    ):
+        identity = item.get("id")
+        if "error" in item or not isinstance(identity, str) or not re.fullmatch(GRAPH_ID, identity):
+            raise ValueError("onedrive_item_invalid")
+        # A move, replacement or deletion can repeat an ID across pages.
+        files.pop(identity, None)
+        if any(isinstance(item.get(k), dict) for k in ("deleted", "remoteItem", "package")):
+            continue
+        if isinstance(item.get("folder"), dict) and item.get("file") is None:
+            continue
+        parent = item.get("parentReference")
+        if (
+            not isinstance(item.get("file"), dict)
+            or not isinstance(parent, dict)
+            or not isinstance(folder := parent.get("id"), str)
+            or not re.fullmatch(GRAPH_ID, folder)
+            or _identity(item, scope, folder) != identity
+        ):
+            raise ValueError("onedrive_item_invalid")
+        files[identity] = item
+    return files
+
+
 def _file(item, scope: Scope, identity: str) -> _File | None:
     name = item.get("name")
     if (
@@ -531,12 +563,19 @@ class GraphFiles(
             for identity, folder in parents.items():
                 self._parents.setdefault(folder, set()).add(identity)
 
-    def _folder_files(self, api, scope: Scope, site: str | None = None) -> Iterator[File]:
+    def _folder_files(
+        self, api, scope: Scope, site: str | None = None, *, items: dict[str, dict] | None = None
+    ) -> Iterator[File]:
         base = f"/v1.0/drives/{scope.drive_id}/items"
         limit = min(_http.MAX_RESPONSE, self.context.limits.document_max_bytes)
         prefix = f"sharepoint:{site}:file" if site else "onedrive"
         kind = "sharepoint-file" if site else "onedrive-file"
-        for item, identity in self._walk_files(api, base, scope):
+        walk = (
+            self._walk_files(api, base, scope)
+            if items is None
+            else ((item, key) for key, item in items.items())
+        )
+        for item, identity in walk:
             root = f"{prefix}:{scope.drive_id}:{identity}"
             try:
                 file = _file(item, scope, identity)
