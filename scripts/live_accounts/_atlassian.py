@@ -3,8 +3,7 @@
 import time
 
 
-def sign_in(session, credentials, role):
-    """Return a caller of the Cloud gateway acting as one service account."""
+def exchange(session, credentials, role):
     session.trust_env = False
     response = session.post(
         "https://auth.atlassian.com/oauth/token",
@@ -18,7 +17,12 @@ def sign_in(session, credentials, role):
     )
     if response.status_code != 200:
         raise PermissionError("Atlassian token exchange failed")
-    token = response.json()["access_token"]
+    return response
+
+
+def sign_in(session, credentials, role):
+    """Return a caller of the Cloud gateway acting as one service account."""
+    token = exchange(session, credentials, role).json()["access_token"]
 
     def call(method, path, *, status=200, **options):
         response = session.request(
