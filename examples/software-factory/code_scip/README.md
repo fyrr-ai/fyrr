@@ -127,8 +127,15 @@ mise exec go@1.27.3 -- go run ../emit.go "$module" | diff - client.types
   resolves to the definition. Taking its address is a reference. The call
   through `fn_ptr` stays uncertain.
 - In [C++](fixtures/matrix/orders.cpp), distinct USRs identify the static
-  `int` and `double` overloads through a type alias. Both virtual calls and
-  the function pointer call keep unknown targets.
+  `int` and `double` overloads through a type alias. Clang reports
+  `[Overrides @2:16]` on `Child::retry(int)`. In a current, readable view,
+  this definition is a `CppOverride`. Its `base` is the byte span of
+  `Service::retry(int)` in the same file. Look up that span in
+  `View.definitions` with the same project and path to verify the base USR.
+  The loader checks the three structs, method signatures and declaration
+  positions in this fixture only. The override adds no call or reference.
+  Both virtual calls and the function pointer call keep unknown targets.
+  Taking the address of `Client::retry(double)` remains a reference.
 - In [Go](fixtures/matrix/client.go), the [exporter](fixtures/emit.go)
   uses the standard library parser, AST and `go/types` to emit byte offsets,
   names, function and type identities and roles in source order. The two
