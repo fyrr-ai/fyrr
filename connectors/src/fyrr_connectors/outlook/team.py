@@ -35,7 +35,7 @@ def _counted_pages(api, path: str, params: dict, invalid: ValueError) -> Iterato
 
     # Count the whole collection before filtering out drafts or non-users.
     total = 0
-    limit = ValueError("document_limit") if path.endswith("/messages") else None
+    limit = ValueError("document_limit") if path.endswith(("/messages", "/calendarView")) else None
     for item in pages(api, path, params=params, get_page=get_page, entry_limit_error=limit):
         total += 1
         yield item
@@ -64,9 +64,10 @@ def _members(api, group: str) -> dict[str, str]:
         ):
             raise invalid
         upn = member.get("userPrincipalName")
+        user_type = member.get("userType")
         if (
             member.get("accountEnabled") is False
-            or member.get("userType", "Member") == "Guest"
+            or user_type == "Guest"
             or (isinstance(upn, str) and "#ext#" in upn.lower())
         ):
             continue
@@ -75,7 +76,7 @@ def _members(api, group: str) -> dict[str, str]:
             raise invalid
         # A limited directory response can contain just an ID. Withhold
         # access, but keep the copies until a complete read proves departure.
-        if member.get("accountEnabled") is None or member.get("userType", "Member") != "Member":
+        if member.get("accountEnabled") is None or user_type != "Member":
             accounts[uid.lower()] = ""
             continue
         email = member.get("mail") or upn

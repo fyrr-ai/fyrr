@@ -391,7 +391,7 @@ def outlook_calendar() -> dict[str, Any]:
     return _cloud_info(
         "outlook-calendar",
         "OutlookCalendar",
-        "Events in one Outlook calendar within a fixed UTC window",
+        "Events in one Outlook calendar or the default calendars of an Entra group",
         fixed_first=True,
     ) | {"min_sdk_version": "0.1.4"}
 

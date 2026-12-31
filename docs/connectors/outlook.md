@@ -73,8 +73,9 @@ the same message. Team mail has **not been checked against a live Microsoft
 365 tenant**.
 
 1. Create an Entra group for people who opt in. Add each person directly.
-   Copy the group's object ID. fyrr skips nested groups, guests, devices,
-   service principals and users whose account is disabled or lacks an enabled status.
+   Copy the group's object ID. Graph must report `accountEnabled = true` and
+   `userType = "Member"`. fyrr skips nested groups, guests, devices, service
+   principals and disabled accounts.
 2. [Register an app](README.md#microsoft-365-app-registration-needs-v030).
    Get admin consent for the application permissions `Mail.Read`,
    [`GroupMember.Read.All`](https://learn.microsoft.com/en-us/graph/api/group-list-members?view=graph-rest-1.0)
@@ -110,8 +111,10 @@ to resolve each owner's folder separately. A literal folder ID belongs to one ma
 starting with the first import. A permissions sync and commit withdraw access
 when a person leaves or is disabled, or a message leaves the window or folder.
 Reconcile and commit remove the copies. Two complete group lists must agree.
-A failed group read preserves the published data and rights. A failed mailbox
-listing preserves that mailbox's copies but withholds its grants.
+A failed group read preserves the published data and rights. If Graph cannot confirm
+the account status or user type, or the mailbox cannot be read, the permissions
+sync and commit hide that owner's copies without deleting them. Once Graph
+confirms membership again, sync both permissions and members and commit to restore access.
 
 Allow up to 1,000 group entries and 100,000 message IDs across the team.
 If a single mailbox exceeds 100,000 IDs, [`unread_parts`](../cli.md#sync-sources)

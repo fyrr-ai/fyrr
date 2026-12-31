@@ -712,6 +712,8 @@ Under `sources`, look up the source ID from your configuration.
   last completed content read. `reconcile_unread_parts` gives the counts from
   the last reconciliation. The `source_reads` rows show `unread_parts` for
   permissions and members. Reading every part clears only that kind's count.
+  For [Outlook team calendars](connectors/outlook-calendar.md#team-calendars-needs-v030),
+  `unreadable` counts owners whose calendar or directory details could not be read.
 - For a [Slack source](connectors/slack.md#the-first-sync) above 64 channels,
   `unread_channels` counts channels whose first read has yet to finish, as of the
   last saved batch (needs v0.3.0).
