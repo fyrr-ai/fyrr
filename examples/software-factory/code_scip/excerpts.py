@@ -446,8 +446,7 @@ def load_excerpt(path, stamp, sources, build):
     require(stamp.revision and stamp.config and stamp.dependencies)
     producer, artifact, dependencies = EXCERPTS[path]
     require(0 < len(data) <= LIMIT and sha256(data).hexdigest() == digest)
-    if path in {"client.go", "orders.cpp"}:
-        require(digest == hashes.get(artifact))
+    require(digest == hashes.get(artifact))
     require(set(sources) == {path, *dependencies} and sum(map(len, sources.values())) <= LIMIT)
     for name, source in sources.items():
         require(source and sha256(source).hexdigest() == hashes.get(name))
