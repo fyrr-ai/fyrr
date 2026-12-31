@@ -74,6 +74,11 @@ def test_reader(rows):
         assert rows[f"fyrr/{path}/freshness"]["status"] == freshness, path
         for arm in ("native", "Loom"):
             assert rows[f"{arm}/{path}/freshness"]["status"] == "untested"
+        if row["language"] == "C++":
+            for arm in ("native", "Loom", "fyrr"):
+                cpp_status = "passed" if (arm, path) == ("fyrr", "a.cpp") else "untested"
+                for kind in ("inherit", "override"):
+                    assert rows[f"{arm}/{path}/{kind}"]["status"] == cpp_status
         for capability, paths in (
             ("syntax", original | added),
             ("resolved", resolved),
@@ -388,6 +393,48 @@ def test_release_controls(rows, monkeypatch, tmp_path):
 
     monkeypatch.setattr(matrix.graph, "load", load)
     view_init = matrix.graph.View.__init__
+
+    def damage_cpp(view, indexes, heads, allowed, **kwargs):
+        view_init(view, indexes, heads, allowed, **kwargs)
+        file = matrix.PROJECT, "orders.cpp"
+        if file not in view.coverage:
+            return
+        site = *file, span
+        if isinstance(cpp_fault, dict):
+            view.definitions[site] = replace(view.definitions[site], **cpp_fault)
+        elif cpp_fault == "missing":
+            del view.definitions[site]
+        elif cpp_fault == "extra":
+            view.definitions[*file, (169, 174)] = view.definitions[site]
+        else:
+            edge = next(e for e in view.edges if e.use == site)
+            view.edges.append(replace(edge, kind="confirmed_call", target=(*file, (113, 118))))
+
+    monkeypatch.setattr(matrix.graph.View, "__init__", damage_cpp)
+    for span, cpp_fault, affected in (
+        ((88, 93), {"mention": (95, 102)}, "inherit"),
+        ((7, 14), {"symbol": "c:@S@Client"}, "inherit"),
+        ((88, 93), "missing", "inherit"),
+        ((88, 93), "extra", "inherit"),
+        ((113, 118), {"base": (61, 66)}, "override"),
+        ((113, 118), {"base": (169, 174)}, "override"),
+        ((113, 118), "missing", "override"),
+        ((113, 118), "extra", "override"),
+        ((311, 316), "bind", "both"),
+        ((327, 332), "bind", "both"),
+        ((402, 407), "bind", "both"),
+    ):
+        changed = rows | matrix.task_rows()
+        matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+        for kind in ("inherit", "override"):
+            key = f"fyrr/a.cpp/{kind}"
+            if affected in (kind, "both"):
+                assert changed[key]["status"] == "failed", (key, span, cpp_fault)
+                assert matrix.release(clean | {key: changed[key]}) == "blocked"
+            else:
+                assert changed[key] == rows[key]
+        if affected != "both":
+            assert changed["fyrr/a.cpp/resolved"] == rows["fyrr/a.cpp/resolved"]
 
     def damage_dispatch(view, indexes, heads, allowed, **kwargs):
         project = matrix.PROJECT
