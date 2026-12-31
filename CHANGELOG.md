@@ -33,7 +33,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The writer can index local files on Apple silicon Macs. See [worker limits on macOS](docs/security.md#worker-limits-on-apple-silicon-needs-v030) (needs v0.3.0).
 - The [offline setup](docs/network.md#run-offline) indexes and searches local notes with preloaded images and a model file.
 - The [context matrix](examples/software-factory/parity/MATRIX.md) checks calls and function references in C, C++, Go, JavaScript and JSX against compiler output. Both reader builds also replay check recovery, private findings, conflicting reviews, decision revalidation, evidence-backed learning, addressed handoffs and deletion of cached copies.
-- The [software factory exercise](docs/software-factory.md) uses two reader identities and a failed payment check to show what survives a lost sandbox (needs v0.3.0).
+- [Replay a payment ticket](docs/software-factory.md#what-the-examples-verify) from a lost sandbox through an authorized retry and independent review with one local command (needs v0.3.0).
 - [`fyrr context read`](docs/cli.md#read-the-evidence) opens a cited record or pages through a source URI with fresh permission checks (needs v0.3.0).
 - [`fyrr context`](docs/cli.md#fyrr-context) gives a worker up to 8 KiB of cited evidence from a shared reader (needs v0.3.0).
 - [`fyrr search`](docs/cli.md#fyrr-search), in short `fyrr s`, searches from the command line. Without a query it [searches as you type](docs/cli.md#search-as-you-type) and shows the time of each search (needs v0.3.0).

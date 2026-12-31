@@ -225,8 +225,17 @@ def test_syntax():
     sources.update({path: data for path, data, _, _ in probes()})
     index = load(A, sources, parse)
     graph = view(index)
-    tagged_languages = {"rust", "python", "go", "java", "csharp", "c", "cpp", "php"}
-    supported = tagged_languages | {"typescript", "javascript", "jsx", "tsx"}
+    tagged_languages = {"rust", "python", "go", "java", "csharp", "c", "cpp", "php", "ruby", "lua"}
+    supported = tagged_languages | {
+        "typescript",
+        "javascript",
+        "jsx",
+        "tsx",
+        "scala",
+        "kotlin",
+        "swift",
+        "shell",
+    }
     for path, data, tagged, spans in probes():
         assert not parse(path, data).has_error
         assert sorted(index.syntax[path].calls) == spans
@@ -350,6 +359,11 @@ def test_matrix():
     assert edge.target == handler
     assert linked.edges == [*graph.edges, edge]
     assert vars(query(CONTRACT, (WEB, "openapi.json"))) == vars(graph)
+    ambiguous = SCHEMA.replace(
+        b'"x-scip-handler":', b'"x-scip-handler": "other", "x-scip-handler":'
+    )
+    with pytest.raises(ValueError):
+        query((*CONTRACT[:-2], digest(ambiguous), ambiguous))
     schema = json.loads(SCHEMA)
     schema["paths"][route][method]["x-scip-handler"] = None
     bad = json.dumps(schema).encode()
@@ -365,8 +379,15 @@ def test_matrix():
     changed = {"service.py": (MATRIX / "service.py").read_bytes() + "# π".encode()}
     with pytest.raises(ValueError):
         load(A, changed, parse, artifact=manifest("matrix/py", changed))
-    heads[WEB] = replace(A, config="changed")
-    assert not query(CONTRACT).walk(binding, references=True)
+    for project in (WEB, API):
+        for head in (
+            replace(A, config="changed"),
+            replace(A, dependencies="new"),
+            replace(A, revision="new"),
+        ):
+            heads[project] = head
+            assert vars(query(CONTRACT)) == vars(query())
+        heads[project] = A
 
     # The same relative paths in a pinned project cannot satisfy local imports.
     path = "api/m.py"
@@ -389,15 +410,37 @@ def test_matrix():
         assert not any(e.use[0] == project and e.target for e in mixed.edges)
 
 
-@pytest.mark.parametrize("path", ["meter.c", "orders.cpp", "client.go"])
-def test_excerpt_visibility(path):
+@pytest.mark.parametrize(
+    ("path", "coverage"),
+    [
+        ("meter.c", (1, 2)),
+        ("orders.cpp", (2, 5)),
+        ("client.go", (2, 3)),
+        ("Orders.java", (2, 3)),
+        ("Orders.cs", (2, 3)),
+        ("Orders.kt", (2, 3)),
+        ("Orders.scala", (2, 3)),
+        ("orders.swift", (2, 3)),
+        ("orders.php", (1, 2)),
+        ("orders.rb", (0, 2)),
+        ("orders.lua", (1, 2)),
+    ],
+)
+def test_excerpt_visibility(path, coverage):
     hashes = json.loads((MATRIX / "sha256.json").read_bytes())
     index = companion(path, A, hashes, lambda source: source)
     # Keep another file readable so project-level filtering cannot hide a missed file check.
     index = replace(index, syntax={**index.syntax, "README.md": None})
     current = view(index)
-    assert current.coverage[APP, path].confirmed_calls > 0
-    assert any(e.kind == "reference" for e in current.edges)
+    assert current.coverage[APP, path].semantic_coverage == coverage
+    if path in ("meter.c", "orders.cpp", "client.go"):
+        assert any(e.kind == "reference" for e in current.edges)
+    else:
+        assert all(
+            e.caller and current.definitions[e.caller].symbol.endswith(".run")
+            for e in current.edges
+        )
+        assert len({e.target for e in current.edges if e.target}) == coverage[0]
 
     hidden = View({APP: index}, {APP: A}, lambda _, name: name != path)
     assert not hidden.edges and not hidden.definitions
@@ -465,7 +508,29 @@ def test_untrusted_excerpts():
         )
         wrong_role = data.replace(b"ref addr", b"ref call").replace(b"retry value", b"retry call")
         invalid = [b"", shifted, wrong_role, data + data]
-        if name == "meter.c":
+        if artifact.endswith(".ops"):
+            ops = data.splitlines(keepends=True)
+            invalid = [
+                b"",
+                data + data,
+                b"".join(ops[:-1]),
+                b"".join(reversed(ops)),
+                b"unknown " + data,
+            ]
+            if name == "Orders.java":
+                integer, double, interface = ops
+                invalid.append(double + integer + interface)
+                invalid.append(data.replace(b"invokestatic", b"invokevirtual", 1))
+            source = sources[name]
+            changed = source.replace(b"run(", b"bad(")
+            with pytest.raises(ValueError):
+                load_excerpt(
+                    name,
+                    A,
+                    {name: changed},
+                    (A, hashes | {name: digest(changed)}, digest(data), data),
+                )
+        elif name == "meter.c":
             header, *rows = data.splitlines(keepends=True)
             invalid.extend(
                 [

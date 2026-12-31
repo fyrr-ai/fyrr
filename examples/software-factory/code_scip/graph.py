@@ -117,6 +117,12 @@ def _uses(occurrences):
         yield o, scopes[-1].span if scopes else None
 
 
+def _unique_object(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs))
+    return obj
+
+
 class View:
     def __init__(self, indexes, heads, allowed, *, contract=None):
         require(len(indexes) <= 32)
@@ -231,7 +237,8 @@ class View:
             require(len(data) <= LIMIT and sha256(data).hexdigest() == digest)
             require(isinstance(route, str) and isinstance(method, str))
             try:
-                operation = json.loads(data)["paths"][route][method]
+                schema = json.loads(data, object_pairs_hook=_unique_object)
+                operation = schema["paths"][route][method]
                 symbols = operation["x-scip-client"], operation["x-scip-handler"]
             except (KeyError, IndexError, TypeError, RecursionError) as error:
                 raise ValueError("invalid service contract") from error

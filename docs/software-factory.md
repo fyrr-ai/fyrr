@@ -15,10 +15,11 @@ release artifacts are available.
 
 ## Try the payment ticket locally
 
-This exercise **needs v0.3.0**. Use a Linux checkout and the matching full
-[development build](../CONTRIBUTING.md#building) on `PATH`. The 0.2 CLI
-lacks `context`. Run the exercise through cleanup from the repository root in one
-fresh Bash shell with curl, jq, OpenSSL and Python 3.11 or later.
+This exercise **needs v0.3.0**. The published 0.2 CLI lacks `context`.
+Use a Linux checkout with curl, jq, OpenSSL and Python 3.11 or later.
+[Run all steps from a package](#run-all-steps-from-a-package) or put the
+matching full [development build](../CONTRIBUTING.md#building) on `PATH`
+and follow the steps below in one fresh Bash shell from the repository root.
 
 You play the trusted runner. The [local fixture](guides/testing.md) starts
 a writer, a reader and a toy word matcher on loopback. All data is synthetic.
@@ -230,6 +231,44 @@ event, logs and mirror. The test vectors remain in the writer's
 [embedding cache](configuration.md#the-vector-cache), by default in
 `~/.cache/fyrr/writer-embeddings`. A production delete has a separate
 [retention policy](backup.md) for old publications and backups.
+
+### Run all steps from a package
+
+On Linux x86-64, use the full [binary](deployment.md#downloadable-binaries).
+The reader-only build cannot start the writer. For a pre-release check,
+download `platform-linux-x86_64.zip` from a trusted release workflow run
+into the root of a checkout of that run's commit. Verify the ZIP against
+the artifact digest shown by GitHub. Run this in Bash with `unzip` installed.
+
+```bash
+(
+  set -euo pipefail
+  trap '' HUP
+  dir=$(mktemp -d)
+  trap 'trap "" TERM INT; rm -rf "$dir"' EXIT
+  trap 'exit 143' TERM
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+  file=fyrr-$version-linux-x86_64
+  unzip -p platform-linux-x86_64.zip "fyrr-$version/SHA256SUMS" > "$dir/SHA256SUMS"
+  unzip -p platform-linux-x86_64.zip "fyrr-$version/$file" > "$dir/$file"
+  (cd "$dir" && sha256sum --check --ignore-missing SHA256SUMS)
+  install -m 0755 "$dir/$file" "$dir/fyrr"
+  env -i HOME="$dir" TMPDIR="$dir" PATH="$PATH" \
+    FYRR_CI_PREBUILT=1 FYRR_CI_BINARY_DIR="$dir" examples/guides/run ../software-factory
+)
+```
+
+Once v0.3.0 ships, use its source tree and download `SHA256SUMS` and
+`fyrr-0.3.0-linux-x86_64` into its root. Replace the two `unzip` lines
+with `cp SHA256SUMS "$file" "$dir/"`.
+
+Expect `OK` for the binary and `guides passed` at the end. If verification
+fails, check that the source and downloads come from the same build.
+The script skips the Rust build. The subshell ignores `SIGHUP` from the
+start, so closing the terminal can leave the exercise running until it
+finishes. Its exit trap removes the temporary installation and embedding
+cache, leaving the downloads in place. Repeated or forced interruptions
+can leave temporary files behind. The trap cannot run after `SIGKILL`.
 
 ## Connect a runner
 
@@ -560,13 +599,52 @@ alone grants no access.
 
 ### What the examples verify
 
-The payment exercise restarts a Python process under the same identity.
-The [crash fixture](../examples/software-factory/cross_client_recovery/README.md)
-and [working brief replay](#resume-after-a-worker-stops) use synthetic
-client switches. **Pending integration.** A restart between
-installed clients, directed delivery, [recall after failure](../examples/software-factory/error_recall/README.md),
-promotion and a combined answer still need one packaged walkthrough.
+**Replay the payment ticket through review** (needs v0.3.0). The
+[manual exercise](#try-the-payment-ticket-locally) restarts under the same
+identity. This [automated replay](../clients/python/tests/test_factory_payment.py)
+gives the replacement and reviewer their own read-only keys. Use Linux
+with uv, Bash, curl, OpenSSL, Python 3.11 or later and the matching full
+[development build](../CONTRIBUTING.md#building) on `PATH`. Run this
+command from the repository root in a fresh shell.
 
+```bash
+uv run --locked --project clients/python pytest -qs clients/python/tests/test_factory_payment.py
+```
+
+Look for these lines and `1 passed`.
+
+```text
+review/7: first charge succeeded | gateway.py:3 changes the retry key
+repo-only: gateway ok, incident unavailable
+timeout_after_accept failed (7) | SIGKILL | sandbox removed
+replacement: 2 citations verified | original 7 | local edit 0
+review: withheld | independent check passed | received v1
+review: v2 limits reuse to the same order | withdrawn | temporary records removed
+```
+
+The local writer publishes the two sources. The reader checks each
+identity on the original revisions. The runner saves the failed check
+outside the sandbox before the first worker dies without a final hook.
+It withholds recovery from the repository-only reader. A fresh worker
+reproduces the double charge and tests a prewritten edit. Only local
+fixture code runs. Keys and raw references stay with the runner.
+
+The runner uses `fyrr send` to address one reviewer. The inbox gets only
+an ID. `fyrr recall` withholds the conclusion until a separate check
+verifies two different orders. The sender corrects the finding with
+`fyrr remember --id ID --replace 1`, then withdraws version 2 with
+`fyrr remember --id ID --withdraw 2`. The replay
+checks that pickup stops and removes the sources, approval, finding,
+runner files and temporary deployment, including its vector cache.
+
+If startup fails, check `fyrr context --help` and the full binary on
+`PATH`. The workers and assignments are synthetic. No vendor CLI, model,
+paid account or private session is involved. **Pending integration.**
+A restart between installed clients, [recall after failure](../examples/software-factory/error_recall/README.md),
+promotion and a combined answer still need one walkthrough from release artifacts.
+
+- For other interruption points, try the [crash fixture](../examples/software-factory/cross_client_recovery/README.md)
+  and [working brief replay](#resume-after-a-worker-stops).
 - For code evidence, [index selected files](../examples/software-factory/code_index/README.md),
   [publish one revision](../examples/software-factory/code_publication/README.md),
   [locate a declaration](../examples/software-factory/code_symbols/README.md)

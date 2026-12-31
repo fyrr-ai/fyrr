@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import threading
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import replace
 from functools import partial
@@ -23,10 +24,36 @@ import pytest
 from fyrr_client import Client
 
 from . import conftest
-from .conftest import ROOT, WRITE_TIMEOUT, Deployment
+from .conftest import ROOT, WRITE_TIMEOUT, Deployment, FixtureKey
 
 # Give the runner its own guide deployment and per-key request budget.
 deployment = pytest.fixture(inspect.unwrap(conftest.deployment))
+
+
+def invoke_handoff(
+    url: str,
+    token_for: Callable[[str], str],
+    binary: str,
+    actor: str,
+    *args: str,
+    body: object = None,
+    code: int = 0,
+) -> dict[str, Any]:
+    result = subprocess.run(
+        [binary, *args],
+        env={
+            "FYRR_HANDOFF": url,
+            "FYRR_HANDOFF_KEY": FixtureKey(token_for(actor)),
+            "PATH": os.environ["PATH"],
+        },
+        input=json.dumps(body, ensure_ascii=False).encode() if body else b"",
+        capture_output=True,
+        timeout=20,
+    )
+    assert result.returncode == code
+    assert not (result.stdout if code else result.stderr)
+    reply: dict[str, Any] = json.loads(result.stderr if code else result.stdout)
+    return reply
 
 
 def test_factory_handoff(
@@ -316,24 +343,7 @@ def test_factory_handoff(
         server = handoff.callback(runner, authenticate)
         url = f"http://127.0.0.1:{server.server_port}"
 
-        def invoke(
-            binary: str, actor: str, *args: str, body: object = None, code: int = 0
-        ) -> dict[str, Any]:
-            result = subprocess.run(
-                [binary, *args],
-                env={
-                    "FYRR_HANDOFF": url,
-                    "FYRR_HANDOFF_KEY": tokens[actor],
-                    "PATH": os.environ["PATH"],
-                },
-                input=json.dumps(body, ensure_ascii=False).encode() if body else b"",
-                capture_output=True,
-                timeout=20,
-            )
-            assert result.returncode == code
-            assert not (result.stdout if code else result.stderr)
-            reply: dict[str, Any] = json.loads(result.stderr if code else result.stdout)
-            return reply
+        invoke = partial(invoke_handoff, url, tokens.__getitem__)
 
         with server:
             thread = threading.Thread(target=server.serve_forever)
