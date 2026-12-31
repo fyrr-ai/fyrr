@@ -32,8 +32,12 @@ guide](../../docs/guides/testing.md) explains what runs:
 source examples/guides/start
 ```
 
-It sets `READER`, `WRITER` and `ADMIN_KEY`. Save this program as `first.py` and run it with
-`python first.py` in the same shell, with your virtual environment active:
+It sets `READER`, `WRITER` and `ADMIN_KEY`. The examples use a trusted administrator
+with `read`, `write` and `admin` and no `sources` restriction. Keep this key out of
+workers and loaders. Ordinary small writes still need only the `write` role.
+
+Save this program as `first.py` and run it with `python first.py` in the same shell,
+with your virtual environment active:
 
 ```python
 import os
@@ -226,13 +230,19 @@ because the stored version is newer.
 
 ### Send a large document (needs v0.3.0)
 
-A request with any row over 1 MiB including text needs an
-[idempotency key](../../docs/http-write.md#use-an-idempotency-key). First declare
-the schema and publish a small document, as in [First write and search](#first-write-and-search).
+If any row exceeds 1 MiB including text, the batch needs an
+[idempotency key](../../docs/http-write.md#use-an-idempotency-key) that records the
+current publication. Without a key the writer returns `413 row_too_large`.
+Only a trusted administrator with both `write` and `admin` and no `sources` restriction
+can get such a key and submit the batch. Any `namespace_prefix` still applies.
+
+First declare the schema and publish a small document, as in
+[First write and search](#first-write-and-search).
 Settings alone do not count. Use only [existing attributes](../../docs/http-write.md#sections-needs-v030)
 on every row, even small ones. Omit `settings` (even unchanged), `delete_where` and `patch_where`.
 
-Get a separate key for each batch before upload. It records the current publication.
+Use the same administrator API key to obtain an idempotency key and send the batch.
+Get one idempotency key per batch before the first attempt.
 This replaces `a` with 128 pages in one request. The helper measures the body before
 you add the key. Reserve the comma, field name, colon and quoted key within 2 MiB.
 
@@ -256,13 +266,18 @@ upload["idempotency_key"] = key
 print(client.write("notes", upload))
 ```
 
-Keep `upload` unchanged, including its key. If the answer is lost, repeat only the last
-line with the same API key. A retained receipt returns the original result. Without one,
-the writer can reject the whole batch, even after embedding, if any ID in it changed
-since the key was issued. Changes to other IDs do not trigger this check.
+Keep `upload` unchanged, including its key. On retry, repeat only the last line
+with the same API key and identical bytes.
+A retained receipt returns the original result. Otherwise, at publication the writer
+rejects the whole batch with `409 idempotency_key_invalid` if a stored document or
+delete marker for any ID in the batch changed since key issuance. This includes
+small rows and IDs a condition would skip. Changes to other IDs do not trigger
+this check. Embedding may already have run.
 
-If the write is stale or the [key expires](#repeat-a-write-yourself), check the stored
-documents first. Never automatically request a new key to retry a write.
+A restore or removal of expired delete markers can erase that history.
+[Reconcile pending batches](../../docs/http-write.md#use-an-idempotency-key) before
+a restore or the end of delete retention. On a stale or expired key, check current
+content and readers. Never replace the key automatically.
 
 ## See your write at once
 
@@ -352,8 +367,8 @@ The [API reference](../../docs/api-reference.md) describes each request and answ
 | `iter_namespaces(prefix="", *, page_size=1000)` | reader | `admin` or `list` |
 | `iter_namespace_pages(prefix="", *, page_size=1000)` | reader | `admin` or `list` |
 | `describe_namespace(namespace)` | reader | `admin` or `list` |
-| `write(namespace, request)` | writer | `write`. Filters and conditions also need `admin`. |
-| `issue_write_key(namespace)` | writer | `write` |
+| `write(namespace, request)` | writer | `write`. Filters and conditions also need `admin`. [Large rows](#send-a-large-document-needs-v030) need both roles and no `sources` restriction. |
+| `issue_write_key(namespace)` | writer | `write`. A key that records the publication also requires `admin` and no `sources` restriction. |
 | `patch_namespace(namespace, request)` | writer | `admin` |
 | `delete_namespace(namespace)` | writer | `admin` |
 
@@ -427,12 +442,13 @@ which never shows the key. The URLs may hold no user, password, query or fragmen
 
 | What you got | Was it written? | May you repeat it? |
 | --- | --- | --- |
-| `503 busy` | No | Yes |
+| `503 busy` | No | Wait for `Retry-After` and check for intervening changes first. |
 | `503 outcome_unknown`, `503 unavailable`, a timeout, a lost connection | Unknown | Only with an idempotency key, or after you compared with the stored documents |
 | Any other error | See [Retrying a write](../../docs/http-write.md#retrying-a-write) | Fix the cause first |
 
 Without an idempotency key, a repeat can overwrite a newer change. **Get the key before
-the first attempt**, then send the same request until an answer comes:
+the first attempt**. This example retries a small write. For
+[large rows](#send-a-large-document-needs-v030), check the retry limits above.
 
 ```python
 import time
@@ -449,7 +465,9 @@ for attempt in range(5):
         print(client.write("notes", request))
         break
     except (FyrrError, httpx.TransportError) as error:
-        if attempt == 4 or (isinstance(error, FyrrError) and error.status < 500):
+        if attempt == 4 or (
+            isinstance(error, FyrrError) and error.code not in ("outcome_unknown", "unavailable")
+        ):
             raise
         time.sleep(1)
 ```
@@ -458,7 +476,7 @@ for attempt in range(5):
 {'upserted': 1, 'deleted': 0}
 ```
 
-fyrr applies the request once, however often it arrives. The namespace must already hold
+While the receipt lasts, a repeat returns the saved result. The namespace must already hold
 documents, and the request may not change the schema.
 
 A key [expires](../../docs/http-write.md#use-an-idempotency-key) after other keyed writes.
