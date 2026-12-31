@@ -1,5 +1,6 @@
 """Read only the pinned, single-file compiler excerpts in the matrix."""
 
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
@@ -85,7 +86,10 @@ def _go(rows):
     for row in rows:
         offset, name, symbol, role = row.split()
         require(role in {"def", "call", "value", "type", "ref", "promoted"})
-        require(symbol.endswith("." + name))
+        if role in {"type", "ref"}:
+            require(symbol == "example.org/client." + name)
+        else:
+            require(symbol.endswith("." + name))
         direct = role not in {"type", "ref"} and not symbol.startswith("(")
         yield role, int(offset), name.encode(), symbol, direct
 
@@ -98,12 +102,9 @@ def _go_type(owner, types, occurrences):
     return use.symbol
 
 
-def _promoted(node, types, occurrences):
+def _embedded(owner, types, occurrences):
     # This excerpt has one level of embedding through a local type alias.
-    # Require compiler references at each step, including the receiver literal.
-    operand = node.parent.child_by_field_name("operand")
-    require(operand and operand.type == "composite_literal")
-    struct = types[_go_type(operand, types, occurrences)].child_by_field_name("type")
+    struct = types[owner].child_by_field_name("type")
     require(struct and struct.type == "struct_type")
     fields = struct.named_child(0)
     require(fields and fields.named_child_count == 1)
@@ -112,6 +113,53 @@ def _promoted(node, types, occurrences):
     alias = types[_go_type(field, types, occurrences)]
     require(alias.type == "type_alias")
     return _go_type(alias, types, occurrences)
+
+
+@dataclass(frozen=True)
+class GoCheck(Occurrence):
+    # Same-file evidence travels with the visible, current type definition.
+    interface: Span
+    method: Span
+    implements: bool
+
+
+def _go_checks(rows, sources, root, types, occurrences, methods):
+    source, *checks = rows
+    require(source == "source " + sha256(sources["client.go"]).hexdigest())
+    require(sources["go.mod"].split() == [b"module", b"example.org/client", b"go", b"1.27.3"])
+    runner = "example.org/client.Runner"
+    require(runner in types and types[runner].type == "type_spec")
+    interface = types[runner].child_by_field_name("type")
+    require(interface and interface.type == "interface_type" and interface.named_child_count == 1)
+    required = interface.named_child(0)
+    require(required.text == b"Retry(int) int")
+    require(methods.get(f"({runner}).Retry") == required)
+    # An omitted declaration could hide a method that shadows the promoted one.
+    declared = {n for n in root.named_children if n.type == "method_declaration"}
+    require(set(methods.values()) == declared | {required})
+    target = types[runner].child_by_field_name("name").byte_range
+    for row, name in zip(checks, ("Client", "Decoy"), strict=True):
+        role, start, symbol, at, iface, offset, selected, result = row.split()
+        require(role == "implements" and symbol == f"example.org/client.{name}" and symbol in types)
+        require(types[symbol].type == "type_spec")
+        span = types[symbol].child_by_field_name("name").byte_range
+        require((start, at, iface) == (str(span[0]), str(target[0]), runner))
+        # A declared Retry shadows the promoted method even if its signature differs.
+        embedded = _embedded(symbol, types, occurrences)
+        direct = f"({symbol}).Retry"
+        require(selected == (direct if direct in methods else f"({embedded}).Retry"))
+        require(selected in methods)
+        method = methods[selected]
+        token = method.child_by_field_name("name").byte_range
+        require(
+            offset == str(token[0]) and method.child_by_field_name("parameters").text == b"(x int)"
+        )
+        returns = method.child_by_field_name("result")
+        require(returns and returns.text in {b"int", b"bool"})
+        require(result == ("true" if returns.text == b"int" else "false"))
+        occurrences[span] = GoCheck(
+            span, symbol, True, types[symbol].byte_range, False, target, token, result == "true"
+        )
 
 
 # The pinned run bodies are straight-line, with one instruction per call in
@@ -202,6 +250,8 @@ def load_excerpt(path, stamp, sources, build):
     require(stamp.revision and stamp.config and stamp.dependencies)
     producer, artifact, dependencies = EXCERPTS[path]
     require(0 < len(data) <= LIMIT and sha256(data).hexdigest() == digest)
+    if path == "client.go":
+        require(digest == hashes.get(artifact))
     require(set(sources) == {path, *dependencies} and sum(map(len, sources.values())) <= LIMIT)
     for name, source in sources.items():
         require(source and sha256(source).hexdigest() == hashes.get(name))
@@ -213,10 +263,12 @@ def load_excerpt(path, stamp, sources, build):
         language = Path(artifact).stem
         uses = _bytecode(path, rows, root, tree)
         return Index(stamp, {}, {path: tree}, producer, {path: (language, uses)})
-    records = _clang(rows, sources, path) if producer == CLANG else _go(rows)
+    # The Go footer contains the checked source digest and two method set checks.
+    records = _clang(rows, sources, path) if producer == CLANG else _go(rows[:-3])
     occurrences: dict[Span, Occurrence] = {}
     definitions = {}
     types = {}
+    methods = {}
     header = None
     for role, start, token, symbol, direct in records:
         if role == "header":
@@ -254,12 +306,17 @@ def load_excerpt(path, stamp, sources, build):
                 owner = _go_type(receiver.named_child(0), types, occurrences)
                 require(symbol == f"({owner}).{token.decode()}")
                 direct = True
+            if parent.type in {"method_declaration", "method_elem"}:
+                require(parent.child_by_field_name("name") == node)
+                methods[symbol] = parent
             require(symbol not in definitions)
             definitions[symbol] = token, direct
             enclosing = parent.byte_range
         elif role == "promoted":
             require(span in tree.calls and not tree.calls[span])
-            receiver = _promoted(node, types, occurrences)
+            operand = node.parent.child_by_field_name("operand")
+            require(operand and operand.type == "composite_literal")
+            receiver = _embedded(_go_type(operand, types, occurrences), types, occurrences)
             require(symbol == f"({receiver}).{token.decode()}")
             tree.calls[span] = direct = True
         elif role == "call":
@@ -273,6 +330,8 @@ def load_excerpt(path, stamp, sources, build):
                 require(parent.parent.type == "short_var_declaration")
         occurrences[span] = Occurrence(span, symbol, role == "def", enclosing, direct)
     require(occurrences)
+    if path == "client.go":
+        _go_checks(rows[-3:], sources, root, types, occurrences, methods)
     if "meter.h" in sources:
         require(header and definitions.get(header[0]) == (header[1], True))
     for o in occurrences.values():

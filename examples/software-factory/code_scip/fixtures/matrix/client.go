@@ -23,3 +23,7 @@ type Alias = Worker
 type Client struct{ Alias }
 
 func Promoted(x int) int { return /* č */ Client{}.Retry(x) }
+
+type Decoy struct{ Alias }
+
+func (Decoy) Retry(x int) bool { return x != 0 }

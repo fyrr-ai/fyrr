@@ -96,11 +96,12 @@ def test_reader(rows):
         metrics = rows[f"fyrr/{key}/resolved"]["metrics"]
         assert metrics["source"] == source
         assert metrics["coverage"] == (confirmed, sites)
-        references = 6 if key == "a.go" else 1
+        references = 8 if key == "a.go" else 1
         assert metrics["precision"] == metrics["recall"] == [confirmed + references] * 2
         assert metrics["incorrect_exact_edges"] == 0
     for key in (
         "fyrr/a.go/embed",
+        "fyrr/a.go/implement",
         "fyrr/a.py/inherit",
         "fyrr/a.py/override",
         "fyrr/private/positive",
