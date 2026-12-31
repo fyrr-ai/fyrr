@@ -573,7 +573,8 @@ def test_team_drives(monkeypatch, subtests):
         assert grants() == {left: (), right: ()}
         assert not sync() and listed() == known.keys()
     content = "/v1.0/drives/b!a/items/01ABC/content"
-    for path, broken in ((content, b"changed"), (content, 403), (delta, 403)):
+    # Keep the byte count and eTag so only the revision check can catch the edit.
+    for path, broken in ((content, BODY.replace(b"vod", b"VOD")), (content, 403), (delta, 403)):
         with monkeypatch.context() as patch:
             patch.setitem(replies, path, [replies[path], broken])
             assert grants() == {left: (), right: both[right]}

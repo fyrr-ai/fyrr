@@ -133,7 +133,10 @@ The group gets no rights. Guests, disabled accounts and nested groups stay out.
 
 3. [Link each owner](access.md#connect-accounts-to-people) to
    `usr:graph:graph.microsoft.com:<lowercase Entra user UUID>`.
-   [Sync and commit](README.md#add-a-source).
+   Run `fyrr config check`, then `fyrr writer sync team-drives` and
+   `fyrr writer commit`. For a trial, use a separate namespace.
+   OneDrive does not support `writer check`, and `sync --dry-run` cannot
+   verify permissions against indexed revisions (`revision_proofs_required`).
 
 Two group lists must agree before any drive read. A failed group read or
 an error response from the token endpoint stops the run and leaves
