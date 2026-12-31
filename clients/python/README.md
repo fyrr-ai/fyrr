@@ -215,10 +215,6 @@ because the stored version is newer.
 - **Keep each document in one row.** The helper counts up to 1 MiB of UTF-8 JSON
   per row, treating each `sections[].text` as `""`. Both quotes, separators, locations,
   readers and vectors count. Each section can have up to 16 KiB of decoded UTF-8 text.
-- **Use the [existing schema](../../docs/http-write.md#sections-needs-v030)** if any
-  row exceeds 1 MiB including text and the namespace already exists. Omit `settings`
-  (even unchanged), `delete_where` and `patch_where`. Even a small row in that request
-  must use only existing attributes.
 - **The full request must fit `max_bytes`.** The helper raises `ValueError` if a row
   exceeds the row limit or cannot fit with its condition and the JSON wrapper.
   For rows over 1 MiB including text, it also rejects missing, non-string or empty
@@ -227,6 +223,44 @@ because the stored version is newer.
   text of one document to [`writer.document_max_bytes`](../../docs/reader-writer.md#document-size)
   (8 MiB by default). Writers that count the whole row toward 1 MiB reject larger
   rows with `413 row_too_large`.
+
+### Send a large document (needs v0.3.0)
+
+A request with any row over 1 MiB including text needs an
+[idempotency key](../../docs/http-write.md#use-an-idempotency-key). First declare
+the schema and publish a small document, as in [First write and search](#first-write-and-search).
+Settings alone do not count. Use only [existing attributes](../../docs/http-write.md#sections-needs-v030)
+on every row, even small ones. Omit `settings` (even unchanged), `delete_where` and `patch_where`.
+
+Get a separate key for each batch before upload. It records the current publication.
+This replaces `a` with 128 pages in one request. The helper measures the body before
+you add the key. Reserve the comma, field name, colon and quoted key within 2 MiB.
+
+```python
+import json
+
+manual = {
+    "id": "a", "version": 4, "readers": ["usr:admin"],
+    "sections": [
+        {"text": "Read this page. " * 512, "location": {"kind": "page", "index": i}}
+        for i in range(1, 129)
+    ],
+}
+body_limit = 2 * 1024 * 1024
+key = client.issue_write_key("notes")["idempotency_key"]
+overhead = len(b',"idempotency_key":') + len(json.dumps(key, ensure_ascii=False).encode())
+(upload,) = upsert_batches([manual], max_bytes=body_limit - overhead)
+upload["idempotency_key"] = key
+print(client.write("notes", upload))
+```
+
+Keep `upload` unchanged, including its key. If the answer is lost, repeat only the last
+line with the same API key. A retained receipt returns the original result. Without one,
+the writer can reject the whole batch, even after embedding, if any ID in it changed
+since the key was issued. Changes to other IDs do not trigger this check.
+
+If the write is stale or the [key expires](#repeat-a-write-yourself), check the stored
+documents first. Never automatically request a new key to retry a write.
 
 ## See your write at once
 
