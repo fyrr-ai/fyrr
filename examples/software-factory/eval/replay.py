@@ -15,6 +15,9 @@ fixture = runpy.run_path(str(HERE.parents[2] / "scripts/eval-retrieval"))
 from benchlib import Diagnostics, percentile  # noqa: E402
 
 ARMS = ("N", "S", "S+E", "S+L", "S+E+L")
+PAIRS = (("S", "N"), ("S+E", "S"), ("S+L", "S"), ("S+E+L", "S+E"), ("S+E+L", "S+L"))
+HANDOFF_ARMS = ("N", "N+E", "S+E")
+HANDOFF_PAIRS = (("N+E", "N"), ("S+E", "N+E"))
 SNAPSHOT = "931a589fef8ce0cf8b0db325cec97594c037dd30d655f28b4c90e6f820bb6558"
 SECONDS, CALLS = 600, 20
 NA = "unavailable"
@@ -29,6 +32,7 @@ def freeze(raw):
 
 def prepare(arm, sources, costs):
     rows = {}
+    handoffs: dict[str, tuple[str, int, int]] | None = {} if arm == "N+E" else None
     for link, source in sources.items():
         costs.update(sync_rest=1, sync_ci=1, export_writes=1, seconds=3)
         if arm == "N":
@@ -38,6 +42,11 @@ def prepare(arm, sources, costs):
         if "E" in arm and source["failed"]:
             records["E"] = [source["failed"]]
             costs.update(confirmations=1, seconds=1)
+        if handoffs is not None:
+            if "E" in records:
+                handoffs[link] = ("E", source["rev"], *records["E"])
+                costs.update(handoff_writes=1, seconds=1)
+            continue
         if "L" in arm:
             candidate = history[0]
             costs.update(extractions=1, input=len(history), output=1, operator_s=1, seconds=2)
@@ -58,10 +67,10 @@ def prepare(arm, sources, costs):
             costs.update(indexed=1, seconds=1)
             if kind != "S":
                 costs.update(pruned=1, reindexed=1, operator_s=1, seconds=2)
-    return rows
+    return rows, handoffs
 
 
-def evidence(task, source, reader, cache, costs):
+def evidence(task, source, reader, cache, costs, handoffs=None):
     link, name = task["link"], task["reader"]
     if not link:
         return []
@@ -83,6 +92,10 @@ def evidence(task, source, reader, cache, costs):
     else:
         costs.update(export_reads=1)
         hints = [("S", source["rev"], *source["rejected"])] if source else []
+        if source and handoffs is not None:
+            costs.update(handoff_reads=1, calls=1, seconds=1)
+            if link in handoffs:
+                hints.append(handoffs[link])
     if bool(hints) != bool(source):
         raise ValueError("missing or unauthorized evidence")
     if not hints:
@@ -125,7 +138,7 @@ def grade(task, patch, key):
     return tested, reviewed
 
 
-def session(task, source, capacity, reader, cache, key):
+def session(task, source, capacity, reader, cache, key, handoffs=None):
     costs = Counter(sessions=1, repeated_s=0)
     valid = source and source["rev"] == task["rev"]
     prior = source["failed"] if valid else 0
@@ -133,7 +146,7 @@ def session(task, source, capacity, reader, cache, key):
     if source and source["failed"] and not valid:
         costs.update(invalid=1)
     allowed = source if source and task["reader"] in source["readers"] else None
-    hints = evidence(task, allowed, reader, cache, costs)
+    hints = evidence(task, allowed, reader, cache, costs, handoffs)
     failed = 0
     outcome = "unresolved"
     for attempt in range(2):
@@ -228,6 +241,8 @@ def summarize(totals):
         + totals["storage_ops"]
         + totals["export_writes"]
         + totals["export_reads"]
+        + totals["handoff_writes"]
+        + totals["handoff_reads"]
         + totals["cache_reads"]
         + totals["cache_writes"]
         + totals["pruned"]
@@ -244,17 +259,11 @@ def summarize(totals):
     }
 
 
-def uncertainty(rows, seed):
+def uncertainty(rows, seed, pairs=PAIRS):
     rng = random.Random(seed)
     repos = sorted({row["repo"] for row in rows})
     results = {}
-    for arm, control in [
-        ("S", "N"),
-        ("S+E", "S"),
-        ("S+L", "S"),
-        ("S+E+L", "S+E"),
-        ("S+E+L", "S+L"),
-    ]:
+    for arm, control in pairs:
         differences: Counter[tuple[int, int]] = Counter()
         for row in rows:
             if row["arm"] in (arm, control):
@@ -275,22 +284,24 @@ def uncertainty(rows, seed):
     return results
 
 
-def replay(binary, seed):
+def replay(binary, seed, *, native_handoff=False):
     frozen = freeze((HERE / "snapshot.json").read_bytes())
     keys = json.loads((HERE / "held_out.json").read_text())
     tasks = frozen["tasks"]
     if len(keys) != len(tasks):
         raise ValueError("incomplete scoring set")
     rng = random.Random(seed)
+    arms, pairs = (HANDOFF_ARMS, HANDOFF_PAIRS) if native_handoff else (ARMS, PAIRS)
     rows = []
     totals = {}
-    caches: dict[str, dict] = {arm: {} for arm in ARMS}
+    caches: dict[str, dict] = {arm: {} for arm in arms}
     readers = {}
+    handoffs = {}
     logs = {}
     with ExitStack() as stack:
-        for arm in rng.sample(ARMS, len(ARMS)):
+        for arm in rng.sample(arms, len(arms)):
             costs: Counter[str] = Counter()
-            docs = prepare(arm, frozen["sources"], costs)
+            docs, handoffs[arm] = prepare(arm, frozen["sources"], costs)
             if docs:
                 work = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
                 logs[arm] = Diagnostics(work / "operations")
@@ -304,7 +315,7 @@ def replay(binary, seed):
             for i in rng.sample(range(len(tasks)), len(tasks)):
                 task = tasks[i]
                 source = frozen["sources"].get(task["link"])
-                for arm in rng.sample(ARMS, len(ARMS)):
+                for arm in rng.sample(arms, len(arms)):
                     result = session(
                         task,
                         source,
@@ -312,6 +323,7 @@ def replay(binary, seed):
                         readers.get(arm),
                         caches[arm],
                         keys[i],
+                        handoffs[arm],
                     )
                     if arm in logs:
                         result["storage_ops"] = sum(logs[arm].take().values())
@@ -320,7 +332,7 @@ def replay(binary, seed):
     return {
         "seed": seed,
         "sessions": rows,
-        "paired_acceptance_95": uncertainty(rows, seed),
+        "paired_acceptance_95": uncertainty(rows, seed, pairs),
         "arms": {arm: summarize(costs) for arm, costs in totals.items()},
     }
 
@@ -329,5 +341,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/ci-build/full/fyrr"))
     parser.add_argument("--seed", type=int, default=711)
+    parser.add_argument(
+        "--native-handoff", action="store_true", help="compare N, N+E and S+E separately"
+    )
     args = parser.parse_args()
-    print(json.dumps(replay(args.binary.resolve(), args.seed), sort_keys=True, indent=2))
+    result = replay(args.binary.resolve(), args.seed, native_handoff=args.native_handoff)
+    print(json.dumps(result, sort_keys=True, indent=2))

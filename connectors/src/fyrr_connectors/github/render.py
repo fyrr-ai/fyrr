@@ -297,6 +297,11 @@ def file_sections(path: str, source: str, limit: int) -> list[Section]:
     return sections
 
 
+def oversized(ref: FileRef, limit: int) -> bool:
+    # Use the same tree information before and after the blob read, even if size is absent.
+    return ref.size is not None and ref.size > min(limit, code_extract.PARSE_BYTES)
+
+
 def file(
     repo: Repository, ref: FileRef, data: bytes | None, commit: dict[str, Any] | None, limit: int
 ) -> Rendered:
@@ -311,7 +316,9 @@ def file(
         fields.update(
             tenant=f"github.com:{repo.owner_id}", repo=repo.id, ref=ref.branch, revision=ref.commit
         )
-        sections = code_extract.extract(ref.path, data, ref.language, fields)
+        sections = code_extract.extract(
+            ref.path, data, ref.language, fields, oversized=oversized(ref, limit)
+        )
     else:
         assert data is not None
         try:

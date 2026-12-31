@@ -32,19 +32,25 @@ and scripts identified by a shell shebang. Ruby includes `Gemfile` and
 `Rakefile`.
 
 Extractor `ts-7` recognizes `.pyw` as Python. For Jupyter notebooks
-(`.ipynb` or the `ipynb` override), it parses each code cell as Python,
+(`.ipynb` or the `ipynb` override), `ts-8` parses each code cell as Python,
 joining a list of source strings when needed. Markdown, raw cells, outputs
 and metadata stay text. If either `metadata.kernelspec.language` or
 `metadata.language_info.name` specifies a language other than `python`,
 `python3` or `ipython` (case-insensitive), the file gets `text_fallback`
 with `unsupported_grammar`. Missing language information defaults to Python.
 
-A notebook definition and its signature must appear verbatim inside one
-JSON string. Byte offsets and line numbers refer to the original Git blob.
-Definitions split across strings or containing JSON escapes, including
-escaped line breaks, are omitted. Other exact definitions remain available
-with `partial` status and reason `incomplete_parse`. Invalid notebook JSON
-or a syntax error in any code cell gives the same status with no symbols.
+A syntax error, unfinished definition or IPython magic can prevent a cell
+from parsing. That whole cell stays text. Exact definitions in other cells
+remain available with file status `partial` and reason `incomplete_parse`.
+Fix the cell and sync again to index its definitions. Invalid notebook JSON,
+duplicate keys or malformed code sources still drop all symbols.
+
+Byte offsets and line numbers refer to the original Git blob. A definition
+and its signature must appear verbatim in one JSON string. Multiline
+definitions, other JSON escapes within a definition and definitions split
+across strings have no contiguous source span. They stay text and make
+the file `partial`. Other exact definitions in the same parsed cell can
+still appear.
 
 Vue and Svelte scripts use JavaScript by default and TypeScript with
 `lang="ts"`. Astro frontmatter and scripts default to TypeScript. Each
@@ -123,8 +129,9 @@ Use the file version and symbol range to disambiguate them.
 
 - `parsed` means the pinned grammar accepted the file and the supported
   captures fit. Syntax cannot prove a reference's target.
-- `partial` with `incomplete_parse` or `symbol_limit` keeps text without
-  symbols. The pinned grammars can report a missing separator for a Go
+- `partial` with `incomplete_parse` or `symbol_limit` keeps the text.
+  Only notebooks with `incomplete_parse` can also keep exact symbols.
+  The pinned grammars can report a missing separator for a Go
   type declaration at EOF without a newline or a Kotlin method ending on
   the same line as the closing class brace. The Ruby grammar can reject
   class names starting with a non-ASCII capital letter. A successful parse
@@ -141,9 +148,17 @@ keeps its original reason even when its map fills up.
 
 Each source section is at most 4,096 bytes. Imports, comments and long
 bodies stay in order. Change a trusted override to correct detection.
-Bump `EXTRACTOR_VERSION` when changing detection, grammar pins or queries.
+Bump `NOTEBOOK_VERSION` for notebook rules, `EXTRACTOR_VERSION` for other
+files and both for shared changes to detection, grammar pins or queries.
 The connector rechecks selected files when that stamp or
 `document_max_bytes` changes, including files previously over the limit.
+
+On upgrade from `ts-7`, the first sync with the Python grammar refreshes
+selected notebooks once, except those the Git tree already shows exceed
+the document or parse limit. This includes healthy and malformed notebooks.
+The old revision stamp carries no parse status, so the connector cannot
+identify affected cells before reading the blob. Other files retain their
+existing stamps, including `.ipynb` files overridden to another language.
 
 ## Reproduce the decision
 

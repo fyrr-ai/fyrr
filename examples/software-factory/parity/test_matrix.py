@@ -29,6 +29,7 @@ def rows():
         grammar = expected.get(file["language"], file["language"].lower())
         assert file["grammar"] == ("ipynb" if path == "a.ipynb" else grammar)
     for path, file in report["files"].items():
+        assert file["freshness"] == ("passed" if file.get("extraction") else None), path
         if file.get("extraction") and path not in parsed:
             assert (file["extraction"], file["reason"]) == ("text_fallback", "unsupported_grammar")
     versions = [run["binary"] for run in report["readers"]]
@@ -64,34 +65,42 @@ def test_reader(rows):
         }
     )
     resolved = {"a.rs", "a.py", "a.ts", "a.tsx", "a.js", "a.jsx", "a.c", "a.cpp", "a.go"}
+    resolved.update({"A.java", "A.cs", "A.kt", "A.scala", "a.swift", "a.php", "a.lua"})
     for path, row, source, _ in matrix.fixtures(False):
         if row["language"] in {"C", "C++", "Scala", "Swift", "Ruby", "Lua", "Shell"}:
             added.add(path)
         assert rows[f"fyrr/{path}/discovery"]["status"] == "passed"
+        freshness = "passed" if source is not None else "untested"
+        assert rows[f"fyrr/{path}/freshness"]["status"] == freshness, path
+        for arm in ("native", "Loom"):
+            assert rows[f"{arm}/{path}/freshness"]["status"] == "untested"
         for capability, paths in (
             ("syntax", original | added),
-            ("freshness", original),
             ("resolved", resolved),
         ):
             assert (rows[f"fyrr/{path}/{capability}"]["status"] == "passed") == (path in paths)
         if "call" in row["edges"].split():
-            assert (rows[f"fyrr/{path}/call"]["status"] == "passed") == (path in resolved)
+            assert (rows[f"fyrr/{path}/call"]["status"] == "passed") == (
+                path in resolved | {"a.rb", "a.sh"}
+            )
         if source is not None:
             for arm in ("native", "fyrr"):
                 assert rows[f"{arm}/{path}/text"]["status"] == "passed", path
     for key, source, confirmed, sites in (
         ("a.c", "meter.c", 1, 2),
         ("a.cpp", "orders.cpp", 2, 5),
-        ("a.go", "client.go", 2, 3),
+        ("a.go", "client.go", 3, 4),
         ("a.js", "worker.js", 1, 2),
         ("a.jsx", "panel.jsx", 1, 2),
     ):
         metrics = rows[f"fyrr/{key}/resolved"]["metrics"]
         assert metrics["source"] == source
         assert metrics["coverage"] == (confirmed, sites)
-        assert metrics["precision"] == metrics["recall"] == [confirmed + 1] * 2
+        references = 6 if key == "a.go" else 1
+        assert metrics["precision"] == metrics["recall"] == [confirmed + references] * 2
         assert metrics["incorrect_exact_edges"] == 0
     for key in (
+        "fyrr/a.go/embed",
         "fyrr/private/positive",
         "fyrr/private/denied",
         "native/a.ipynb/syntax",
@@ -268,6 +277,56 @@ def test_release_controls(rows, monkeypatch, tmp_path):
         assert changed[key]["status"] == "failed"
         assert rows["native/a.ipynb/text"]["status"] == "passed"
         assert matrix.release(clean | changed) == "blocked"
+
+    walk = matrix.graph.View.walk
+
+    def broken_walk(view, start, *, incoming=False):
+        edges = walk(view, start, incoming=incoming)
+        if incoming != callers or start[1] != seed:
+            return edges
+        if fault == "invent":
+            if start[2] != (458, 467):
+                return edges
+            use = (matrix.PROJECT, seed, (650, 659))
+            return [matrix.graph.Edge(None if incoming else start, use, start, "confirmed_call")]
+        if not edges:
+            return edges
+        if fault == "drop":
+            return [e for e in edges if e.use[1] != "panel.jsx"]
+        if fault == "duplicate":
+            return edges * 2
+        if fault == "target":
+            return [replace(edges[0], target=edges[1].target), edges[1]]
+        return [replace(edges[0], use=start)]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(matrix.graph.View, "walk", broken_walk)
+        for callers, seed, fault, path in (
+            (True, "client.go", "duplicate", "client.go"),
+            (False, "client.go", "site", "client.go"),
+            (True, "generated.ts", "drop", "panel.jsx"),
+            (False, "form.tsx", "duplicate", "form.tsx"),
+            (False, "api/m.py", "target", "api/m.py"),
+            (True, "rebound.py", "site", "rebound.py"),
+            (True, "rebound.py", "invent", "rebound.py"),
+            (False, "rebound.py", "invent", "rebound.py"),
+        ):
+            changed = matrix.task_rows()
+            matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+            bad, good = ("callers", "callees") if callers else ("callees", "callers")
+            key = "fyrr/shared/" + bad
+            assert changed[key]["status"] == "failed", (seed, fault)
+            assert {k for k, ok in changed[key]["metrics"].items() if not ok} == {"exact", path}
+            assert changed["fyrr/shared/" + good] == rows["fyrr/shared/" + good]
+            for k in matrix.CALLS:
+                assert changed[f"fyrr/{k}/call"]["status"] == "passed"
+                resolved = f"fyrr/{k}/resolved"
+                if k in {"a.rb", "a.sh"}:
+                    assert resolved not in changed
+                else:
+                    assert changed[resolved]["status"] == "passed"
+            assert matrix.release(clean | {key: changed[key]}) == "blocked"
+
     data = "// π\r\nfn Needle() {}".encode()
     name = "fyrr/a.rs/syntax"
     info: dict = {}
@@ -330,6 +389,7 @@ def test_release_controls(rows, monkeypatch, tmp_path):
 def test_replay_faults(monkeypatch, fault):
     source = matrix.publication.Source
     search = source.search
+    fetch = source.fetch
     publish = source.publish
     initialize = source.__init__
     lookup_hints = matrix.recall.Recall.lookup
@@ -337,6 +397,26 @@ def test_replay_faults(monkeypatch, fault):
     def ignore_namespace(repo, user, code, version, query):
         version = replace(version, namespace=repo.status()[0].namespace)
         return search(repo, user, code, version, query)
+
+    def wrong_move(repo, user, code, version, path):
+        if repo.directory.name == "upstream" and repo.status()[0].event == 2:
+            if path == "a.proto":
+                version = repo.status()[0]
+            if path == "a.md" and version.event == 2:
+                path = "č/a.md"
+            if path == "č/a.json" and version.event == 2:
+                return code.fetch(
+                    version.namespace,
+                    dict(source_id="_api", root_id="file:" + path, consistency="strong"),
+                )
+        page = fetch(repo, user, code, version, path)
+        if path == "č/a.unknown":
+            page["documents"][0]["records"][0]["text"] = "Needle"
+        if path == "č/a.go":
+            page["documents"].clear()
+        if path == "č/a.txt":
+            page["metadata"]["stale_version"] = True
+        return page
 
     def accept_subset(repo, writer, event, revision, expected, files, **kwargs):
         if expected and files.keys() < expected.keys():
@@ -367,6 +447,7 @@ def test_replay_faults(monkeypatch, fault):
         checks = (("index_status", "unrendered"),)
     elif fault == "search-refetch-restart":
         monkeypatch.setattr(source, "__init__", forget_write)
+        monkeypatch.setattr(source, "fetch", wrong_move)
         monkeypatch.setattr(source, "search", ignore_namespace)
         monkeypatch.setattr(matrix.recall.Recall, "lookup", refetch)
         checks = (("repo.add", "isolated"), ("follow-up", "once"), ("reindex", "reopened"))
@@ -375,6 +456,15 @@ def test_replay_faults(monkeypatch, fault):
 
     report = matrix.run(Path(os.environ["FYRR_BINARY"]))
     clean = {key: {"status": "passed"} for key in report["rows"]}
+    if fault == "search-refetch-restart":
+        for path in ("a.unknown", "a.go", "a.proto", "a.md", "a.json", "a.txt"):
+            key = f"fyrr/{path}/freshness"
+            assert report["rows"][key]["status"] == "failed", path
+            assert report["files"][path]["freshness"] == "failed"
+            assert matrix.release(clean | {key: report["rows"][key]}) == "blocked"
+        assert report["rows"]["fyrr/a.rs/freshness"]["status"] == "passed"
+    if fault == "combined":
+        assert report["rows"]["fyrr/a.rs/freshness"]["status"] == "failed"
     for name, metric in checks:
         key = "fyrr/shared/" + name
         row = report["rows"][key]

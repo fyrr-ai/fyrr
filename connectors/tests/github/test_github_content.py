@@ -411,6 +411,54 @@ def test_grammar_upgrade_reindexes_an_unchanged_blob_once(github, index, monkeyp
     assert not index.sync()
     assert sum("/git/blobs/" in path for _, path, _ in github.requests) == 1
 
+    # Simulate the original stamp for selected files at the same commit.
+    index.scope["repositories"][0].update(
+        language_overrides=[
+            {"path": "src/book.json", "language": "ipynb"},
+            {"path": "src/script.ipynb", "language": "python"},
+        ]
+    )
+    notebook = '{"cells":[{"cell_type":"code","source":"def ok(): pass"}]}'
+    script = "def window(): pass"
+    github.branch(
+        1,
+        {
+            "src/app.yaml": "# 🍵\r\nbrew: true",
+            "src/window.pyw": script,
+            "src/script.ipynb": script,
+            "src/book.IPYNB": notebook,
+            "src/book.json": notebook,
+            "src/large.ipynb": " " * (index.limits.document_max_bytes + 1),
+        },
+    )
+    with monkeypatch.context() as old:
+        old.setattr(render.code_extract, "NOTEBOOK_VERSION", "ts-7")
+        assert len(index.sync()) == 5
+    github.requests.clear()
+    changed = index.sync()
+    assert {doc["metadata"]["title"] for doc in changed.values()} == {
+        "src/book.IPYNB",
+        "src/book.json",
+    }
+    for doc in index.published.values():
+        meta = doc["metadata"]["connector_map"]
+        version = "ts-8" if doc["root_id"] in changed else "ts-7"
+        assert meta["extractor_version"] == version
+        assert f":{version}:" in doc["source_revision"]
+    assert not index.sync()
+    assert sum("/git/blobs/" in path for _, path, _ in github.requests) == 2
+
+    with monkeypatch.context() as missing:
+        missing.setitem(render.code_extract._grammars(), "python", None)
+        fallback = index.sync()[file_root("src/book.json")]
+        meta = fallback["metadata"]["connector_map"]
+        assert meta["reason"] == "missing_extra"
+        assert meta["extractor_version"].startswith("ts-7-")
+        assert f":{meta['extractor_version']}:" in fallback["source_revision"]
+        assert not index.sync()
+    restored = index.sync()[file_root("src/book.json")]["metadata"]["connector_map"]
+    assert (restored["extraction_status"], restored["extractor_version"]) == ("parsed", "ts-8")
+
 
 def test_title_opens_the_first_section_so_it_is_searchable(github, index):
     github.topic(kind="pr", number=2, title="Quokka marshaller", body="PR body.")

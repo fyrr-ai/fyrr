@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "connectors/tests/github")]
-from benchlib import Server, free_address  # type: ignore[import-not-found]  # noqa: E402
+from benchlib import Server, free_addresses  # type: ignore[import-not-found]  # noqa: E402
 from fake_github import FakeGitHub, FakeServer  # type: ignore[import-not-found]  # noqa: E402
 
 FILES: dict[str, str | bytes] = {
@@ -35,7 +35,7 @@ FILES: dict[str, str | bytes] = {
 
 @contextmanager
 def instance(folder, source="", *, binary=None, calls=None):
-    port, admin = free_address(), free_address()
+    port, admin, second_port = free_addresses(3)
     env = dict(os.environ, VIRTUAL_ENV=str(ROOT / "connectors/.venv"))
     for name in ("HASH", "ENC", "ADMIN", "WRITE", "A", "B"):
         env[name] = ("fyrr_key_" if name in ("WRITE", "A", "B") else "") + secrets.token_hex(32)
@@ -91,7 +91,7 @@ user_requests_per_minute=10000
     def start(role, reader_binary=None):
         cmd, address = command, port
         if reader_binary:
-            address = free_address()
+            address = second_port
             second = folder / "second.toml"
             second.write_text(
                 config.read_text().replace(port, address).replace("/mirror'", "/second'")

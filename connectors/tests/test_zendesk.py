@@ -1,11 +1,12 @@
 """Help Center articles and Support tickets over HTTP through the installed provider."""
 
-from dataclasses import asdict
+import json
+from dataclasses import asdict, replace
 from itertools import product
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from fake_http import JsonHandler, Serving
+from fake_http import JsonHandler, Serving, check_source
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -72,16 +73,17 @@ def zendesk(monkeypatch):
         yield run, calls, server.endpoint, replies
 
 
-def synced(settings, scope, known):
+def synced(settings, scope, known, *, fixed=False, limits=testkit.DEFAULT_LIMITS):
     chunks = iter([list(known.items())])
     return runtime.open_connector(
         {
             "source_id": "desk",
             "provider": "zendesk",
-            "permissions": "sync",
+            "permissions": "fixed" if fixed else "sync",
+            "readers": ["grp:support"] if fixed else [],
             "settings": settings,
             "scope": scope,
-            "limits": asdict(testkit.DEFAULT_LIMITS),
+            "limits": asdict(limits),
         },
         revision_view=(lambda roots: known, lambda: next(chunks, [])),
     )
@@ -353,6 +355,27 @@ def test_ticket_configuration(zendesk, monkeypatch):
         with pytest.raises(ConfigError):
             Scope.parse(scope)
 
+    scope = {"tickets": ["*"]}
+    Scope.parse(scope | {"since_days": 365})
+    for invalid in (
+        {"since_days": 1, "ticket_ids": [42]},
+        {"tickets": []},
+        {"tickets": ["42"]},
+        {"tickets": ["*", "*"]},
+        scope | {"ticket_ids": [42]},
+        scope | {"locale": "en-us", "sections": ["*"]},
+        scope | {"section_ids": [42]},
+        scope | {"locale": "en-us"},
+        scope | {"since_days": 0},
+        scope | {"since_days": True},
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse(invalid)
+    settings = {"api_endpoint": origin, "access_token": {"env": "FYRR_ZENDESK_ACCESS_TOKEN"}}
+    with pytest.raises(ConfigError, match="fixed"):
+        synced(settings, scope, {})
+    assert check_source("zendesk", settings, scope, "sync")["code"] == "source_config_invalid"
+
     monkeypatch.setenv("FYRR_ZENDESK_ACCESS_TOKEN", " ")
     with pytest.raises(ValueError, match="zendesk_token_invalid"):
         run("content", tickets=[42], token=True)
@@ -437,3 +460,308 @@ def test_ticket_access(zendesk, monkeypatch):
     replies[primary] = views["partial"].copy()
     with pytest.raises(ValueError, match="zendesk_pagination_invalid"):
         next(synced(settings, scope, known).permissions(None))
+
+
+def export(after, *tickets, end=True):
+    return {"tickets": tickets, "after_cursor": after, "end_of_stream": end}
+
+
+def comments(*items):
+    return {"comments": items, "meta": {"has_more": False}}
+
+
+def edited_comments(body):
+    return comments(COMMENT | {"public": False}, {"id": 8, "public": True, "plain_body": body})
+
+
+@pytest.mark.parametrize("refresh", [False, True], ids=["export", "refresh"])
+@pytest.mark.parametrize(
+    ("subject", "pages", "limits"),
+    [
+        pytest.param("A\ud83e", [edited_comments("東京\ud83e")], {}, id="surrogate"),
+        pytest.param("A", [edited_comments("B\0")], {}, id="nul-reply"),
+        pytest.param("A\0", [], {}, id="nul-subject"),
+        pytest.param("A", [edited_comments("🦊" * 8)], {"document_max_bytes": 32}, id="document"),
+        pytest.param("A", [edited_comments("B" * 4096)], {"max_bytes": 4096}, id="batch"),
+        pytest.param(
+            "A",
+            [edited_comments("B" * 4096)],
+            {"change_max_bytes": 4096, "record_bytes": 64},
+            id="prepare",
+        ),
+        pytest.param("A", [comments(COMMENT | {"html_body": "x" * 8192})] * 7, {}, id="response"),
+    ],
+)
+def test_ticket_export_removals(zendesk, monkeypatch, refresh, subject, pages, limits):
+    _, calls, origin, replies = zendesk
+    settings = {"api_endpoint": origin, "access_token": {"env": "FYRR_ZENDESK_ACCESS_TOKEN"}}
+    token = "Bearer test-bearer"
+    now = 1_800_000_000
+    monkeypatch.setattr("fyrr_connectors.zendesk.connector.time", lambda: now)
+    monkeypatch.setattr("fyrr_connectors._http.MAX_RESPONSE", 8192)
+
+    def read(cursor, known, *pages):
+        replies[token] = list(pages)
+        bounds = replace(testkit.DEFAULT_LIMITS, **limits)
+        source = synced(settings, {"tickets": ["*"]}, known, fixed=True, limits=bounds)
+        [batch] = source.content(cursor)
+        assert not replies[token]
+        return batch
+
+    tickets = [TICKET | {"id": i} for i in (42, 43, 44)]
+    old = comments(COMMENT)
+    first = read(None, {}, export("a", *tickets), old, old, old)
+    known = {r["root_id"]: r["source_revision"] for r in first.changes.to_pylist()}
+    tickets[0] = TICKET | {"subject": subject}
+    tickets[1] = {"id": 43, "status": "deleted"}
+    updates = [export("b", *tickets)]
+    if refresh:
+        now += 900
+        updates = [export("a"), {"tickets": tickets}]
+    changed = read(first.cursor, known, *updates, *pages, edited_comments("Answer"))
+    if len(pages) > 1:
+        assert calls[-2][1] == {"page[size]": ["1"]}
+    after, _, marker = json.loads(changed.cursor.split(":", 1)[1])
+    assert (after, marker) == (("a", 44) if refresh else ("b", 0))
+    unusual, deleted, edited = changed.changes.to_pylist()
+    assert unusual["root_id"] == "zendesk:ticket:42"
+    if "\ud83e" in subject:
+        assert unusual["title"] == "A?"
+        assert [s["text"] for s in unusual["sections"]] == ["A?", "東京?"]
+    else:
+        assert unusual["op"] == "delete"
+    assert (deleted["op"], deleted["root_id"]) == ("delete", "zendesk:ticket:43")
+    assert (edited["op"], edited["root_id"]) == ("upsert", "zendesk:ticket:44")
+    assert [s["text"] for s in edited["sections"]] == ["Přístup", "Answer"]
+
+
+@pytest.mark.parametrize("refresh", [False, True], ids=["export", "refresh"])
+def test_oversized_ticket_pages(zendesk, monkeypatch, refresh):
+    _, calls, origin, replies = zendesk
+    settings = {"api_endpoint": origin, "access_token": {"env": "FYRR_ZENDESK_ACCESS_TOKEN"}}
+    monkeypatch.setattr("fyrr_connectors._http.MAX_RESPONSE", 1024)
+    now = 1_800_000_000
+    monkeypatch.setattr("fyrr_connectors.zendesk.connector.time", lambda: now)
+    known = {}
+
+    def read(cursor, *pages):
+        calls.clear()
+        replies["Bearer test-bearer"] = list(pages)
+        [batch] = synced(settings, {"tickets": ["*"]}, known, fixed=True).content(cursor)
+        return batch
+
+    other = TICKET | {"id": 43}
+    first = read(None, export("a", TICKET, other), comments(COMMENT), comments(COMMENT))
+    known.update((r["root_id"], r["source_revision"]) for r in first.changes.to_pylist())
+    large = TICKET | {"description": "x" * 1024}
+    if refresh:
+        now += 900
+        big = {"tickets": [large, other]}
+        with pytest.raises(ValueError, match="response_limit"):
+            read(first.cursor, export("a"), big, {"tickets": [large]})
+        pages = [export("a"), big, {"tickets": []}, {"tickets": []}, {"tickets": [other]}]
+    else:
+        big = export("b", large)
+        with pytest.raises(ValueError, match="response_limit"):
+            read(first.cursor, *[big] * 10)
+        assert calls[-1][1]["per_page"] == ["1"]
+        pages = [big, export("b", {"id": 42, "status": "deleted"}, other)]
+    changed = read(first.cursor, *pages, edited_comments("Answer"))
+    if refresh:
+        assert [q["ids"] for _, q in calls[1:-1]] == [["42,43"], ["42"], ["42"], ["43"]]
+    else:
+        assert calls[1][1] == {**calls[0][1], "cursor": ["a"], "per_page": ["500"]}
+    after, _, marker = json.loads(changed.cursor.split(":", 1)[1])
+    assert (after, marker) == (("a", 43) if refresh else ("b", 0))
+    deleted, edited = changed.changes.to_pylist()
+    assert (deleted["op"], deleted["root_id"]) == ("delete", "zendesk:ticket:42")
+    assert [s["text"] for s in edited["sections"]] == ["Přístup", "Answer"]
+
+
+@pytest.mark.parametrize("path", ["export", "refresh", "unordered"])
+def test_ticket_request_budget(zendesk, monkeypatch, path):
+    _, calls, origin, replies = zendesk
+    settings = {"api_endpoint": origin, "access_token": {"env": "FYRR_ZENDESK_ACCESS_TOKEN"}}
+    now = 1_800_000_000
+    monkeypatch.setattr("fyrr_connectors.zendesk.connector.time", lambda: now)
+    monkeypatch.setattr("fyrr_connectors.zendesk.connector._REFRESH_SIZE", 2)
+    refresh = path != "export"
+    budget = 5 if refresh else 4
+    monkeypatch.setattr("fyrr_connectors._http.MAX_PAGES", budget)
+    known = {}
+
+    def read(cursor, *pages):
+        calls.clear()
+        replies["Bearer test-bearer"] = list(pages)
+        batches = list(synced(settings, {"tickets": ["*"]}, known, fixed=True).content(cursor))
+        assert len(calls) == len(pages) <= budget
+        rows = [r for batch in batches for r in batch.changes.to_pylist()]
+        known.update((r["root_id"], r["source_revision"]) for r in rows if r["op"] == "upsert")
+        return batches[-1].cursor if batches else cursor, rows
+
+    other = TICKET | {"id": 43}
+    start, _ = read(None, export("a", TICKET, other), comments(COMMENT), comments(COMMENT))
+    private = COMMENT | {"public": False}
+    more = {"comments": [private], "meta": {"has_more": True, "after_cursor": "more"}}
+    edit = comments(COMMENT | {"id": 8, "plain_body": "Updated"})
+    hidden = comments(private | {"id": 8})
+    pages = [export("b", TICKET, other)]
+    if refresh:
+        now += 900
+        tickets = [other, TICKET] if path == "unordered" else [TICKET, other]
+        pages = [export("a"), {"tickets": tickets}]
+    saved, [changed] = read(start, *pages, more, edit, more)
+    if path == "unordered":
+        # Ticket 43 was complete but 42 was not. Advancing past 43 would skip 42.
+        assert changed["root_id"] == "zendesk:ticket:43"
+        saved, [changed] = read(
+            saved, export("a"), {"tickets": [TICKET]}, more, edit, {"tickets": [other]}
+        )
+        assert calls[1][1] == {"ids": ["42"]}
+    assert saved != start and changed["root_id"] == "zendesk:ticket:42"
+    if refresh:
+        done, rows = read(saved, export("a"), {"tickets": [other]}, more, hidden)
+        assert calls[1][1] == {"ids": ["43"]}
+    else:
+        saved, rows = read(saved, export("half", TICKET, end=False), more, edit)
+        assert not rows and calls[0][1]["cursor"] == ["a"] and calls[0][1]["per_page"] == ["1"]
+        done, rows = read(saved, export("b", other), more, hidden)
+        assert calls[0][1]["cursor"] == ["half"]
+    assert [(r["op"], r["root_id"]) for r in rows] == [("delete", "zendesk:ticket:43")]
+    assert read(done, export("a" if refresh else "b")) == (done, [])
+
+
+def test_ticket_export(zendesk, monkeypatch):
+    _, calls, origin, replies = zendesk
+    settings = {"api_endpoint": origin, "access_token": {"env": "FYRR_ZENDESK_ACCESS_TOKEN"}}
+    scope = {"tickets": ["*"], "since_days": 30}
+    known = {}
+    now = 1_800_000_000
+    token = "Bearer test-bearer"
+    path = "/api/v2/incremental/tickets/cursor"
+
+    def read(cursor, *pages):
+        calls.clear()
+        replies[token] = list(pages)
+        return synced(settings, scope, known, fixed=True).content(cursor)
+
+    closed = TICKET | {"id": 43, "status": "closed"}
+    archived = closed | {"id": 44, "archived": True}
+    private = COMMENT | {"public": False, "plain_body": "internal"}
+    reply = {
+        "id": 8,
+        "public": True,
+        "plain_body": "Answer",
+        "attachments": [{"file_name": "secret"}],
+    }
+    for status in (401, 403):
+        with pytest.raises(ValueError, match="http_failure"):
+            next(read(None, (status, {})))
+    monkeypatch.setattr("fyrr_connectors.zendesk.connector.time", lambda: now)
+    monkeypatch.setattr("fyrr_connectors._http.MAX_RESPONSE", 4096)
+    notes = [private | {"id": i} for i in range(9, 108)]
+    stream = read(
+        None,
+        export("large", TICKET | {"description": "x" * 4096}),
+        export("a+/=", TICKET, end=False),
+        {"comments": [COMMENT], "meta": {"has_more": True, "after_cursor": "more"}},
+        comments(*notes, reply),
+        {"comments": notes[:50], "meta": {"has_more": True, "after_cursor": "next"}},
+        comments(*notes[50:], reply),
+        (403, {}),
+    )
+    first = next(stream)
+    assert [query for _, query in calls[-2:]] == [
+        {"page[size]": ["50"], "page[after]": [cursor]} for cursor in ("more", "next")
+    ]
+    [opened] = first.changes.to_pylist()
+    assert opened["root_id"] == "zendesk:ticket:42"
+    assert [s["text"] for s in opened["sections"]] == ["Přístup", "東京 🦊", "Answer"]
+    assert "secret" not in str(opened) and "internal" not in str(opened)
+    known[opened["root_id"]] = opened["source_revision"]
+    with pytest.raises(ValueError, match="http_failure"):
+        next(stream)
+    assert calls[0] == (
+        path,
+        {"support_type_scope": ["all"], "start_time": [str(now - 30 * 86400)]},
+    )
+    assert calls[1] == (path, {**calls[0][1], "per_page": ["500"]})
+    assert calls[-1] == (
+        path,
+        {"support_type_scope": ["all"], "cursor": ["a+/="], "per_page": ["500"]},
+    )
+
+    for broken in (
+        export("a+/=", closed, end=False),
+        export("b", closed, end=1),
+        export("", closed),
+        export("b", closed) | {"partial": True},
+        export("b", closed, closed),
+    ):
+        with pytest.raises(ValueError, match="invalid"):
+            next(read(first.cursor, broken))
+    [last] = read(
+        first.cursor,
+        export("b", closed, archived, {"id": 45, "is_public": False}),
+        comments(COMMENT, reply),
+        comments(COMMENT),
+    )
+    assert calls[0] == (path, {"support_type_scope": ["all"], "cursor": ["a+/="]})
+    assert len(calls) == 3
+    rows = last.changes.to_pylist()
+    assert [(r["root_id"], r["status"]) for r in rows] == [
+        ("zendesk:ticket:43", "closed"),
+        ("zendesk:ticket:44", "closed"),
+    ]
+    known.update((r["root_id"], r["source_revision"]) for r in rows)
+    assert not list(read(last.cursor, export("b")))
+    assert calls == [(path, {"support_type_scope": ["all"], "cursor": ["b"]})]
+
+    [changed] = read(
+        last.cursor, export("c", TICKET, {"id": 44, "status": "deleted"}), comments(private, reply)
+    )
+    updated, deleted = changed.changes.to_pylist()
+    assert updated["source_revision"] != opened["source_revision"]
+    assert [s["text"] for s in updated["sections"]] == ["Přístup", "Answer"]
+    assert (deleted["op"], deleted["root_id"]) == ("delete", "zendesk:ticket:44")
+    known[updated["root_id"]] = updated["source_revision"]
+    del known[deleted["root_id"]]
+
+    # Zendesk did not repeat either ticket after the last reply went private or was redacted.
+    monkeypatch.setattr("fyrr_connectors.zendesk.connector._REFRESH_SIZE", 1)
+    now += 900
+    [sweep] = read(changed.cursor, export("c"), {"tickets": [TICKET]}, comments(private))
+    [removed] = sweep.changes.to_pylist()
+    assert (removed["op"], removed["root_id"]) == ("delete", opened["root_id"])
+    assert not list(read(sweep.cursor, export("c")))
+    assert calls == [(path, {"support_type_scope": ["all"], "cursor": ["c"]})]
+    now += 900
+    [sweep] = read(
+        sweep.cursor,
+        export("c"),
+        {"tickets": [closed]},
+        comments(COMMENT | {"plain_body": "redacted"}),
+    )
+    assert calls[1] == ("/api/v2/tickets/show_many", {"ids": ["43"]})
+    [edited] = sweep.changes.to_pylist()
+    assert [s["text"] for s in edited["sections"]] == ["Přístup", "redacted"]
+    del known[removed["root_id"]]
+    known[edited["root_id"]] = edited["source_revision"]
+
+    # Reserve enough requests for the next export page. A scope change starts over,
+    # retaining the earlier layout until the last page has been processed.
+    del scope["since_days"]
+    with monkeypatch.context() as patch:
+        patch.setattr("fyrr_connectors._http.MAX_PAGES", 2)
+        [partial] = read(sweep.cursor, export("d", closed, end=False), comments(COMMENT))
+    assert calls[0] == (path, {"support_type_scope": ["all"], "start_time": ["0"]})
+    [saved] = partial.changes.to_pylist()
+    known[saved["root_id"]] = saved["source_revision"]
+    known["zendesk:ticket:43:comment:7"] = "old layout"
+    known["zendesk:ticket:42"] = "old scope"
+    [complete] = read(partial.cursor, export("e"))
+    assert calls == [(path, {"support_type_scope": ["all"], "cursor": ["d"]})]
+    assert {r["root_id"] for r in complete.changes.to_pylist() if r["op"] == "delete"} == {
+        "zendesk:ticket:42",
+        "zendesk:ticket:43:comment:7",
+    }

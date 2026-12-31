@@ -192,7 +192,6 @@ def task(rows, name, **checks):
     row.update(status="passed" if checks and all(checks.values()) else "failed", metrics=checks)
 
 
-FRESHNESS = ("a.rs", "a.py", "a.pyi", "py-script", "a.ts", "a.tsx")
 SIGNATURES = {
     "a.rs": "fn Needle()",
     "a.py": "def Needle():",
@@ -309,7 +308,43 @@ def syntax(path, data, info):
 SCIP = FACTORY / "code_scip/fixtures"
 # Independent call token and definition byte spans. None requires uncertain dispatch.
 BINDING = ("generated.ts", (44, 49))
-CALLS = {
+ByteSpan = tuple[int, int]
+CALLS: dict[str, tuple[str, dict[ByteSpan, tuple[str, ByteSpan] | None]]] = {
+    **{
+        f"A.{ext}": (
+            path,
+            {(180, 185): (path, (72, 77)), (198, 203): (path, (104, 109)), (222, 227): None},
+        )
+        for ext, path in (("java", "Orders.java"), ("cs", "Orders.cs"))
+    },
+    "A.kt": (
+        "Orders.kt",
+        {
+            (128, 133): ("Orders.kt", (45, 50)),
+            (141, 146): ("Orders.kt", (66, 71)),
+            (160, 165): None,
+        },
+    ),
+    "A.scala": (
+        "Orders.scala",
+        {
+            (190, 195): ("Orders.scala", (71, 76)),
+            (203, 208): ("Orders.scala", (110, 115)),
+            (222, 227): None,
+        },
+    ),
+    "a.swift": (
+        "orders.swift",
+        {
+            (138, 143): ("orders.swift", (47, 52)),
+            (151, 156): ("orders.swift", (71, 76)),
+            (170, 175): None,
+        },
+    ),
+    "a.php": ("orders.php", {(71, 76): ("orders.php", (15, 20)), (91, 96): None}),
+    "a.lua": ("orders.lua", {(71, 76): ("orders.lua", (15, 20)), (88, 93): None}),
+    "a.rb": ("orders.rb", {(71, 81): None, (93, 103): None}),
+    "a.sh": ("orders.sh", {(44, 49): None, (56, 60): None}),
     "a.c": ("meter.c", {(134, 139): ("meter.c", (36, 41)), (145, 151): None}),
     "a.cpp": (
         "orders.cpp",
@@ -327,6 +362,7 @@ CALLS = {
             (152, 157): ("client.go", (76, 81)),
             (239, 245): ("client.go", (116, 122)),
             (258, 263): None,
+            (438, 443): ("client.go", (306, 311)),
         },
     ),
     "a.rs": (
@@ -359,7 +395,14 @@ CALLS = {
 USES = {
     "a.c": {(109, 114): ("meter.c", (36, 41))},
     "a.cpp": {(392, 397): ("orders.cpp", (197, 202))},
-    "a.go": {(208, 213): ("client.go", (76, 81))},
+    "a.go": {
+        (180, 186): ("client.go", (21, 27)),
+        (208, 213): ("client.go", (76, 81)),
+        (298, 304): ("client.go", (275, 281)),
+        (350, 356): ("client.go", (275, 281)),
+        (377, 382): ("client.go", (342, 347)),
+        (429, 435): ("client.go", (362, 368)),
+    },
     "a.rs": {
         (4, 5): ("src/a.rs", (0, 44)),
         (11, 12): ("src/b.rs", (0, 18)),
@@ -422,30 +465,81 @@ def calls(view, path, gold, references=None):
     return row
 
 
-def walks(rows, original, changed):
-    lib = "src/lib.rs"
-    sample = PROJECT, lib, (40, 46)
-    run = PROJECT, "src/a.rs", (25, 28)
-    a = PROJECT, "src/a.rs", (7, 12)
-    b = PROJECT, "src/b.rs", (7, 12)
-    direct = graph.Edge(sample, (PROJECT, lib, (101, 106)), b, "confirmed_call")
-    local = graph.Edge(run, (PROJECT, "src/a.rs", (33, 38)), a, "confirmed_call")
-    via_run = graph.Edge(sample, (PROJECT, lib, (148, 151)), run, "confirmed_call")
-    incoming, outgoing, uncertain = True, True, True
-    for view, target in ((original, a), (changed, b)):
-        alias = graph.Edge(sample, (PROJECT, lib, (85, 90)), target, "confirmed_call")
-        expected = [alias, direct, via_run, local]
-        for retry in (a, b):
-            incoming &= view.walk(retry, incoming=True) == [
-                e for e in expected if e.target == retry
-            ]
-        outgoing &= view.walk(sample, incoming=False) == expected[:3]
-        site = PROJECT, lib, (136, 137)
-        uncertain &= [e for e in view.edges if e.use == site] == [
-            graph.Edge(sample, site, None, "possible_invocation")
-        ]
-    task(rows, "callers", exact=incoming, indirect=uncertain)
-    task(rows, "callees", exact=outgoing, indirect=uncertain)
+def walks(rows, original, changed, python, web, go):
+    def call(path, caller, use, target):
+        owner = (PROJECT, path, caller) if caller else None
+        return graph.Edge(owner, (PROJECT, path, use), (PROJECT, *target), "confirmed_call")
+
+    def labelled(key, *owners):
+        # Caller spans in source order for the confirmed tokens already labelled in CALLS.
+        path, sites = CALLS[key]
+        direct = sorted((use, target) for use, target in sites.items() if target)
+        return [call(path, owner, *site) for owner, site in zip(owners, direct, strict=True)]
+
+    sample = (40, 46)
+    alias, direct, via_run = labelled("a.rs", sample, sample, sample)
+    local = call("src/a.rs", via_run.target[2], (33, 38), alias.target[1:])
+    rust = [direct, via_run, local]
+    (retry,) = labelled("a.py", (60, 63))
+    api = [
+        retry,
+        call("api/m.py", (75, 77), (102, 108), ("api/x.py", (4, 10))),
+        call("api/m.py", (75, 77), (113, 118), ("api/__init__.py", (4, 9))),
+        call("rebound.py", None, (435, 439), ("rebound.py", (366, 370))),
+        call("rebound.py", None, (693, 699), retry.target[1:]),
+    ]
+    client = [
+        *labelled("a.ts", (218, 223), (312, 317)),
+        *labelled("a.tsx", (49, 53)),
+        *labelled("a.jsx", (49, 54)),
+        *labelled("a.js", (49, 53)),
+    ]
+    go_calls = labelled("a.go", (116, 122), (169, 172), (391, 399))
+    builds = [
+        ("", go, go_calls),
+        ("a/", original, [alias, *rust]),
+        ("b/", changed, [replace(alias, target=direct.target), *rust]),
+        ("", python, api),
+        ("", web, client),
+    ]
+
+    # Client embeds Alias, which names Worker. Check the owners of the two
+    # type references as well as the method selected on the Client literal.
+    def go_ref(owner, use):
+        site = PROJECT, "client.go"
+        return graph.Edge((*site, owner), (*site, use), (PROJECT, *USES["a.go"][use]), "reference")
+
+    embedded = [go_ref((362, 368), (377, 382)), go_ref((342, 347), (350, 356)), go_calls[-1]]
+    sites = {edge.use for edge in embedded}
+    rows["fyrr/a.go/embed"] = check(
+        2238,
+        "Lose the embedded alias or select the interface method",
+        embedded,
+        [e for e in go.edges if e.use in sites],
+    )
+    site = PROJECT, "src/lib.rs", (136, 137)
+    uncertain = all(
+        [e for e in view.edges if e.use == site]
+        == [graph.Edge(alias.caller, site, None, "possible_invocation")]
+        for view in (original, changed)
+    )
+    for name, incoming in (("callers", True), ("callees", False)):
+        checks: dict[str, bool] = {}
+        for prefix, view, expected in builds:
+            seeds: dict[tuple, Counter] = {seed: Counter() for seed in view.definitions}
+            for edge in expected:
+                seed = edge.target if incoming else edge.caller
+                if seed is not None:
+                    seeds.setdefault(seed, Counter())[edge] += 1
+            for seed, delta in seeds.items():
+                if not incoming:
+                    checks.setdefault(prefix + seed[1], True)
+                delta.subtract(view.walk(seed, incoming=incoming))
+                # Incoming walks can share a target across dialects.
+                for edge, count in delta.items():
+                    path = prefix + (edge.use if incoming else seed)[1]
+                    checks[path] = checks.get(path, True) and count == 0
+        task(rows, name, exact=all(checks.values()), indirect=uncertain, **checks)
 
 
 def contract_checks(rows, web, api, schema):
@@ -456,7 +550,7 @@ def contract_checks(rows, web, api, schema):
     origin = (client, *BINDING)
     handler = (service, "service.py", (4, 9))
 
-    def links(stamp, data):
+    def links(stamp, data, *, hidden=None, current=heads):
         contract = (
             (client, web.stamp),
             (service, stamp),
@@ -466,8 +560,12 @@ def contract_checks(rows, web, api, schema):
             digest,
             data,
         )
-        view = graph.View(indexes, heads, lambda *_: True, contract=contract)
-        return [e for e in view.edges if e.kind == "service_contract"]
+
+        def allowed(p, path):
+            return (p, path) != hidden
+
+        view = graph.View(indexes, current, allowed, contract=contract if data else None)
+        return [e for e in view.edges if e.target and e.target[0] != e.use[0]]
 
     try:
         rejected = not links(api.stamp, schema + b" ")
@@ -479,6 +577,15 @@ def contract_checks(rows, web, api, schema):
         linked=links(api.stamp, schema)
         == [graph.Edge(origin, origin, handler, "service_contract")],
         schema=rejected,
+        isolated=not links(api.stamp, None),
+        revoked=all(
+            not links(api.stamp, schema, hidden=site)
+            for site in ((client, "openapi.json"), origin[:2], handler[:2])
+        ),
+        stale=all(
+            not links(api.stamp, schema, current=heads | {p: replace(head, dependencies="new")})
+            for p, head in heads.items()
+        ),
         build=not links(replace(api.stamp, config="other"), schema),
     )
 
@@ -532,12 +639,20 @@ def references(rows, files, read):
         if path in excerpts.EXCERPTS:
             stamp = graph.Stamp(path, "matrix", "lock")
             companion = excerpts.companion(path, stamp, hashes, read)
-            current = graph.View({PROJECT: companion}, {PROJECT: stamp}, lambda *_: True)
-        else:
-            current = views[key]
+            views[key] = graph.View({PROJECT: companion}, {PROJECT: stamp}, lambda *_: True)
+        elif key == "a.sh":
+            stamp = graph.Stamp(path, "syntax", "lock")
+            source = read({path: (matrix / path).read_bytes()})
+            shell = graph.load(stamp, source, parse, artifact=None)
+            views[key] = graph.View({PROJECT: shell}, {PROJECT: stamp}, lambda *_: True)
+        current = views[key]
+        # Dynamic-only probes must also have zero exact references.
+        if not any(gold.values()):
+            rows[f"fyrr/{key}/call"] = calls(current, path, gold, {})
+            continue
         rows[f"fyrr/{key}/call"] = calls(current, path, gold)
         covered = current.coverage[PROJECT, path].semantic_coverage
-        resolved = calls(current, path, gold, USES[key])
+        resolved = calls(current, path, gold, USES.get(key, {}))
         resolved["metrics"]["coverage"] = covered
         if covered != (sum(bool(t) for t in gold.values()), len(gold)):
             resolved["status"] = "failed"
@@ -547,7 +662,7 @@ def references(rows, files, read):
 
     path, gold = CALLS["a.rs"]
     changed, second, _, edited = build("b", (".rs",))
-    walks(rows, rust, changed)
+    walks(rows, rust, changed, python, web, views["a.go"])
     missing = rust.coverage[PROJECT, "src/extra.rs"]
     try:
         graph.load(index.stamp, edited, parse, artifact=manifest)
@@ -718,19 +833,35 @@ def branch_checks(rows, work, writer, ann, ben, read, search):
     )
 
 
-def revisions(rows, files, docs, work, writer, ann, ben):
+def revisions(rows, files, docs, queries, work, writer, ann, ben):
     upstream = publication.Source(work / "upstream")
     fork = publication.Source(work / "fork")
     for repo in (upstream, fork):
         repo.initialize(writer)
         repo.access(writer, 1, ["usr:ann", "usr:ben"], minimum=1)
 
+    def complete(page):
+        meta = page["metadata"]
+        return not (
+            page["next_cursor"]
+            or page["document_changed"]
+            or meta["stale_version"]
+            or meta["degraded"]
+            or meta["omitted_bytes"]
+        )
+
     def read(repo, user, version, path):
         try:
             page = repo.fetch(user, writer, version, path)
         except publication.Unavailable:
             return None
-        return [r["text"].encode() for d in page["documents"] for r in d["records"]]
+        documents = page["documents"]
+        if not complete(page) or any(
+            d["source_id"] != "_api" or d["root_id"] != "file:" + path or not d["records"]
+            for d in documents
+        ):
+            return False  # Neither a refusal (None) nor a confirmed absence ([]).
+        return [r["text"].encode() for d in documents for r in d["records"]]
 
     def search(source, user, version, word):
         try:
@@ -739,7 +870,7 @@ def revisions(rows, files, docs, work, writer, ann, ben):
             return None
 
     # Keep the shebang first. A multibyte comment separates byte and character offsets.
-    original = {}
+    original = {p: docs[p]["text"].encode() for p in queries}
     for p, sig in SIGNATURES.items():
         if p == NOTEBOOK:
             original[p] = (
@@ -761,9 +892,13 @@ def revisions(rows, files, docs, work, writer, ann, ben):
     first = publish(writer, upstream, 1, original)
     other = publish(writer, fork, 1, {"a.rs": b"fn fork() {}"})
     branch = branch_checks(rows, work, writer, ann, ben, read, search)
+    checks = {}
     for path, data in original.items():
-        info: dict = {}
         fetched = read(upstream, ben, first, path)
+        checks[path] = dict(original=fetched == [data])
+        if path not in SIGNATURES:
+            continue
+        info: dict = {}
         extract(path, b"".join(fetched or []), info)
         row = rows[f"fyrr/{path}/syntax"]
         variant = syntax(path, data, info)
@@ -797,43 +932,58 @@ def revisions(rows, files, docs, work, writer, ann, ben):
         owner=read(upstream, ann, grant, "a.rs") == before,
     )
     task(rows, "repos", **separate)
-    moved = {"č/" + p: original[p].replace(b"Needle", b"Moved") for p in FRESHNESS}
+    for p in original:
+        checks[p]["revoked"] = read(upstream, ben, grant, p) is None
+    moved = {"č/" + p: data.replace(queries[p].encode(), b"Moved") for p, data in original.items()}
     new = publish(writer, upstream, 2, moved)
-    for p in FRESHNESS:
+    pinned = (
+        first.event == first.grant == 1
+        and first.revision == "1" * 40
+        and grant == replace(first, grant=2)
+        and new == replace(grant, event=2, revision="2" * 40)
+        and upstream.status() == (new, None)
+    )
+    for p, data in original.items():
         target = "č/" + p
-        result = check(
+        rows[f"fyrr/{p}/freshness"] = check(
             2236,
             "Serve previous blob after rename",
             [moved[target]],
             read(upstream, ann, new, target),
         )
-        if read(upstream, ann, grant, p) is not None or read(upstream, ann, new, p) != []:
-            result["status"] = "failed"
-        rows[f"fyrr/{p}/freshness"] = result
-        files[p]["freshness"] = result["status"]
+        checks[p].update(
+            edited=moved[target] != data,
+            pinned=pinned,
+            obsolete=read(upstream, ann, grant, p) is None,
+            obsolete_target=read(upstream, ann, grant, target) is None,
+            absent=read(upstream, ann, new, p) == [],
+            denied=read(upstream, ben, new, target) is None,
+        )
     removed = publish(writer, upstream, 3, {})
-
-    def gone(path):
+    for p, facts in checks.items():
+        path = "č/" + p
         # The adapter rejects a removed generation before it reaches the reader.
         page = writer.fetch(
             new.namespace, dict(source_id="_api", root_id="file:" + path, consistency="strong")
         )
-        meta = page["metadata"]
-        return not (
-            page["documents"]
-            or page["next_cursor"]
-            or meta["stale_version"]
-            or meta["degraded"]
-            or meta["omitted_bytes"]
+        facts.update(
+            deleted=complete(page) and not page["documents"],
+            removed=removed == replace(new, event=3, revision=None),
+            current=read(upstream, ann, removed, path) is None,
+            stale=read(upstream, ann, new, path) is None,
         )
+        result = rows[f"fyrr/{p}/freshness"]
+        result["metrics"].update(facts)
+        if not all(facts.values()):
+            result["status"] = "failed"
 
     task(
         rows,
         "repo.remove",
         removed=removed.revision is None,
-        deleted=all(gone(path) for path in moved),
-        current=read(upstream, ann, removed, "č/a.rs") is None,
-        stale=read(upstream, ann, new, "č/a.rs") is None,
+        deleted=all(c["deleted"] for c in checks.values()),
+        current=all(c["current"] for c in checks.values()),
+        stale=all(c["stale"] for c in checks.values()),
     )
 
     def verified(source):
@@ -2707,7 +2857,7 @@ def replay(binary, reader, work, rows, files, docs, queries):
                 ev.read("ben", "query", query="ForbiddenContent", retrieval="lexical"),
                 ev.read("ben", "fetch", source_id="_api", root_id="ForbiddenRepo"),
             )
-            revisions(rows, files, docs, work, writer, ann, ben)
+            revisions(rows, files, docs, queries, work, writer, ann, ben)
             symbol_checks(rows, writer, ann, ben)
             history_checks(rows, writer, ann, ben)
             combined(rows, work, writer, ann, ben, url, keys["ann"])
@@ -2732,6 +2882,7 @@ def replay(binary, reader, work, rows, files, docs, queries):
         reader_writes=writes,
         valid=valid,
         http_429=statuses[429],
+        http_errors={code: n for code, n in statuses.items() if code >= 400},
         index=ready - started,
         read=done - ready,
     )
@@ -2829,6 +2980,8 @@ def run(binary, download=False):
                 if row != rows[key]:
                     rows[key].update(status="failed", reader_only=row)
 
+    for path in queries:
+        files[path]["freshness"] = rows[f"fyrr/{path}/freshness"]["status"]
     with binary.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
     verdict = release(rows)

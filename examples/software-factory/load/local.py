@@ -40,8 +40,7 @@ class Local:
         )
         for var in ("LOAD_HASH", "LOAD_ENCRYPT", "LOAD_OPERATOR"):
             self.env[var] = secrets.token_hex(32)
-        self.writer = fixture["free_address"]()
-        self.reader = fixture["free_address"]()
+        self.writer, self.reader = bench["free_addresses"](2)
         self.server: Any = None
         self.settings = f"""[namespace]
 name = "eval"

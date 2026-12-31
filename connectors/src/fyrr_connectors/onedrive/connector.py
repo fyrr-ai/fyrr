@@ -1,11 +1,13 @@
 """Files in a OneDrive folder or tree."""
 
 import re
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
+from time import monotonic
 from typing import Self
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
@@ -18,11 +20,12 @@ from .._graph import pages
 from .._graph_access import GraphSnapshot, TokenSettings
 from .._item_scan import ItemError
 from .._profiles import Principal
-from .._snapshot import Document, File, Grant
+from .._snapshot import MAX_KNOWN, Document, File, Grant
 from ..arrow import Upsert, _instant, document_changes
+from ..config import ConfigError
 from ..connector import ContentBatch, ContentBatcher, ScopeT
-from ..validate import MAX_CURSOR_BYTES, MAX_URI_BYTES, check_text
-from .config import GRAPH_ID, Scope, Settings, canonical_drive_id
+from ..validate import MAX_CURSOR_BYTES, MAX_ID_BYTES, MAX_URI_BYTES, check_text
+from .config import GRAPH_ID, Drive, Scope, Settings, canonical_drive_id
 
 MAX_DEPTH = 100
 _ITEM_STATUSES = FileScan._item_statuses | {400, 413, 422, 451}
@@ -60,7 +63,7 @@ class _File:
     malware: bool
 
 
-def _identity(item, scope: Scope, folder: str) -> str | None:
+def _identity(item, scope: Drive, folder: str) -> str | None:
     if isinstance(item, dict):
         if "error" not in item and any(
             isinstance(item.get(k), dict) for k in ("remoteItem", "deleted", "package")
@@ -92,7 +95,7 @@ def _child_count(folder: dict) -> int | None:
     return count
 
 
-def _drive_root(api, scope: Scope) -> tuple[str, int | None]:
+def _drive_root(api, scope: Drive) -> tuple[str, int | None]:
     # Resolve the alias once so parent checks use the actual driveItem ID.
     info = api.get(
         f"/v1.0/drives/{scope.drive_id}/root",
@@ -118,7 +121,39 @@ def _drive_root(api, scope: Scope) -> tuple[str, int | None]:
     return root, _child_count(info["folder"])
 
 
-def _file(item, scope: Scope, identity: str) -> _File | None:
+def delta_items(api, scope: Drive, *, walk=None) -> dict[str, dict]:
+    """The last state of each live file in one complete library enumeration."""
+    files: dict[str, dict] = {}
+    path = f"/v1.0/drives/{scope.drive_id}/root/delta"
+    entries = (
+        pages(api, path, params=_FIELDS, entry_limit_error=ValueError("document_limit"))
+        if walk is None
+        else walk(path)
+    )
+    for item in entries:
+        identity = item.get("id")
+        if "error" in item or not isinstance(identity, str) or not re.fullmatch(GRAPH_ID, identity):
+            raise ValueError("onedrive_item_invalid")
+        # A move, replacement or deletion can repeat an ID across pages.
+        files.pop(identity, None)
+        if any(isinstance(item.get(k), dict) for k in ("deleted", "remoteItem", "package")):
+            continue
+        if isinstance(item.get("folder"), dict) and item.get("file") is None:
+            continue
+        parent = item.get("parentReference")
+        if (
+            not isinstance(item.get("file"), dict)
+            or not isinstance(parent, dict)
+            or not isinstance(folder := parent.get("id"), str)
+            or not re.fullmatch(GRAPH_ID, folder)
+            or _identity(item, scope, folder) != identity
+        ):
+            raise ValueError("onedrive_item_invalid")
+        files[identity] = item
+    return files
+
+
+def _file(item, scope: Drive, identity: str) -> _File | None:
     name = item.get("name")
     if (
         "error" in item
@@ -196,7 +231,7 @@ def _fetch(api, path, size, limit, *, _retry):
     return _read(api, path, _retry, size, limit)
 
 
-def _confirm(api, path: str, scope: Scope, file: _File) -> None:
+def _confirm(api, path: str, scope: Drive, file: _File) -> None:
     # The item ID survives moves. Recheck its parent and version after download.
     item = api.get(path, params=_FIELDS)
     if (
@@ -229,7 +264,7 @@ def _item_failure(error: ValueError) -> bool:
 
 
 def _download(
-    api, path: str, scope: Scope, file: _File, limit: int, unavailable: Callable[[], None] | None
+    api, path: str, scope: Drive, file: _File, limit: int, unavailable: Callable[[], None] | None
 ) -> bytes | None:
     # SharePoint can rewrite a file on download, so its bytes need not match its size.
     data = None
@@ -446,7 +481,7 @@ class GraphFiles(
         delegate._unavailable = self._check_primary
         return delegate
 
-    def _children(self, api, base: str, scope: Scope, folder: str) -> Iterator[tuple[dict, str]]:
+    def _children(self, api, base: str, scope: Drive, folder: str) -> Iterator[tuple[dict, str]]:
         limit = ValueError("onedrive_tree_limit" if scope.include_subfolders else "document_limit")
         for item in pages(
             api, f"{base}/{folder}/children", params=_FIELDS, entry_limit_error=limit
@@ -458,7 +493,7 @@ class GraphFiles(
             if identity is not None:
                 yield item, identity
 
-    def _walk_files(self, api, base: str, scope: Scope) -> Iterator[tuple[dict, str]]:
+    def _walk_files(self, api, base: str, scope: Drive) -> Iterator[tuple[dict, str]]:
         self._listed(0)
         if self._personal is not None:
             # A profile can see a shared child without seeing its parent.
@@ -531,12 +566,27 @@ class GraphFiles(
             for identity, folder in parents.items():
                 self._parents.setdefault(folder, set()).add(identity)
 
-    def _folder_files(self, api, scope: Scope, site: str | None = None) -> Iterator[File]:
+    def _folder_files(
+        self,
+        api,
+        scope: Drive,
+        site: str | None = None,
+        *,
+        items: dict[str, dict] | None = None,
+        owner: str | None = None,
+    ) -> Iterator[File]:
         base = f"/v1.0/drives/{scope.drive_id}/items"
         limit = min(_http.MAX_RESPONSE, self.context.limits.document_max_bytes)
         prefix = f"sharepoint:{site}:file" if site else "onedrive"
+        if owner:
+            prefix = f"onedrive:{owner}"
         kind = "sharepoint-file" if site else "onedrive-file"
-        for item, identity in self._walk_files(api, base, scope):
+        walk = (
+            self._walk_files(api, base, scope)
+            if items is None
+            else ((item, key) for key, item in items.items())
+        )
+        for item, identity in walk:
             root = f"{prefix}:{scope.drive_id}:{identity}"
             try:
                 file = _file(item, scope, identity)
@@ -580,13 +630,229 @@ class GraphFiles(
             yield doc
 
 
+def _owned_drive(api, uid: str, documents: bool) -> Drive:
+    from ..outlook.team import _counted_pages
+
+    invalid = ValueError("graph_response_invalid")
+    path = f"/v1.0/users/{uid}/drives"
+    params = {"$select": "id,driveType,owner,system"}
+    found = None
+    for drive in _counted_pages(api, path, params, invalid):
+        if drive.keys() & {"error", "@removed"}:
+            raise invalid
+        if isinstance(drive.get("system"), dict) or drive.get("driveType") == "documentLibrary":
+            continue
+        if drive.get("system") is not None:
+            raise invalid
+        match drive:
+            case {
+                "driveType": "business",
+                "id": str(key),
+                "owner": {"user": {"id": str(owner)}},
+            } if owner.lower() == uid and found is None:
+                found = Drive.parse(
+                    dict(drive_id=key, include_subfolders=True, include_documents=documents)
+                )
+            case _:
+                raise invalid
+    if not found:
+        raise invalid
+    return found
+
+
+def _owner_id(root: str) -> str:
+    return root.partition(":")[2].partition(":")[0]
+
+
+def _raise_shared(error: ValueError) -> None:
+    if (
+        str(error) in ("request_limit", "document_limit", "graph_token_invalid")
+        or getattr(error, "status", None) == 401
+    ):
+        raise error
+
+
 class OneDrive(GraphFiles[Scope]):
     Settings = Settings
     Scope = Scope
+
+    def __init__(self, context):
+        team = bool(context.scope.group_id)
+        if team and (not context.settings.app or context.permissions != "sync"):
+            raise ConfigError("scope.group_id", "team drives require app and sync")
+        super().__init__(context, team=team)
+
+    @contextmanager
+    def _group(self):
+        group = self.context.scope.group_id
+        if not group:
+            yield
+            return
+        from ..outlook.team import _members
+
+        with self._client() as api:
+            members = _members(api, group)
+            if members != _members(api, group):
+                raise ValueError("outlook_group_changed")
+            self._api = api
+            self._owners = {uid: self._graph_reader(uid) for uid in sorted(members) if members[uid]}
+            for uid in members.keys() - self._owners.keys():
+                self._unread_parts[uid] = "unreadable"
+            yield
+
+    def content(self, cursor):
+        with self._group():
+            yield from super().content(cursor)
+
+    def listing(self, cursor):
+        with self._group():
+            if self.context.scope.group_id and self.context.next_revisions is None:
+                # Without indexed roots there is no way to fill in an unread drive.
+                walked: dict[str, str] = {}
+                roots = self._roots(walked) | self._roots(walked)
+                yield from self.listing_batches(
+                    cursor, sorted(roots), lambda: not self._unread_parts
+                )
+                return
+            yield from super().listing(cursor)
+
+    def _unread_reason(self, root: str) -> str | None:
+        return self._unread_parts.get(_owner_id(root))
+
+    def _confirmed_access(self):
+        if not self.context.scope.group_id:
+            return super()._confirmed_access()
+        start = monotonic()
+        self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        with self._group():
+            # Check drives with fewer indexed files first.
+            pending = {root for root in self._known if _owner_id(root) in self._owners}
+            sizes = Counter(map(_owner_id, pending))
+            self._owners = {u: self._owners[u] for u in sorted(self._owners, key=sizes.__getitem__)}
+            # Reserve half the requests for confirmation and two minutes of the
+            # default ten-minute worker timeout for preparation and publication.
+            limited: set[str] = set()
+            halfway = (self._api.pages + _http.MAX_PAGES) // 2
+            first = self._proof(pending, halfway, start + 240, limited)
+            confirmed = self._proof(first, _http.MAX_PAGES, start + 480, limited)
+            grants = {
+                root: Grant(self._known[root], (self._owners[_owner_id(root)],))
+                for root in confirmed
+                if not self._unread_reason(root)
+            }
+            # A partial proof withholds only the unverified files. A failed
+            # drive listing above withholds the entire drive.
+            for uid in limited:
+                self._unread_parts.setdefault(uid, "document_limit")
+            return set(self._owners.values()), grants
+
+    def _proof(self, pending: set[str], stop: int, deadline: float, limited: set[str]) -> set[str]:
+        proven: set[str] = set()
+        if not pending:
+            return proven
+        # Failed attempts and waits share a minute per pass. First attempts
+        # on other files can still use up the time left for later drives.
+        budget = _http.CheckBudget(deadline, max(0, stop - self._api.pages), retry_seconds=60)
+        token = _http.check_budget.set(budget)
+        try:
+            for doc in self._scan(set()):
+                root = doc.root_id
+                if root not in pending:
+                    continue
+                if self._api.pages >= stop or monotonic() >= deadline:
+                    break
+                if isinstance(doc, File) and self._unchanged(doc, self._known):
+                    try:
+                        data = doc.read()
+                    except ItemError:
+                        data = None
+                    if (
+                        data is not None
+                        and doc.revision(data, (), self.context.limits) == self._known[root]
+                    ):
+                        proven.add(root)
+                pending.remove(root)
+            else:
+                return proven
+        except ValueError as error:
+            if str(error) not in ("request_limit", "document_limit"):
+                raise
+        except (_http.CheckLimit, TimeoutError):
+            pass
+        finally:
+            _http.check_budget.reset(token)
+        limited.update(map(_owner_id, pending))
+        return proven
+
+    def _failed_drive(self, uid: str, error: ValueError) -> None:
+        _raise_shared(error)
+        self._unread_parts[uid] = "unreadable"
+
+    @staticmethod
+    def _read_file(doc: File) -> bytes | None:
+        try:
+            return doc.read()
+        except ValueError as error:
+            _raise_shared(error)
+            # Keep the stable ID. GraphFiles checkpoints an ItemError for
+            # retry even if this file's listing stamp does not change.
+            raise ItemError(str(error)) from error
+
+    def _team_files(self) -> Iterator[File]:
+        from ..outlook.team import _counted_pages
+
+        # Resolve all owners before reading files. Conflicting claims rule out both.
+        drives: dict[str, tuple[str, Drive]] = {}
+        for uid in self._owners:
+            try:
+                drive = _owned_drive(self._api, uid, self.context.scope.include_documents)
+            except ValueError as error:
+                self._failed_drive(uid, error)
+                continue
+            assert drive.drive_id
+            if drive.drive_id in drives:
+                other, _ = drives[drive.drive_id]
+                self._unread_parts[other] = self._unread_parts[uid] = "unreadable"
+            else:
+                drives[drive.drive_id] = (uid, drive)
+
+        total = 0
+
+        def entries(path):
+            nonlocal total
+            for item in _counted_pages(
+                self._api, path, _FIELDS, ValueError("graph_response_invalid")
+            ):
+                total += 1
+                if total > _http.MAX_ENTRIES:
+                    raise ValueError("document_limit")
+                if "@removed" in item:
+                    raise ValueError("onedrive_item_invalid")
+                yield item
+
+        for uid, drive in drives.values():
+            if uid in self._unread_parts:
+                continue
+            try:
+                items = delta_items(self._api, drive, walk=entries)
+                if not items:
+                    self._unread_parts[uid] = "unreadable"
+                    continue
+                for doc in self._folder_files(self._api, drive, items=items, owner=uid):
+                    check_text("root_id", doc.root_id, MAX_ID_BYTES)
+                    if isinstance(doc, BlockedFile):
+                        yield doc
+                    else:
+                        yield replace(doc, read=partial(self._read_file, doc))
+            except ValueError as error:
+                self._failed_drive(uid, error)
 
     def documents(self) -> Iterator[File]:
         scope = self.context.scope
         if scope.include_documents:
             require_documents()
+        if scope.group_id:
+            yield from self._team_files()
+            return
         with self._session(self._client()) as api:
             yield from self._folder_files(api, scope)

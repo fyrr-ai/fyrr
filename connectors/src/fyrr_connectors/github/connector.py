@@ -473,7 +473,12 @@ class GitHub(Connector[Settings, Scope]):
                         # Without the commit: a push reads again only the files it changes.
                         stamp = f"{file.blob}:{repository_revision}"
                         if file.language is not None:
-                            stamp += f":{code_extract.version()}:{file.language}"
+                            language = file.language or code_extract.identify(file.path, b"")
+                            version = code_extract.version(
+                                language,
+                                oversized=render.oversized(file, limits.document_max_bytes),
+                            )
+                            stamp += f":{version}:{file.language}"
                             stamp += f":{limits.document_max_bytes}"
                         known = self._lookup(file.root)
                         if known and _stamped(known, stamp):

@@ -119,7 +119,7 @@ supports `fixed`.
 | [JSON Lines](jsonl.md) (needs v0.3.0) | `jsonl` | One file of exported documents | Fixed readers only | Local file tests |
 | [Local files](local-files.md) | `local-files` | Files in directories on the writer's host | Local accounts you list | Daily |
 | [Nextcloud](nextcloud.md) | `nextcloud` | Files in a folder or tree | Profiles | Daily |
-| [OneDrive](onedrive.md) | `onedrive` | Files in a folder or tree | Profiles | Simulated |
+| [OneDrive](onedrive.md) | `onedrive` | Files in a folder, tree or Entra group (team drives need v0.3.0) | Profiles or drive owners | Simulated |
 | [S3](s3.md) | `s3` | Files under one bucket prefix | Profiles | Reads daily, on a compatible server |
 | [SharePoint](sharepoint.md) | `sharepoint` | Pages of one site and a library folder or tree | Profiles | Simulated |
 | [SMB](smb.md) | `smb` | Files in a folder or tree on an encrypted share | Profiles | Daily |
@@ -167,16 +167,16 @@ supports `fixed`.
 
 | Connector | `type` | Reads | Rights with `sync` | Tested |
 | --- | --- | --- | --- | --- |
-| [Discord](discord.md) | `discord` | Messages in one text channel | Accounts you list | Daily |
+| [Discord](discord.md) | `discord` | One text channel, or multiple channels with forum posts and public threads (needs v0.3.0) | Accounts you list | Daily |
 | [Gmail](gmail.md) | `gmail` | One label in one mailbox or a Workspace group (team mail needs v0.3.0) | Profiles or mailbox owners | Simulated |
 | [Google Calendar](google-calendar.md) | `google-calendar` | Events on one calendar or the primary calendars of a Workspace group (team calendars need v0.3.0) | Profiles or calendar owners | Daily for one calendar, simulated for groups |
 | [Google Chat](google-chat.md) | `google-chat` | Text messages in one named space | Profiles | Simulated |
 | [Granola](granola.md) (needs v0.3.0) | `granola` | Meeting summaries and transcripts | Fixed readers only | Simulated |
 | [IMAP](imap.md) | `imap` | Messages in one mailbox | Profiles | Daily |
 | [Mattermost](mattermost.md) (needs v0.3.0) | `mattermost` | Threads and conversations in selected team channels | Fixed readers only | Reads daily |
-| [Microsoft Teams](teams.md) | `teams` | One channel or all standard channels of a team (needs v0.3.0) | Profiles for one channel | Simulated |
+| [Microsoft Teams](teams.md) | `teams` | One channel or all standard channels of one team or selected public teams (needs v0.3.0) | Profiles for one channel | Simulated |
 | [Outlook](outlook.md) | `outlook` | One folder in one mailbox or an Entra group (team mail needs v0.3.0) | Profiles or mailbox owners | Simulated |
-| [Outlook Calendar](outlook-calendar.md) | `outlook-calendar` | Events in one calendar and date range | Profiles | Simulated |
+| [Outlook Calendar](outlook-calendar.md) | `outlook-calendar` | One calendar or an Entra group (team calendars need v0.3.0) | Profiles or calendar owners | Simulated |
 | [Slack](slack.md) | `slack` | Conversations and threads in public and private channels | Imported | Simulated |
 | [Zoom](zoom.md) | `zoom` | Transcripts of cloud recordings of one host | Profiles | Simulated |
 | [Zulip](zulip.md) | `zulip` | Messages in one channel | Imported | Daily |
@@ -215,7 +215,9 @@ To run SharePoint, OneDrive, Teams, Outlook or Outlook Calendar unattended, use 
 The writer gets a Graph token and renews it before it expires, even during a scan.
 App-only renewal has not been tested against a real Microsoft tenant.
 
-1. For [Outlook team mail](outlook.md#team-mailboxes-needs-v030), choose
+1. For [Outlook team mail](outlook.md#team-mailboxes-needs-v030),
+   [team calendars](outlook-calendar.md#team-calendars-needs-v030) and
+   [OneDrive team drives](onedrive.md#team-drives-needs-v030), choose
    `permissions = "sync"`. For other app sources, choose
    `permissions = "fixed"`. Every listed reader can see everything the
    source indexes. The app does not check each person's Microsoft rights.

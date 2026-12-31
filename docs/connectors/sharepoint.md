@@ -2,11 +2,13 @@
 
 > **In short**
 >
-> - **Reads** the published pages and news posts of one site, and the files in one library
->   folder or tree if you [add it](#add-a-library-folder).
+> - **Reads** published pages and news posts plus an [optional library folder](#add-a-library-folder)
+>   on one site, or [multiple sites and all their libraries](#read-multiple-sites-needs-v030).
+> - **With fixed readers**, even a file restricted to a few people in SharePoint
+>   is visible to **everyone in `readers`**. Check the contents of every selected library.
 > - **Leaves out** drafts, lists, comments, subsites, and web parts other than text.
 > - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
-> - **Rights with `sync`** come from
+> - **Rights with `sync`** (one site by ID only) come from
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
 > - **Tested** only against an imitation of the service, so start with test data
 >   ([what this means](README.md#all-connectors)).
@@ -83,6 +85,76 @@ to include all subfolders. To read the whole library, keep `drive_id` and omit
 their IDs when moved or renamed inside the tree and leave the index when moved
 outside it. If the main account cannot list a folder, the run deletes nothing.
 
+## Read multiple sites (needs v0.3.0)
+
+Use [an app registration](README.md#microsoft-365-app-registration-needs-v030)
+and `permissions = "fixed"`. Replace `site_id` and the optional `library` table
+with the following scope.
+
+```toml
+[sources.scope]
+sites = ["*", "/sites/intranet"]
+exclude = ["/sites/social-*"]
+include_documents = true
+```
+
+- `*` selects public group sites. To narrow the selection, use a path pattern
+  such as `sites = ["/sites/eng-*"]`. Matching ignores case. `exclude` wins
+  even over an exact path.
+- Only a full path such as `/sites/intranet` can include a private group site,
+  a site without a group or one whose group has no stated visibility.
+  Personal sites, paths under `/personal/` and sites without an explicit
+  `isPersonalSite = false` stay out even when named.
+- Every run discovers new sites and document libraries. It reads all folders
+  and the [same file types](#add-a-library-folder) as a single library.
+  `include_documents` defaults to `false`. Set it to `true` and install the
+  `documents` extra for PDF and Office files.
+
+For patterns, grant the application **Sites.Read.All** for
+[site discovery](https://learn.microsoft.com/en-us/graph/api/site-getallsites?view=graph-rest-1.0)
+and **Group.ReadBasic.All** to
+[list Microsoft 365 groups](https://learn.microsoft.com/en-us/graph/api/group-list?view=graph-rest-1.0).
+The connector matches each public group's
+[root site](https://learn.microsoft.com/en-us/graph/api/site-get?view=graph-rest-1.0)
+by its full Graph ID. Naming only exact paths skips both lists.
+That mode reads the tenant root's web address and looks up each path on
+that host. If trying `Sites.Selected`, grant access to the root and the named
+sites and verify page and library reads as described under
+[automatic renewal](#automatic-renewal-needs-v030).
+
+A site that becomes private leaves the index after two complete lists
+in the same run unless its path is named. A group root that returns `404`
+means the group has no site. If another public group lookup fails, the
+connector checks non-public group roots to identify private sites. It keeps
+documents for matching sites whose group is still uncertain. Excluded,
+personal and unlisted sites still leave the index. If an exact path lookup
+fails, the connector checks missing indexed sites by ID.
+
+A site or library listing that returns `403`, `404`, `423` or a persistent
+server error keeps its indexed documents while other sites and libraries
+continue. A new source can start empty. If a list later comes back empty,
+even twice, the connector keeps the affected documents.
+
+- An empty site list keeps all indexed sites for `sites = ["*"]`.
+- An empty group list keeps matching sites that still need a public group.
+  Exclusions and personal site checks still apply.
+- An empty list of libraries keeps that site's files. Pages can still change
+  or leave the index. An empty library keeps only its own files.
+
+Reconcile reports an incomplete listing when it keeps documents this way,
+unless it must apply confirmed removals elsewhere. In that case the listing
+includes the affected document IDs from the index.
+
+Use `fyrr writer sync SOURCE --dry-run` before publishing and
+`fyrr writer status --sources` afterwards. SharePoint has no `writer check`
+command. Under `unread_parts`, `unreadable` counts matching sites skipped for
+lack of a public group and locked resources. `forbidden` counts access denials,
+`not_found` counts missing resources and `transient_failure` counts server
+failures. Counts omit names.
+
+**Test coverage.** Multi-site reads have been tested with simulated Graph HTTP
+responses only. No live Microsoft 365 tenant has been used.
+
 ## Documents
 
 | | Page or news post | File in the library folder |
@@ -117,15 +189,25 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
 
 ## Limits
 
-A library tree can have 100 levels below the starting folder, 10,000 folders
+With `site_id`, a library tree can have 100 levels below the starting folder, 10,000 folders
 including that folder and 100,000 entries including skipped items (needs v0.3.0).
 Each folder listing takes at least one request. Starting at the library root
 takes one extra request.
 
-Each page takes one request. A file download with a redirect and a version check
+With `sites`, each library starts a fresh
+[`root/delta` listing](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0)
+without a saved token. A [counted HTTP simulation](../../connectors/tests/test_sharepoint.py)
+with 8,000 folders, one file and one published page used **51 requests**
+on the first content pass. It took 41 to list the library (200 folders per
+page, then the root and file), two to list sites, two for groups and the
+group root, three to list and read the page, one to list libraries and two
+to download and verify the file. No folder needed a separate request.
+
+Each published page takes one detail request. A file download with a redirect and a version check
 takes three. A content sync can continue with the remaining files on the next run.
-Full reads and synchronized access must fit the site, its pages and its library
-in 10,000 requests per pass. If a page changes during the read, the run stops
+With `sites`, each content or reconcile run has a budget of 10,000 requests
+across both walks, retries and lookups by ID. With `site_id`, the limit
+remains 10,000 requests per pass. If a page changes during the read, the run stops
 because the listing no longer confirms which version is published.
 
 **Needs v0.3.0.** If a library file cannot be opened, changes during the read or

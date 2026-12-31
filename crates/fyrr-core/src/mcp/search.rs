@@ -621,6 +621,44 @@ impl QueryRequest {
         search.check_input(mode, members)?;
         search.check_ranking(mode, members)?;
         search.check_output(mode, members)?;
+        if members.query_match == Some(TermMatch::Identifier) {
+            let named = Member::named;
+            check(
+                matches!(mode, Single(Some(_))) && members.retrieval == Some(Retrieval::Lexical),
+                || named("query_match"),
+            )?;
+            check(search.text_hits != Some(0), || named("text_hits"))?;
+            check(
+                search.output.unwrap_or(OutputMode::Excerpt) == OutputMode::Excerpt,
+                || named("output"),
+            )?;
+            check(search.order != Some(SearchOrder::UpdatedAt), || {
+                named("order")
+            })?;
+            check(members.query_attributes.is_none(), || {
+                named("query_attributes")
+            })?;
+            check(members.query_fuzziness.is_none(), || {
+                named("query_fuzziness")
+            })?;
+            check(members.boosts.is_none(), || named("boosts"))?;
+            check(members.caps.is_none(), || named("caps"))?;
+            check(!members.rerank.as_ref().is_some_and(|r| r.on()), || {
+                named("rerank")
+            })?;
+            let query = search.query.as_deref().unwrap_or_default();
+            check(
+                query.starts_with(|c: char| c == '_' || c.is_alphabetic())
+                    && query.chars().all(|c| c == '_' || c.is_alphanumeric())
+                    && query.chars().any(char::is_alphanumeric),
+                || named("query"),
+            )?;
+            check(
+                query.chars().count()
+                    <= search.excerpt_chars.unwrap_or(EXCERPT_CODEPOINTS) as usize,
+                || named("excerpt_chars"),
+            )?;
+        }
         search.check_filters()?;
         check_deadline(search.deadline_ms)
     }

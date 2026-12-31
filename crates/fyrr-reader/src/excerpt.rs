@@ -605,6 +605,50 @@ fn can_tokenize_by_sentence(kind: Tokenizer, text: &str, spans: &[Span]) -> bool
             .all(|(start, end)| space(&text[end..start]))
 }
 
+/// A complete physical line, or a window around the literal if no line fits.
+/// Offsets count the original CRLF as two codepoints, outside the passage.
+pub(crate) fn identifier(text: &str, query: &str, cap: u32) -> Option<Excerpt> {
+    let name = |c: char| c == '_' || c.is_alphanumeric();
+    let mut at = 0;
+    let mut first = None;
+    for raw in text.split_inclusive('\n') {
+        let line = raw
+            .strip_suffix("\r\n")
+            .or_else(|| raw.strip_suffix('\n'))
+            .unwrap_or(raw);
+        if let Some((pos, _)) = line.match_indices(query).find(|&(i, _)| {
+            !line[..i].ends_with(name) && !line[i + query.len()..].starts_with(name)
+        }) {
+            let width = codepoints(line);
+            if width <= cap {
+                let start = text[..at].chars().count();
+                return Some(passage(
+                    text,
+                    at,
+                    at + line.len(),
+                    start,
+                    start + width as usize,
+                ));
+            }
+            first.get_or_insert(at + pos);
+        }
+        at += raw.len();
+    }
+    let pos = first?;
+    let room = cap.saturating_sub(codepoints(query)) as usize / 2;
+    let start = text[..pos]
+        .char_indices()
+        .rev()
+        .take(room)
+        .last()
+        .map_or(pos, |(at, _)| at);
+    let mut excerpt = head(&text[start..], cap as usize);
+    excerpt.start = codepoints(&text[..start]);
+    excerpt.end += excerpt.start;
+    excerpt.head_only = false;
+    Some(excerpt)
+}
+
 /// No query term matched. Show the first `cap` codepoints of `text`.
 fn head(text: &str, cap: usize) -> Excerpt {
     let end = text
