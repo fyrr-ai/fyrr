@@ -43,7 +43,7 @@ source examples/guides/start
 
 It sets `READER`, `WRITER` and `ADMIN_KEY`. The examples use a trusted administrator
 with `read`, `write` and `admin` and no `sources` restriction. Keep this key out of
-workers and loaders. Ordinary small writes still need only the `write` role.
+workers and loaders. Small writes need `write`. Filters and conditions also need `admin`.
 
 In the same shell, change to the directory of your program. Save this as `first.mts`
 and run it with `node first.mts`. Node.js runs TypeScript directly from version 22.18:
@@ -233,7 +233,9 @@ If any row exceeds 1 MiB including text, the batch needs an
 [idempotency key](../../docs/http-write.md#use-an-idempotency-key) that records the
 current publication. Without a key the writer returns `413 row_too_large`.
 Only a trusted administrator with both `write` and `admin` and no `sources` restriction
-can get such a key and submit the batch. Any `namespace_prefix` still applies.
+can get such a key and submit a new large write. Any `namespace_prefix` still applies.
+If the caller loses `admin` or gains a `sources` restriction but can still write,
+a new large write returns `413 row_too_large` even with a previously issued key.
 
 First declare the schema and publish a small document, as in
 [First write and search](#first-write-and-search).
@@ -261,10 +263,12 @@ console.log(await client.write("notes", upload));
 ```
 
 Keep `upload` unchanged, including its key. On retry, repeat only the last line
-with the same API key and identical bytes.
-A retained receipt returns the original result. Otherwise, at publication the writer
-rejects the whole batch with `409 idempotency_key_invalid` if a stored document or
-delete marker for any ID in the batch changed since key issuance. This includes
+with the same API key and identical bytes. A retained receipt returns the original
+result while the caller can still write to the namespace. Conditions still need `admin`.
+
+Without a receipt, the writer checks every ID in the batch at publication. If any
+stored document or delete marker for those IDs changed since the key was issued,
+the whole batch fails with `409 idempotency_key_invalid`. This includes
 small rows and IDs a condition would skip. Changes to other IDs do not trigger
 this check. Embedding may already have run.
 
@@ -365,7 +369,7 @@ reference](../../docs/api-reference.md) describes each request and answer.
 | `iterNamespaces(prefix = "", { pageSize = 1000 })` | reader | `admin` or `list` |
 | `iterNamespacePages(prefix = "", { pageSize = 1000 })` | reader | `admin` or `list` |
 | `describeNamespace(namespace)` | reader | `admin` or `list` |
-| `write(namespace, request)` | writer | `write`. Filters and conditions also need `admin`. [Large rows](#send-a-large-document-needs-v030) need both roles and no `sources` restriction. |
+| `write(namespace, request)` | writer | `write`. Filters and conditions also need `admin`. New writes with [large rows](#send-a-large-document-needs-v030) need both roles and no `sources` restriction. |
 | `issueWriteKey(namespace)` | writer | `write`. A key that records the publication also requires `admin` and no `sources` restriction. |
 | `patchNamespace(namespace, request)` | writer | `admin` |
 | `deleteNamespace(namespace)` | writer | `admin` |
