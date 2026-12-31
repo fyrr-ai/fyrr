@@ -687,6 +687,10 @@ def test_untrusted_excerpts():
             with pytest.raises(ValueError):
                 load_excerpt(name, A, sources, (A, hashes | {artifact: "wrong"}, *build[2:]))
             for changed in (
+                sources[name].replace(b"Client::retry(1.0)", b"Client::retry(1  )"),
+                sources[name].replace(b"Service &svc", b"Ser&svc"),
+                sources[name].replace(b"svc.retry(2.0)", b"svc.retry(2  )"),
+                sources[name].replace(b"(*)(double)", b"(*)(int   )"),
                 sources[name].replace(b"struct Service {", b"struct Service final {"),
                 sources[name].replace(b": Service", b": Client "),
                 sources[name].replace(b"int) override", b"int) final   "),
@@ -700,9 +704,16 @@ def test_untrusted_excerpts():
             classes = [row for row in rows if b": kind: struct |" in row]
             service, child, specifier, reference = classes
             invalid.extend(data.replace(row, b"") for row in (*classes, override))
+            for row in rows:
+                if row.startswith(b"[indexEntityReference]") and b"@retry#" in row:
+                    old, new = (b"#I#", b"#d#") if b"#I#" in row else (b"#d#", b"#I#")
+                    invalid.append(data.replace(row, row.replace(old, new)))
             invalid.extend(
                 [
                     data + reference,
+                    data.replace(b"c:@F@run#&$@S@Service#", b"c:@F@run#&$@S@Child#"),
+                    data.replace(b"DeclRefExpr=retry:10:15", b"DeclRefExpr=retry:9:15"),
+                    data.replace(b"container: [run:13:6]", b"container: [run:13:7]"),
                     data.replace(
                         service, service.replace(b"(Definition)", b"(Definition) [Overrides @2:16]")
                     ),
