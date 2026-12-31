@@ -127,6 +127,10 @@ Read it at [fyrr.dev/docs](https://fyrr.dev/docs). Agents start at
 [Deployment](docs/deployment.md) · [Security](docs/security.md) ·
 [MCP tools](docs/mcp-tools.md) · [HTTP API](docs/http-api.md)
 
+Starting with v0.3.0, the [downloadable Linux binaries](docs/deployment.md#downloadable-binaries)
+target glibc 2.34 or newer. To run connectors outside a container, you also need
+Python 3.11 or newer and the `fyrr-connectors` SDK wheel from the same release.
+
 <details>
 <summary>All pages</summary>
 
