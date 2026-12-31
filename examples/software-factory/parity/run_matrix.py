@@ -475,6 +475,96 @@ def calls(view, path, gold, references=None):
     return row
 
 
+def rust_dispatch(rows, read, parse):
+    folder = SCIP / "dispatch"
+    hashes = json.loads((folder / "sha256.json").read_bytes())
+    config = hashlib.sha256((folder / "rust-project.json").read_bytes()).hexdigest()
+    stamp = graph.Stamp("dispatch", config, "lock")
+    build = replace(stamp, config=hashes["rust-project.json"])
+    artifact = build, hashes, hashes["dispatch.scip"], (folder / "dispatch.scip").read_bytes()
+    sources = read({p: (folder / p).read_bytes() for p in ("lib.rs", "worker.rs")})
+    index = graph.load(stamp, sources, parse, artifact=artifact)
+    view = graph.View({PROJECT: index}, {PROJECT: stamp}, lambda _, path: path in sources)
+
+    lib = PROJECT, "lib.rs"
+    worker = PROJECT, "worker.rs"
+    crate = *lib, (0, 191)
+    run = *lib, (77, 80)
+    module = *worker, (0, 200)
+    prefix = "rust-analyzer cargo dispatch . worker/"
+
+    def symbol(site):
+        definition = view.definitions.get(site)
+        return definition.symbol if definition else None
+
+    def binding(owner, use, target, kind="reference"):
+        span, name = target
+        return graph.Edge(owner, (*owner[:2], use), (*worker, span), kind), prefix + name
+
+    free = (7, 12), "retry()."
+    trait = (29, 34), "Retry#"
+    primary = (72, 78), "Worker#"
+    backup = (142, 148), "Backup#"
+    method = (112, 117), "impl#[Worker][Retry]retry()."
+    other = (182, 187), "impl#[Backup][Retry]retry()."
+    dynamic = graph.Edge(run, (*lib, (180, 185)), None, "possible_invocation")
+    rows["fyrr/a.rs/use"] = check(
+        2238,
+        "Misbind a re-export, call a method value or confirm dynamic dispatch",
+        [
+            binding(crate, (4, 10), ((0, 200), "")),
+            binding(crate, (20, 26), ((0, 200), "")),
+            binding(crate, (29, 34), free),
+            binding(crate, (38, 43), free),
+            binding(crate, (45, 51), backup),
+            binding(crate, (53, 58), trait),
+            binding(crate, (60, 66), primary),
+            binding(run, (95, 100), trait),
+            binding(run, (108, 113), free, "confirmed_call"),
+            binding(run, (152, 158), primary),
+            binding(run, (160, 165), method),
+            (dynamic, None),
+        ],
+        [(e, symbol(e.target)) for e in view.edges if e.use[:2] == lib],
+    )
+
+    # Only the syntax of an impl block relates its two resolved header tokens
+    # to the method definition in its body. SCIP names alone do not prove this.
+    members = {}
+    root = parse("worker.rs", sources["worker.rs"])
+    for item in root.named_children:
+        if item.type != "impl_item" or item.has_error:
+            continue
+        # Each of the two frozen implementations declares a single method.
+        body = item.child_by_field_name("body")
+        if body.named_child_count != 1 or body.named_child(0).type != "function_item":
+            continue
+        site = *worker, body.named_child(0).child_by_field_name("name").byte_range
+        for field in ("trait", "type"):
+            token = item.child_by_field_name(field)
+            if token:
+                members[*worker, token.byte_range] = field, site, symbol(site)
+    expected: list[tuple[object, ...]] = [(dynamic, None, None)]
+    for trait_use, type_use, receiver, (span, name) in (
+        ((86, 91), (96, 102), primary, method),
+        ((156, 161), (166, 172), backup, other),
+    ):
+        for field, use, target in (("trait", trait_use, trait), ("type", type_use, receiver)):
+            expected.append(
+                (*binding(module, use, target), (field, (*worker, span), prefix + name))
+            )
+    rows["fyrr/a.rs/impl"] = check(
+        2238,
+        "Lose a trait or receiver binding, swap method bodies or confirm dynamic dispatch",
+        expected,
+        [
+            (e, symbol(e.target), members.get(e.use))
+            for e in view.edges
+            if e.use[:2] == worker or e.use == dynamic.use
+        ],
+    )
+
+
 def go_implementation(view):
     file = PROJECT, "client.go"
     runner = (*file, (21, 27)), "example.org/client.Runner"
@@ -695,6 +785,7 @@ def references(rows, files, read):
         view = graph.View({PROJECT: index}, {PROJECT: stamp}, lambda *_: True)
         return view, index, manifest, fetched
 
+    rust_dispatch(rows, read, parse)
     rust, index, manifest, _ = build("a", (".rs",))
     python, api, _, _ = build("py", (".py",))
     web, client, _, _ = build("ts", (".ts", ".tsx", ".js", ".jsx"))

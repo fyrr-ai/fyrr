@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 736 | 0 | 2,355 | 357 | 2 |
-| With held-out files | 745 | 0 | 2,346 | 357 | 2 |
+| Offline | 738 | 0 | 2,353 | 357 | 2 |
+| With held-out files | 747 | 0 | 2,344 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -145,6 +145,18 @@ three windows have no structural labels. Null means unmeasured.
   range. `Client` satisfies it through `Worker.Retry`. `Decoy` embeds the
   same alias but shadows the method with a different result type.
   Dispatch through `Runner` must stay uncertain.
+  The Rust `use` and `impl` rows share one additional test publication.
+  Each reader fetches [lib.rs](../code_scip/fixtures/dispatch/lib.rs) and
+  [worker.rs](../code_scip/fixtures/dispatch/worker.rs) at the same pin
+  (391 bytes, two access checks and two file fetches). The `use` row checks
+  all 12 edges in `lib.rs`. Both names in `pub use worker::{retry as rerun, …}`
+  and the call `rerun()` reach the free function. `Worker::retry` is a method
+  value. For `impl`, match the four SCIP references in the two headers to
+  the trait and the respective receiver, `Worker` or `Backup`. Tree-sitter
+  identifies the method inside each block. Check the visible definitions by
+  full compiler symbol and UTF-8 byte range. Both rows require `service.retry()`
+  on `&dyn Retry` to stay uncertain. These checks cover only this pinned
+  build and leave the separate Rust `resolved` sample unchanged.
   The Python `inherit` and `override` rows check each base reference,
   the receiver and the selected method value in `methods()`. Both require
   `svc.run(order)` to remain uncertain despite its static `Service.run`
