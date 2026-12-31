@@ -108,7 +108,9 @@ class Wire(httpx.HTTPTransport):
             response.read()
             assert response.status_code == 200
             raise httpx.ReadError("after")
-        if op == "query" and self.race:
+        if self.race and (
+            op == "query" or (op == "fetch" and "cursor" in json.loads(request.content))
+        ):
             self.race()
         return response
 
@@ -361,3 +363,45 @@ def test_publish(deployment: Deployment, tmp_path: Path, producer: subprocess.Po
         assert source.status() == (stable, "write")
         publish(9, target)
         assert snapshot(ann, mirror) == recovered
+
+        # Split a CRLF at record 32 and a long record at the next page's byte limit.
+        path = "čaj a.ts"
+        prefix = (*(f"// {i}\r\n" for i in range(31)), "// 茶\r")
+        parts = prefix + ("\nč\r\nβ\r\nž\r\nδ\r\nε\r\n",) + ("x" * 16380 + "茶",) * 4
+        source.publish(writer, 10, "long", {path: "a"}, {path: File("a", parts)})
+        access(4, [7, 8], 10)
+        version, _ = source.status()
+        for user, code in ((ann, writer), (bob, mirror)):
+            reads = wire.reads
+            pages = source.fetch_pages(user, code, version, path, max_pages=3)
+            assert wire.reads == reads
+            first_page = next(pages)
+            assert first_page == "".join(prefix)
+            assert wire.reads == reads + 2
+            text = first_page + next(pages)
+            assert "".join(text.splitlines(True)[31:37]) == "// 茶\r\nč\r\nβ\r\nž\r\nδ\r\nε\r\n"
+            assert wire.reads == reads + 4
+            assert text + "".join(pages) == "".join(parts)
+            assert wire.reads == reads + 6
+            with pytest.raises(Unavailable):
+                list(source.fetch_pages(user, code, version, path, max_pages=1))
+            assert wire.reads == reads + 8
+
+        # Withdraw the grant after the continuation response but before delivery.
+        pages = source.fetch_pages(ann, writer, version, path, max_pages=3)
+        next(pages)
+        wire.race = lambda: access(5, [8], 10)
+        with pytest.raises(Unavailable):
+            next(pages)
+        wire.race = None
+        version, _ = source.status()
+        with pytest.raises(Unavailable):
+            next(source.fetch_pages(ann, writer, version, path, max_pages=3))
+
+        for event, files in ((11, {path: File("b", (*parts, "edited"))}), (12, {})):
+            pages = source.fetch_pages(bob, mirror, source.status()[0], path, max_pages=3)
+            next(pages)
+            expected = {p: f.blob_sha for p, f in files.items()}
+            source.publish(writer, event, str(event), expected, files)
+            with pytest.raises(Unavailable):
+                next(pages)

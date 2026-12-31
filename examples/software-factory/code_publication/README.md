@@ -38,6 +38,34 @@ and two readers with separate mirrors. It needs no Git host or model account.
   writer or local files. All readers of the adapter share the same directory.
   The example assumes one audience per source and already bounded sections.
 
+## Read past the first page
+
+`fetch` still returns one page. For a known path and generation, use
+`fetch_pages` inside the trusted adapter. Each step checks the caller again
+and fetches at most 32 records and 64 KiB of text. The iterator keeps the
+reader cursor private. Stop as soon as the requested lines are complete.
+
+For example, to read lines 32–37 of an LF or CRLF file with a three-page
+budget, join the text before splitting it. A page can end inside a line.
+
+```python
+from io import StringIO
+
+text = ""
+for chunk in source.fetch_pages(user, code, version, path, max_pages=3):
+    text += chunk
+    if text.count("\n") >= 37:
+        break
+lines = list(StringIO(text))
+if len(lines) < 37:
+    raise Unavailable
+excerpt = "".join(lines[31:37])
+```
+
+If more text remains, asking past the budget raises `Unavailable`.
+On any error, including a stale cursor or a changed grant or generation,
+discard the partial answer. Never resume it against a newer generation.
+
 ## Interrupted publication
 
 `status()` gives operators the last acknowledged generation and an incomplete
