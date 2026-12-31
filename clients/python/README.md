@@ -240,7 +240,9 @@ you add the key. Reserve the comma, field name, colon and quoted key within 2 Mi
 import json
 
 manual = {
-    "id": "a", "version": 4, "readers": ["usr:admin"],
+    "id": "a",
+    "version": 4,
+    "readers": ["usr:admin"],
     "sections": [
         {"text": "Read this page. " * 512, "location": {"kind": "page", "index": i}}
         for i in range(1, 129)
