@@ -634,6 +634,10 @@ def test_untrusted_excerpts():
             load_excerpt(name, A, sources, (A, hashes, "wrong", data))
         with pytest.raises(ValueError):
             load_excerpt(name, A, sources, (A, hashes | {artifact: "wrong"}, *build[2:]))
+        missing = hashes.copy()
+        del missing[artifact]
+        with pytest.raises(ValueError):
+            companion(name, A, missing, lambda _: pytest.fail("unexpected read"))
         shifted = (
             data.replace(b"152 retry", b"151 retry")
             .replace(b"loc: 7:19", b"loc: 7:18")

@@ -29,6 +29,7 @@ EXCERPTS = {
 def companion(path, stamp, hashes, read):
     require(path in EXCERPTS)
     _, artifact, dependencies = EXCERPTS[path]
+    require(artifact in hashes)
 
     def bounded(name):
         with (MATRIX / name).open("rb") as file:
