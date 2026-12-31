@@ -89,16 +89,18 @@ def test_reader(rows):
     for key, source, confirmed, sites in (
         ("a.c", "meter.c", 1, 2),
         ("a.cpp", "orders.cpp", 2, 5),
-        ("a.go", "client.go", 2, 3),
+        ("a.go", "client.go", 3, 4),
         ("a.js", "worker.js", 1, 2),
         ("a.jsx", "panel.jsx", 1, 2),
     ):
         metrics = rows[f"fyrr/{key}/resolved"]["metrics"]
         assert metrics["source"] == source
         assert metrics["coverage"] == (confirmed, sites)
-        assert metrics["precision"] == metrics["recall"] == [confirmed + 1] * 2
+        references = 6 if key == "a.go" else 1
+        assert metrics["precision"] == metrics["recall"] == [confirmed + references] * 2
         assert metrics["incorrect_exact_edges"] == 0
     for key in (
+        "fyrr/a.go/embed",
         "fyrr/private/positive",
         "fyrr/private/denied",
         "native/a.ipynb/syntax",
@@ -300,6 +302,8 @@ def test_release_controls(rows, monkeypatch, tmp_path):
     with monkeypatch.context() as patch:
         patch.setattr(matrix.graph.View, "walk", broken_walk)
         for callers, seed, fault, path in (
+            (True, "client.go", "duplicate", "client.go"),
+            (False, "client.go", "site", "client.go"),
             (True, "generated.ts", "drop", "panel.jsx"),
             (False, "form.tsx", "duplicate", "form.tsx"),
             (False, "api/m.py", "target", "api/m.py"),

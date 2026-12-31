@@ -37,6 +37,8 @@ CHECK_SECONDS = 9.5
 class CheckBudget:
     deadline: float
     remaining: int = 8
+    # Source checks make one attempt. A sync may reserve time for retries.
+    retry_seconds: float | None = None
 
     def consume(self) -> None:
         if not self.remaining:
@@ -54,6 +56,13 @@ def request_timeout(default):
     seconds = budget.deadline - time.monotonic()
     if seconds <= 0:
         raise TimeoutError
+    if budget.retry_seconds is not None:
+        # Count each HTTP request, including redirects and retries.
+        if not budget.remaining:
+            raise CheckLimit
+        budget.remaining -= 1
+        connect, read = default
+        return urllib3.util.Timeout(connect=connect, read=read, total=seconds)
     return urllib3.util.Timeout(total=seconds)
 
 
@@ -131,6 +140,7 @@ class Retries:
 
     def __iter__(self) -> Iterator[int]:
         began = time.monotonic()
+        budget = check_budget.get()
         for attempt in range(self.policy.attempts):
             wait, elapsed = self.wait, time.monotonic() - began
             if wait > self.policy.wait_cap:
@@ -139,13 +149,27 @@ class Retries:
                 # The jitter never carries a wait past the cap or the budget.
                 room = min(self.policy.wait_cap, self.policy.budget - elapsed)
                 wait += max(0.0, min(random.uniform(0, 1), room - wait))
+            if budget is not None and budget.retry_seconds is not None:
+                now = time.monotonic()
+                if not budget.remaining or now >= budget.deadline:
+                    raise CheckLimit
+                if attempt:
+                    if wait > budget.retry_seconds or now + wait >= budget.deadline:
+                        raise self.error
+                    budget.retry_seconds -= wait
             if wait:
                 if wait + elapsed > self.policy.budget:
                     raise self.error
                 time.sleep(wait)
             self.wait = 2**attempt
             self.attempt = attempt
-            yield attempt
+            if budget is not None and budget.retry_seconds is not None:
+                started = time.monotonic()
+                yield attempt
+                # A successful request returns without resuming the iterator.
+                budget.retry_seconds -= time.monotonic() - started
+            else:
+                yield attempt
 
 
 @dataclass
@@ -179,7 +203,7 @@ def retry(policy: RetryPolicy, transport_error, budget_error=None):
         @wraps(operation)
         def run(self, *args, _initial_wait=0, _unsent_only=False, **kwargs):
             budget = check_budget.get()
-            if budget is not None:
+            if budget is not None and budget.retry_seconds is None:
                 # A nested installation-token request consumes its own attempt.
                 budget.consume()
                 try:

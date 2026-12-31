@@ -42,6 +42,19 @@ and a project URI normalized to `file:///workspace` in the output.
 
 All five unchanged calls now refer to the declaration in `rebound.js`.
 Because it reassigns `retry = other`, the graph leaves their targets unknown.
+Renewing the client build stamp restores the OpenAPI link to the Python
+handler. The generated client still has no incoming calls. Revoking one
+reader's access to `rebound.js` hides its references and metadata from that
+reader while the other reader keeps the same view.
+
+The [publication replay](../code_publication/README.md) uses one grant for
+the whole tree. After the edit, the HTTP test publishes the
+[extracted sections](../code_symbols/README.md) of all eight files in a
+separate namespace. For each caller and both declarations, it finds the
+symbol in the same path and Git blob whose range contains the SCIP name
+token. The producer keeps this symbol map. The test checks a
+grant change and a lost acknowledgement between two deletions. After retry,
+the previous generation is unavailable and its compiler index is stale.
 
 The [matrix](fixtures/matrix) pairs scip-typescript 0.6.2 and scip-python
 0.6.8 output with [source and artifact hashes](fixtures/matrix/sha256.json).
@@ -74,9 +87,13 @@ mise exec go@1.27.3 -- go run ../emit.go "$module" | diff - client.types
   the function pointer call keep unknown targets.
 - In [Go](fixtures/matrix/client.go), the [exporter](fixtures/emit.go)
   uses the standard library parser, AST and `go/types` to emit byte offsets,
-  names, full function identities and roles in source order. The two
+  names, function and type identities and roles in source order. The two
   package calls resolve. Assigning `retry` to `fn` is a reference.
-  `runner.Retry` identifies an interface method and leaves the target unknown.
+  `Client` embeds `Alias`, a local alias of `Worker`. The selection path
+  from `go/types` marks `Client{}.Retry` as promoted. The loader checks
+  both type references and the concrete receiver of `Worker.Retry`.
+  The same name on `runner.Retry` identifies an interface method and
+  leaves the target unknown. This single-package example has no imports.
 
 The [loader](excerpts.py) accepts only these fixtures. It checks the build
 stamp and pinned hashes, including `meter.h` and `go.mod`, before matching

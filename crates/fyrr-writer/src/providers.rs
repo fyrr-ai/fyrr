@@ -477,7 +477,17 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     issues.push(Issue::error(at("scope.since_days"), "requires group_id"));
                 }
             }
-            if graph && app && sync && !team {
+            let team_drives =
+                source.provider == "onedrive" && source.scope.contains_key("group_id");
+            if team_drives {
+                if !app {
+                    issues.push(Issue::error(at("settings.app"), "required with group_id"));
+                }
+                if !sync {
+                    issues.push(Issue::error(at("permissions"), "team drives require sync"));
+                }
+            }
+            if graph && app && sync && !team && !team_drives {
                 issues.push(Issue::error(
                     at("settings.app"),
                     "works only with permissions = \"fixed\"",
@@ -1373,6 +1383,29 @@ mod tests {
                 .message
                 .contains("no installed connector provider")
         );
+
+        let group = json!({"group_id": "id"});
+        let app = json!({"app": {"client_secret": {"env": "KEY"}}});
+        let token = json!({"access_token": {"env": "TOKEN"}});
+        for (settings, scope, mode, accepted) in [
+            (&app, &group, "sync", true),
+            (&app, &group, "fixed", false),
+            (&token, &group, "sync", false),
+            (
+                &app,
+                &json!({"drive_id": "drive", "folder_id": "dir"}),
+                "sync",
+                false,
+            ),
+        ] {
+            let mut config = source(settings.clone(), scope.clone(), mode);
+            config.sources[0].provider = "onedrive".into();
+            let issues = check_use(&config, &found);
+            let error = issues
+                .iter()
+                .any(|i| i.severity == fyrr_core::config::Severity::Error);
+            assert_eq!(!error, accepted, "{scope} {mode} {issues:?}");
+        }
     }
 
     #[test]

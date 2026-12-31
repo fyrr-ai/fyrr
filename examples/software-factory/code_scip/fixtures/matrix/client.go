@@ -14,3 +14,12 @@ func Run(runner Runner, x int) int {
 	_ = fn
 	return /* π */ helper(x) + runner.Retry(x)
 }
+
+type Worker struct{}
+
+func (Worker) Retry(x int) int { return x }
+
+type Alias = Worker
+type Client struct{ Alias }
+
+func Promoted(x int) int { return /* č */ Client{}.Retry(x) }
