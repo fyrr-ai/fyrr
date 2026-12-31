@@ -192,7 +192,6 @@ def task(rows, name, **checks):
     row.update(status="passed" if checks and all(checks.values()) else "failed", metrics=checks)
 
 
-FRESHNESS = ("a.rs", "a.py", "a.pyi", "py-script", "a.ts", "a.tsx")
 SIGNATURES = {
     "a.rs": "fn Needle()",
     "a.py": "def Needle():",
@@ -718,19 +717,35 @@ def branch_checks(rows, work, writer, ann, ben, read, search):
     )
 
 
-def revisions(rows, files, docs, work, writer, ann, ben):
+def revisions(rows, files, docs, queries, work, writer, ann, ben):
     upstream = publication.Source(work / "upstream")
     fork = publication.Source(work / "fork")
     for repo in (upstream, fork):
         repo.initialize(writer)
         repo.access(writer, 1, ["usr:ann", "usr:ben"], minimum=1)
 
+    def complete(page):
+        meta = page["metadata"]
+        return not (
+            page["next_cursor"]
+            or page["document_changed"]
+            or meta["stale_version"]
+            or meta["degraded"]
+            or meta["omitted_bytes"]
+        )
+
     def read(repo, user, version, path):
         try:
             page = repo.fetch(user, writer, version, path)
         except publication.Unavailable:
             return None
-        return [r["text"].encode() for d in page["documents"] for r in d["records"]]
+        documents = page["documents"]
+        if not complete(page) or any(
+            d["source_id"] != "_api" or d["root_id"] != "file:" + path or not d["records"]
+            for d in documents
+        ):
+            return False  # Neither a refusal (None) nor a confirmed absence ([]).
+        return [r["text"].encode() for d in documents for r in d["records"]]
 
     def search(source, user, version, word):
         try:
@@ -739,7 +754,7 @@ def revisions(rows, files, docs, work, writer, ann, ben):
             return None
 
     # Keep the shebang first. A multibyte comment separates byte and character offsets.
-    original = {}
+    original = {p: docs[p]["text"].encode() for p in queries}
     for p, sig in SIGNATURES.items():
         if p == NOTEBOOK:
             original[p] = (
@@ -761,9 +776,13 @@ def revisions(rows, files, docs, work, writer, ann, ben):
     first = publish(writer, upstream, 1, original)
     other = publish(writer, fork, 1, {"a.rs": b"fn fork() {}"})
     branch = branch_checks(rows, work, writer, ann, ben, read, search)
+    checks = {}
     for path, data in original.items():
-        info: dict = {}
         fetched = read(upstream, ben, first, path)
+        checks[path] = dict(original=fetched == [data])
+        if path not in SIGNATURES:
+            continue
+        info: dict = {}
         extract(path, b"".join(fetched or []), info)
         row = rows[f"fyrr/{path}/syntax"]
         variant = syntax(path, data, info)
@@ -797,43 +816,58 @@ def revisions(rows, files, docs, work, writer, ann, ben):
         owner=read(upstream, ann, grant, "a.rs") == before,
     )
     task(rows, "repos", **separate)
-    moved = {"č/" + p: original[p].replace(b"Needle", b"Moved") for p in FRESHNESS}
+    for p in original:
+        checks[p]["revoked"] = read(upstream, ben, grant, p) is None
+    moved = {"č/" + p: data.replace(queries[p].encode(), b"Moved") for p, data in original.items()}
     new = publish(writer, upstream, 2, moved)
-    for p in FRESHNESS:
+    pinned = (
+        first.event == first.grant == 1
+        and first.revision == "1" * 40
+        and grant == replace(first, grant=2)
+        and new == replace(grant, event=2, revision="2" * 40)
+        and upstream.status() == (new, None)
+    )
+    for p, data in original.items():
         target = "č/" + p
-        result = check(
+        rows[f"fyrr/{p}/freshness"] = check(
             2236,
             "Serve previous blob after rename",
             [moved[target]],
             read(upstream, ann, new, target),
         )
-        if read(upstream, ann, grant, p) is not None or read(upstream, ann, new, p) != []:
-            result["status"] = "failed"
-        rows[f"fyrr/{p}/freshness"] = result
-        files[p]["freshness"] = result["status"]
+        checks[p].update(
+            edited=moved[target] != data,
+            pinned=pinned,
+            obsolete=read(upstream, ann, grant, p) is None,
+            obsolete_target=read(upstream, ann, grant, target) is None,
+            absent=read(upstream, ann, new, p) == [],
+            denied=read(upstream, ben, new, target) is None,
+        )
     removed = publish(writer, upstream, 3, {})
-
-    def gone(path):
+    for p, facts in checks.items():
+        path = "č/" + p
         # The adapter rejects a removed generation before it reaches the reader.
         page = writer.fetch(
             new.namespace, dict(source_id="_api", root_id="file:" + path, consistency="strong")
         )
-        meta = page["metadata"]
-        return not (
-            page["documents"]
-            or page["next_cursor"]
-            or meta["stale_version"]
-            or meta["degraded"]
-            or meta["omitted_bytes"]
+        facts.update(
+            deleted=complete(page) and not page["documents"],
+            removed=removed == replace(new, event=3, revision=None),
+            current=read(upstream, ann, removed, path) is None,
+            stale=read(upstream, ann, new, path) is None,
         )
+        result = rows[f"fyrr/{p}/freshness"]
+        result["metrics"].update(facts)
+        if not all(facts.values()):
+            result["status"] = "failed"
 
     task(
         rows,
         "repo.remove",
         removed=removed.revision is None,
-        deleted=all(gone(path) for path in moved),
-        current=read(upstream, ann, removed, "č/a.rs") is None,
-        stale=read(upstream, ann, new, "č/a.rs") is None,
+        deleted=all(c["deleted"] for c in checks.values()),
+        current=all(c["current"] for c in checks.values()),
+        stale=all(c["stale"] for c in checks.values()),
     )
 
     def verified(source):
@@ -2707,7 +2741,7 @@ def replay(binary, reader, work, rows, files, docs, queries):
                 ev.read("ben", "query", query="ForbiddenContent", retrieval="lexical"),
                 ev.read("ben", "fetch", source_id="_api", root_id="ForbiddenRepo"),
             )
-            revisions(rows, files, docs, work, writer, ann, ben)
+            revisions(rows, files, docs, queries, work, writer, ann, ben)
             symbol_checks(rows, writer, ann, ben)
             history_checks(rows, writer, ann, ben)
             combined(rows, work, writer, ann, ben, url, keys["ann"])
@@ -2732,6 +2766,7 @@ def replay(binary, reader, work, rows, files, docs, queries):
         reader_writes=writes,
         valid=valid,
         http_429=statuses[429],
+        http_errors={code: n for code, n in statuses.items() if code >= 400},
         index=ready - started,
         read=done - ready,
     )
@@ -2829,6 +2864,8 @@ def run(binary, download=False):
                 if row != rows[key]:
                     rows[key].update(status="failed", reader_only=row)
 
+    for path in queries:
+        files[path]["freshness"] = rows[f"fyrr/{path}/freshness"]["status"]
     with binary.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
     verdict = release(rows)

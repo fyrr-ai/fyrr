@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 584 | 0 | 2,507 | 357 | 2 |
-| With held-out files | 590 | 0 | 2,501 | 357 | 2 |
+| Offline | 716 | 0 | 2,375 | 357 | 2 |
+| With held-out files | 725 | 0 | 2,366 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -38,7 +38,8 @@ Only `--held-out` needs network access after setup. A failed check or
 disclosure blocks release (exit 1). Open evidence alone returns 2.
 Only all passed returns 0. The inventory digest rejects missing or renamed
 rows. Inspect `rows` for owner, counterexample, status and metrics, `files`
-for coverage, and `readers` for timings and storage operations.
+for coverage, and `readers` for timings, storage operations and observed
+HTTP errors by status.
 
 ## Frozen inputs and integrations
 
@@ -99,13 +100,20 @@ three windows have no structural labels. Null means unmeasured.
   The frozen `include/a.h` contains only
   `int Needle() { return 1; }`. Both passes use a `cpp` language override
   for that path. The plain `a.h` uses automatic detection.
-- Rename and edit `a.rs`, `a.py`, `a.pyi`, `py-script`, `a.ts` and `a.tsx`
-  to check freshness. Two repositories share a path. A grant changes
-  without a content change. The adapter must refuse removed and obsolete
-  generations. Strong admin fetches must also find all six renamed files
-  absent from the original namespace after removal. Native Python AST
-  controls also check the notebook definition and use spans. Only the
-  definition earns fyrr syntax credit.
+- Check freshness on all 138 local texts, including 81 text fallbacks.
+  The three public windows stay untested offline. With `--held-out`,
+  all 141 paths go through the same publication. One reader opens each
+  original and loses access before any content changes. Move each path
+  under `č/` and replace its labelled literal with `Moved`. The other reader
+  must reopen the changed bytes at the current pin, find the old path
+  absent and get no answer for either path at the previous pin. The
+  revoked reader must still get no answer. After removal, check both
+  pins and confirm each deletion with a strong admin fetch in the original
+  namespace. A miss fails that file's freshness row. These checks give
+  no syntax or reference credit.
+- Two repositories share a path. Native Python AST controls also check
+  the notebook definition and use spans. Only the definition earns fyrr
+  syntax credit.
 - For `repo.add`, give upstream, fork and a branch separate publication
   directories. Upstream and fork must reject each other's pins for both
   fetch and search. Removing the branch blocks both its saved and current pins
