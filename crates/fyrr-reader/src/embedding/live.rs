@@ -275,7 +275,7 @@ impl<'de> DeserializeSeed<'de> for RejectExtraItem {
 
 /// Scans a catalog JSON body for `expected` without buffering `Vec<Model>` or
 /// allocating `String` keys/IDs.
-#[cfg(feature = "writer-support")]
+#[cfg(any(test, feature = "writer-support"))]
 fn catalog_has_model(bytes: &[u8], expected: &str) -> std::result::Result<bool, serde_json::Error> {
     field_enum!(ModelField { Id => "id" });
     field_enum!(CatalogField { Data => "data" });

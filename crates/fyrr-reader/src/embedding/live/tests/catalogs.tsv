@@ -15,6 +15,7 @@ null model	err
 id twice	err
 no id	err
 null id	err
+null id then a match	err
 number id	err
 array id	err
 data twice	err
