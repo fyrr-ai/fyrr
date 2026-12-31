@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import asdict
+from datetime import datetime
 from typing import Any, Unpack
 
 import httpx
@@ -39,6 +40,7 @@ def _event(
     record = doc["records"][0]
     text = record["text"]
     info = doc["connector_map"] or {}
+    extra: Event = {}
     branch, commit, previous = None, None, None
     status = doc["status"]
     date = doc["created_at"]
@@ -76,6 +78,16 @@ def _event(
         date = doc["updated_at"]
         if kind == "git-change" and "previous_path" in data:
             previous = _field(data["previous_path"])
+        if kind == "git-change" and "parent" in data:
+            if not re.fullmatch(SHA, _field(data["parent"])):
+                raise ValueError("invalid first parent")
+            extra["parent"] = data["parent"]
+        if kind == "review" and status == "merged" and "pr" in data:
+            if type(data["pr"]) is not int or data["pr"] <= 0:
+                raise ValueError("invalid pull request")
+            extra["pr"] = data["pr"]
+        if kind == "check" and status == "built":
+            extra["build"] = _field(data["build"], 128)
     if commit is not None and not re.fullmatch(SHA, commit):
         raise ValueError("commit")
     applicability = "unknown"
@@ -117,6 +129,7 @@ def _event(
         date=date,
         text=text[start : start + 512],
         possible_duplicate=duplicate,
+        **extra,
     )
     if kind in TYPES["commits"]:
         for key, pattern in (
@@ -310,3 +323,137 @@ def trace_symbol(
     ):
         decision = asdict(advice)
     return dict(result, state="ok", definition=definition, decision=decision)
+
+
+def _ancestry(events: list[Event], path: str, good: str, bad: str) -> list[Event]:
+    """Walk actual first parents, following a rename only on the selected chain."""
+    chain: list[Event] = []
+    commit: str | None = bad
+    seen = set()
+    while commit and commit not in seen:
+        seen.add(commit)
+        matches = [
+            e
+            for e in events
+            if e["source_type"] == "git-change" and e["commit"] == commit and e["path"] == path
+        ]
+        if len(matches) != 1:
+            break
+        change = matches[0]
+        chain.append(change)
+        if commit == good:
+            if len(chain) > 1 and change.get("parent") not in seen:
+                return chain
+            break
+        path = change["previous_path"] or path
+        commit = change.get("parent")
+    return []
+
+
+def _time(event: Event) -> datetime:
+    date = datetime.fromisoformat(_field(event["date"]))
+    if date.tzinfo is None:
+        raise ValueError("missing event time zone")
+    return date
+
+
+def regression(
+    reader: Client,
+    namespace: str,
+    project: str,
+    path: str,
+    *,
+    settings: Mapping[str, object],
+    branch: str,
+    good: str,
+    bad: str,
+    publication: str,
+) -> Event:
+    """Rank visible merged changes and cite the first visible build on this branch segment."""
+    gaps: set[str] = set()
+    result: Event = {
+        "bisect_candidates": [],
+        "ancestry": [],
+        "uncertainty": "Cause unknown. Only visible snapshots in good..bad were checked.",
+    }
+    try:
+        evidence = trace(
+            reader,
+            namespace,
+            project,
+            path,
+            settings={k: settings.get(k) for k in ("history_depth", "pull_requests", "checks")},
+            default=_field(branch),
+            releases=set(),
+            expected_publication=_field(publication),
+        )
+        gaps.update(
+            set(evidence["history_gaps"]) & {"commits", "pull_requests", "checks", "timeline"}
+        )
+        events = [
+            e for e in evidence["timeline"] if e["source_id"] == "_api" and e["branch"] == branch
+        ]
+        chain = _ancestry(events, path, good, bad)
+    except (FyrrError, httpx.HTTPError, ValueError):
+        gaps.add("publication")
+        chain = []
+    if not chain:
+        gaps.add("commits")
+    if gaps - {"checks"}:
+        return dict(result, history_gaps=sorted(gaps))
+
+    result["ancestry"] = [
+        {"commit": e["commit"], "path": e["path"], "evidence_ref": e["evidence_ref"]} for e in chain
+    ]
+    builds: list[tuple[datetime, Event]] = []
+    candidates = result["bisect_candidates"]
+    for index, change in enumerate(chain[:-1]):
+        commit = change["commit"]
+        related = [e for e in events if e["commit"] == commit and e["path"] == change["path"]]
+        # Walking backwards means only this commit and descendants are eligible.
+        for event in related:
+            if "build" in event:
+                try:
+                    start = _time(event)
+                    if start >= _time(change):
+                        builds.append((start, event))
+                except ValueError:
+                    gaps.add("checks")
+        reviews = [e for e in related if "pr" in e]
+        if len(reviews) != 1:
+            gaps.add("pull_requests")
+            continue
+        review = reviews[0]
+        item = dict(
+            pr=review["pr"],
+            commit=commit,
+            merged_at=review["date"],
+            path=change["path"],
+            status=change["status"],
+            review_ref=review["evidence_ref"],
+            first_build=None,
+        )
+        for field in ("reverts", "cherry_pick_of"):
+            if field in change:
+                item[field] = change[field]
+        for newer in chain[:index]:
+            if newer.get("reverts") == commit:
+                item["reverted_by"] = newer["commit"]
+                break
+        try:
+            merged = _time(review)
+        except ValueError:
+            gaps.add("pull_requests")
+        else:
+            eligible = [(start, e) for start, e in builds if start >= merged]
+            if eligible and "checks" not in gaps:
+                _, build = min(eligible, key=lambda pair: (pair[0], pair[1]["root_id"]))
+                item["first_build"] = dict(
+                    kind="named" if build["commit"] == commit else "carrier",
+                    **{k: build[k] for k in ("build", "commit", "date", "evidence_ref")},
+                )
+        candidates.append(item)
+    candidates.sort(
+        key=lambda e: ("reverts" in e or "cherry_pick_of" in e, e["status"] == "rename")
+    )
+    return dict(result, history_gaps=sorted(gaps))
