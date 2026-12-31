@@ -662,6 +662,11 @@ def test_untrusted_excerpts():
                     (A, hashes | {name: digest(changed)}, digest(data), data),
                 )
         elif name == "meter.c":
+            for tail in (b"\\ ", b"??/", b"??/\t"):
+                changed = sources[name].replace(b"&retry;", b"&retry; // " + tail)
+                pins = hashes | {name: digest(changed)}
+                with pytest.raises(ValueError):
+                    load_excerpt(name, A, sources | {name: changed}, (A, pins, *build[2:]))
             header, *rows = data.splitlines(keepends=True)
             invalid.extend(
                 [
