@@ -303,7 +303,31 @@ def test_matrix():
     (alias,) = graph.walk(site(graph, "`app.ts`/start()."))
     assert alias.target == binding
     assert (MATRIX / "app.ts").read_bytes()[slice(*alias.use[2])] == b"rerun"
-    assert graph.walk(site(graph, "service/Service#run()."))[0].target == handler
+    base = site(graph, "service/Service#")
+    run = site(graph, "service/Service#run().")
+    assert graph.walk(run)[0].target == handler
+    methods = site(graph, "service/methods().")
+    override = site(graph, "service/Override#run().")
+    inherited = site(graph, "service/Inherited#")
+    child = site(graph, "service/Override#")
+    for subclass in (inherited, child):
+        (parent,) = graph.walk(subclass, references=True)
+        assert parent.target == base
+    assert [e.target for e in graph.walk(methods, references=True)] == [
+        inherited,
+        run,
+        child,
+        override,
+    ]
+    assert not graph.walk(methods)
+    # SCIP names the statically declared method even when the receiver can override it.
+    start = site(graph, "service/start().")
+    (dispatch,) = [e for e in graph.edges if e.caller == start and e.use[2] == (148, 151)]
+    _, occurrences = indexes[API].documents["service.py"]
+    assert [o.symbol for o in occurrences if o.span == dispatch.use[2]] == [
+        graph.definitions[run].symbol
+    ]
+    assert dispatch.kind == "possible_invocation" and dispatch.target is None
     assert graph.coverage[WEB, "app.ts"].semantic_coverage == (2, 5)
     assert graph.coverage[API, "service.py"].semantic_coverage == (1, 3)
     assert [e.target for e in graph.walk(site(graph, "`api.m`/go()."))] == [
@@ -373,9 +397,10 @@ def test_matrix():
     assert edge in linked.walk(handler, references=True, incoming=True)
     with pytest.raises(ValueError):
         query((*CONTRACT[:-1], SCHEMA + b" "))
-    assert query(CONTRACT, (API, "service.py")).walk(binding, references=True) == graph.walk(
-        binding, references=True
-    )
+    hidden = query(CONTRACT, (API, "service.py"))
+    assert hidden.walk(binding, references=True) == graph.walk(binding, references=True)
+    assert "service/Override#" not in repr(vars(hidden))
+    assert not hidden.walk(methods, references=True)
     # Without a position encoding, a non-ASCII source cannot be mapped safely.
     changed = {"service.py": (MATRIX / "service.py").read_bytes() + "# π".encode()}
     with pytest.raises(ValueError):
@@ -387,7 +412,10 @@ def test_matrix():
             replace(A, revision="new"),
         ):
             heads[project] = head
-            assert vars(query(CONTRACT)) == vars(query())
+            stale = query(CONTRACT)
+            assert vars(stale) == vars(query())
+            if project == API:
+                assert not stale.walk(methods, references=True)
         heads[project] = A
 
     # The same relative paths in a pinned project cannot satisfy local imports.

@@ -374,7 +374,7 @@ CALLS: dict[str, tuple[str, dict[ByteSpan, tuple[str, ByteSpan] | None]]] = {
             (148, 151): ("src/a.rs", (25, 28)),
         },
     ),
-    "a.py": ("service.py", {(93, 98): ("service.py", (4, 9)), (139, 142): None, (175, 176): None}),
+    "a.py": ("service.py", {(93, 98): ("service.py", (4, 9)), (148, 151): None, (184, 185): None}),
     "a.ts": (
         "app.ts",
         {
@@ -417,10 +417,18 @@ USES = {
     "a.py": {
         (29, 34): ("service.py", (10, 15)),
         (99, 104): ("service.py", (70, 75)),
-        (135, 138): ("service.py", (118, 121)),
-        (143, 148): ("service.py", (123, 128)),
-        (158, 163): ("service.py", (4, 9)),
-        (177, 182): ("service.py", (123, 128)),
+        (123, 130): ("service.py", (43, 50)),
+        (144, 147): ("service.py", (118, 121)),
+        (152, 157): ("service.py", (132, 137)),
+        (167, 172): ("service.py", (4, 9)),
+        (186, 191): ("service.py", (132, 137)),
+        (211, 218): ("service.py", (43, 50)),
+        (247, 254): ("service.py", (43, 50)),
+        (299, 304): ("service.py", (275, 280)),
+        (333, 342): ("service.py", (201, 210)),
+        (343, 346): ("service.py", (60, 63)),
+        (348, 356): ("service.py", (238, 246)),
+        (357, 360): ("service.py", (265, 268)),
     },
     "a.ts": {
         (17, 22): BINDING,
@@ -503,13 +511,41 @@ def walks(rows, original, changed, python, web, go):
         ("", web, client),
     ]
 
+    def reference(key, owner, use):
+        site = PROJECT, CALLS[key][0]
+        return graph.Edge((*site, owner), (*site, use), (PROJECT, *USES[key][use]), "reference")
+
+    # Both classes name the same base. Only Inherited.run selects its method.
+    methods = (311, 318)
+    service = PROJECT, "service.py"
+    dispatch = graph.Edge(
+        (*service, (112, 117)), (*service, (148, 151)), None, "possible_invocation"
+    )
+    for kind, subclass, base, receiver, method in (
+        ("inherit", (201, 210), (211, 218), (333, 342), (343, 346)),
+        ("override", (238, 246), (247, 254), (348, 356), (357, 360)),
+    ):
+        expected = [
+            reference("a.py", subclass, base),
+            reference("a.py", methods, receiver),
+            reference("a.py", methods, method),
+            dispatch,
+        ]
+        sites = {edge.use for edge in expected}
+        rows[f"fyrr/a.py/{kind}"] = check(
+            2238,
+            "Select the wrong method value or confirm dynamic dispatch",
+            expected,
+            [e for e in python.edges if e.use in sites],
+        )
+
     # Client embeds Alias, which names Worker. Check the owners of the two
     # type references as well as the method selected on the Client literal.
-    def go_ref(owner, use):
-        site = PROJECT, "client.go"
-        return graph.Edge((*site, owner), (*site, use), (PROJECT, *USES["a.go"][use]), "reference")
-
-    embedded = [go_ref((362, 368), (377, 382)), go_ref((342, 347), (350, 356)), go_calls[-1]]
+    embedded = [
+        reference("a.go", (362, 368), (377, 382)),
+        reference("a.go", (342, 347), (350, 356)),
+        go_calls[-1],
+    ]
     sites = {edge.use for edge in embedded}
     rows["fyrr/a.go/embed"] = check(
         2238,

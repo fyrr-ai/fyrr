@@ -101,6 +101,8 @@ def test_reader(rows):
         assert metrics["incorrect_exact_edges"] == 0
     for key in (
         "fyrr/a.go/embed",
+        "fyrr/a.py/inherit",
+        "fyrr/a.py/override",
         "fyrr/private/positive",
         "fyrr/private/denied",
         "native/a.ipynb/syntax",

@@ -76,6 +76,19 @@ resolves the re-export `retry as send` and the import `send as rerun`.
 It gives the overloads on each type the same identity. Neither the interface
 call nor the inherited method call proves which implementation will run.
 
+In [Python](fixtures/matrix/service.py), `methods()` takes two method values.
+SCIP resolves `Inherited.run` to `Service.run` and `Override.run` to the
+subclass definition. Both are references. The annotation on `svc` gives
+`svc.run(order)` the static symbol for `Service.run`, but either implementation
+can run. The graph keeps the invocation uncertain.
+
+To reproduce [py.scip](fixtures/matrix/py.scip), copy the matrix's nine
+`.py` files to an empty directory, preserving `api/`. In that directory,
+use `@sourcegraph/scip-python` 0.6.8 with an empty environment file
+(`env.json` containing `[]`). Run `scip-python index --project-name service
+--project-version 1 --environment env.json --output py.scip`. Normalize
+the SCIP metadata's project root to `file:///workspace` before hashing.
+
 The [parity replay](../parity/MATRIX.md) also checks Clang and Go compiler
 excerpts. To reproduce them from the repository root on x86-64 Linux, use
 Ubuntu LLVM 21.1.8 and Go 1.27.3 installed with mise. These commands compare
