@@ -920,7 +920,8 @@ def references(rows, files, read):
             rows[f"fyrr/{key}/call"] = calls(current, path, gold, {})
             continue
         rows[f"fyrr/{key}/call"] = calls(current, path, gold)
-        covered = current.coverage[PROJECT, path].semantic_coverage
+        coverage = current.coverage.get((PROJECT, path))
+        covered = coverage.semantic_coverage if coverage is not None else None
         resolved = calls(current, path, gold, USES.get(key, {}))
         resolved["metrics"]["coverage"] = covered
         if covered != (sum(bool(t) for t in gold.values()), len(gold)):
@@ -933,7 +934,8 @@ def references(rows, files, read):
     path, gold = CALLS["a.rs"]
     changed, second, _, edited = build("b", (".rs",))
     walks(rows, rust, changed, python, web, views["a.go"])
-    missing = rust.coverage[PROJECT, "src/extra.rs"]
+    extra = rust.coverage.get((PROJECT, "src/extra.rs"))
+    original = rust.coverage.get((PROJECT, path))
     try:
         graph.load(index.stamp, edited, parse, artifact=manifest)
     except ValueError:
@@ -943,21 +945,25 @@ def references(rows, files, read):
     task(
         rows,
         "scip_ingest",
-        partial=missing.compiler == "missing"
-        and missing.semantic_coverage is None
-        and rust.coverage[PROJECT, path].compiler == "matched",
+        partial=extra is not None
+        and extra.compiler == "missing"
+        and extra.semantic_coverage is None
+        and original is not None
+        and original.compiler == "matched",
         stale=rejected and manifest is not None and second.producer is not None,
     )
     old = graph.View({PROJECT: index}, {PROJECT: second.stamp}, lambda *_: True)
+    stale = old.coverage.get((PROJECT, path))
+    updated = changed.coverage.get((PROJECT, path))
     retry = ("src/b.rs", (7, 12))
     imports = {(18, 19): ("src/b.rs", (0, 18)), (21, 26): retry, (30, 35): retry}
     rebound = calls(changed, path, gold | {(85, 90): retry}, USES["a.rs"] | imports)
     task(
         rows,
         "scip_status",
-        stale=not old.edges and old.coverage[PROJECT, path].compiler == "stale",
+        stale=not old.edges and stale is not None and stale.compiler == "stale",
         rebound=rebound["status"] == "passed",
-        partial=changed.coverage[PROJECT, path].semantic_coverage == (3, 4),
+        partial=updated is not None and updated.semantic_coverage == (3, 4),
     )
 
 

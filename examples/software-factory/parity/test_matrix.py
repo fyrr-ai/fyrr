@@ -394,9 +394,33 @@ def test_release_controls(rows, monkeypatch, tmp_path):
     monkeypatch.setattr(matrix.graph, "load", load)
     view_init = matrix.graph.View.__init__
 
+    def drop_coverage(view, *args, **kwargs):
+        view_init(view, *args, **kwargs)
+        file = matrix.PROJECT, path
+        record = view.coverage.get(file)
+        if record is not None and (record.revision, record.compiler) == stage:
+            del view.coverage[file]
+
+    monkeypatch.setattr(matrix.graph.View, "__init__", drop_coverage)
+    for path, stage, task, metric in (
+        ("src/extra.rs", ("a", "missing"), "scip_ingest", "partial"),
+        ("src/lib.rs", ("a", "matched"), "scip_ingest", "partial"),
+        ("src/lib.rs", ("b", "matched"), "scip_status", "partial"),
+        ("src/lib.rs", ("a", "stale"), "scip_status", "stale"),
+    ):
+        changed = matrix.task_rows()
+        matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+        key = f"fyrr/shared/{task}"
+        assert changed[key]["metrics"][metric] is False, (path, stage)
+        assert matrix.release(clean | {key: changed[key]}) == "blocked"
+
     def damage_cpp(view, indexes, heads, allowed, **kwargs):
-        view_init(view, indexes, heads, allowed, **kwargs)
         file = matrix.PROJECT, "orders.cpp"
+
+        def visible(p, path):
+            return allowed(p, path) and not (cpp_fault == "hidden" and (p, path) == file)
+
+        view_init(view, indexes, heads, visible, **kwargs)
         if file not in view.coverage:
             return
         site = *file, span
@@ -423,6 +447,7 @@ def test_release_controls(rows, monkeypatch, tmp_path):
         ((311, 316), "bind", "both"),
         ((327, 332), "bind", "both"),
         ((402, 407), "bind", "both"),
+        (None, "hidden", "both"),
     ):
         changed = rows | matrix.task_rows()
         matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
@@ -435,6 +460,11 @@ def test_release_controls(rows, monkeypatch, tmp_path):
                 assert changed[key] == rows[key]
         if affected != "both":
             assert changed["fyrr/a.cpp/resolved"] == rows["fyrr/a.cpp/resolved"]
+        if cpp_fault == "hidden":
+            assert changed["fyrr/a.cpp/call"]["status"] == "failed"
+            resolved = changed["fyrr/a.cpp/resolved"]
+            assert resolved["metrics"]["coverage"] is None
+            assert matrix.release(clean | {"fyrr/a.cpp/resolved": resolved}) == "blocked"
 
     def damage_dispatch(view, indexes, heads, allowed, **kwargs):
         project = matrix.PROJECT
