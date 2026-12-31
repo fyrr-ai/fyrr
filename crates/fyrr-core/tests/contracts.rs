@@ -136,17 +136,23 @@ fn vectorless_publications_require_explicit_null_and_their_own_major() {
             assert!(parse::<T>(&with_version(&document, version)).is_err());
             indexes.retain(|i| i["name"] != "vector_idx");
         }
-        common::assert_valid(
-            &format!("schemas/{}-vectorless.schema.json", T::NAME),
-            &next,
-            file,
+        let schema_path = format!("schemas/{}.schema.json", T::NAME);
+        let validator = jsonschema::validator_for(&common::read_json(&schema_path)).unwrap();
+        assert!(
+            !validator.is_valid(&document),
+            "{file}: null embedding on vector major"
         );
+        common::assert_valid(&schema_path, &next, file);
         let stored = parse::<T>(&next).unwrap();
         assert_eq!(
             serde_json::to_value(stored).unwrap()["settings"].get("embedding"),
             Some(&Value::Null)
         );
         next["settings"]["vectors"] = json!({"title_vector":{"dimensions":16}});
+        assert!(
+            !validator.is_valid(&next),
+            "{file}: vectors on vectorless major"
+        );
         assert!(parse::<T>(&next).is_err());
         next["settings"].as_object_mut().unwrap().remove("vectors");
         next["settings"]
@@ -157,8 +163,13 @@ fn vectorless_publications_require_explicit_null_and_their_own_major() {
     }
     check::<ContentManifest>("fixtures/contracts/content-manifest/manifest.json", "7.0");
     check::<PolicyArtifact>("fixtures/contracts/policy-artifact/valid.json", "6.0");
+    let policy_validator =
+        jsonschema::validator_for(&common::read_json("schemas/policy-artifact.schema.json"))
+            .unwrap();
     let mut policy = common::read_json("fixtures/contracts/policy-artifact/valid.json");
+    assert!(!policy_validator.is_valid(&with_version(&policy, "8.0")));
     policy["hidden_documents"] = json!([{"source_id":"s","root_id":"článek '1'"}]);
+    assert!(!policy_validator.is_valid(&policy));
     assert!(parse::<PolicyArtifact>(&policy).is_err());
     policy["schema_version"] = json!("7.0");
     assert!(parse::<PolicyArtifact>(&policy).is_ok());
@@ -166,11 +177,7 @@ fn vectorless_publications_require_explicit_null_and_their_own_major() {
         json!({"dataset_version": 3, "ranges": [[0, 65537], [4294967296u64, 4294967297u64]]});
     for embedding in [policy["settings"]["embedding"].clone(), Value::Null] {
         policy["settings"]["embedding"] = embedding;
-        common::assert_valid(
-            "schemas/policy-artifact-hidden.schema.json",
-            &policy,
-            "hidden",
-        );
+        common::assert_valid("schemas/policy-artifact.schema.json", &policy, "hidden");
         assert!(parse::<PolicyArtifact>(&policy).is_ok());
     }
     let parsed = parse::<PolicyArtifact>(&policy).unwrap();

@@ -414,93 +414,108 @@ fn sort_keys(value: &mut Value) {
     }
 }
 
-/// The provider schema also names the SDK series this build loads.
 /// The schema of a stored contract at `schemas/<name>.schema.json`.
+///
+/// The provider schema also names the SDK series this build loads. Multi-major
+/// contracts (`content-manifest`, `policy-artifact`) express their vectorless
+/// and hidden-document majors inline via JSON Schema `allOf`/`if`/`then` so one
+/// file validates every accepted major version.
 pub(super) fn schema_file<T: Contract + JsonSchema>() -> GeneratedFile {
     let mut value = contract_schema::<T>();
-    if let Some(object) = value
-        .as_object_mut()
-        .filter(|_| T::NAME == "connector-provider")
-    {
-        object.insert("x-fyrr-sdk-series".into(), SDK_SERIES.to_string().into());
+    match T::NAME {
+        "connector-provider" => {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("x-fyrr-sdk-series".into(), SDK_SERIES.to_string().into());
+            }
+        }
+        "content-manifest" => {
+            let vectorless = ContentManifest::VECTORLESS_VERSION;
+            value["x-fyrr-schema-versions"] = json!([T::VERSION, vectorless]);
+            value["properties"]["schema_version"]["pattern"] =
+                json!(format!("^({}|{})[.]", T::VERSION.major, vectorless.major));
+            let profile = value["$defs"]["NamespaceSettings"]["properties"]["embedding"].take();
+            value["$defs"]["NamespaceSettings"]["properties"]["embedding"] =
+                json!({"anyOf": [profile.clone(), {"type": "null"}]});
+            value["allOf"] = json!([{
+                "if": {"properties": {"schema_version": {"pattern": format!("^{}[.]", vectorless.major)}}},
+                "then": {
+                    "properties": {
+                        "settings": {"properties": {
+                            "embedding": {"type": "null"},
+                            "vectors": {"type": "object", "maxProperties": 0},
+                        }},
+                        "indexes": {"items": {"properties": {
+                            "partitions": {"type": "null"},
+                            "name": {"not": {"const": fyrr_core::layout::NamespaceLayout::VECTOR_INDEX}},
+                        }}},
+                    },
+                },
+                "else": {
+                    "properties": {"settings": {"properties": {"embedding": profile}}},
+                },
+            }]);
+        }
+        "policy-artifact" => {
+            let vectorless = PolicyArtifact::VECTORLESS_VERSION;
+            let hidden = PolicyArtifact::HIDDEN_VERSION;
+            value["x-fyrr-schema-versions"] = json!([T::VERSION, vectorless, hidden]);
+            value["properties"]["schema_version"]["pattern"] = json!(format!(
+                "^({}|{}|{})[.]",
+                T::VERSION.major,
+                vectorless.major,
+                hidden.major
+            ));
+            value["properties"]["hidden_documents"] = json!({
+                "type": "array", "minItems": 1,
+                "maxItems": PolicyArtifact::MAX_HIDDEN_DOCUMENTS,
+                "uniqueItems": true, "items": schema::<fyrr_core::mcp::DocumentKey>(),
+            });
+            let mut rows = schema::<fyrr_core::publication::HiddenRows>();
+            rows["properties"]["dataset_version"]["minimum"] = json!(1);
+            rows["properties"]["ranges"]["maxItems"] =
+                json!(fyrr_core::publication::HiddenRows::MAX_RANGES);
+            rows["properties"]["ranges"]["uniqueItems"] = json!(true);
+            value["properties"]["hidden_rows"] = rows;
+            let profile = value["$defs"]["NamespaceSettings"]["properties"]["embedding"].take();
+            value["$defs"]["NamespaceSettings"]["properties"]["embedding"] =
+                json!({"anyOf": [profile.clone(), {"type": "null"}]});
+            value["allOf"] = json!([
+                {
+                    "if": {"properties": {"schema_version": {"pattern": format!("^{}[.]", T::VERSION.major)}}},
+                    "then": {
+                        "properties": {"settings": {"properties": {"embedding": profile}}},
+                        "not": {"required": ["hidden_documents"]},
+                    },
+                },
+                {
+                    "if": {"properties": {"schema_version": {"pattern": format!("^{}[.]", vectorless.major)}}},
+                    "then": {
+                        "properties": {"settings": {"properties": {
+                            "embedding": {"type": "null"},
+                            "vectors": {"type": "object", "maxProperties": 0},
+                        }}},
+                        "not": {"required": ["hidden_documents"]},
+                    },
+                },
+                {
+                    "if": {"properties": {"schema_version": {"pattern": format!("^{}[.]", hidden.major)}}},
+                    "then": {
+                        "required": ["hidden_documents"],
+                        "properties": {"settings": {
+                            "if": {"properties": {"embedding": {"type": "null"}}},
+                            "then": {"properties": {"vectors": {"maxProperties": 0}}},
+                        }},
+                    },
+                },
+            ]);
+        }
+        _ => {}
     }
     GeneratedFile {
         path: format!("schemas/{}.schema.json", T::NAME),
         contents: pretty(&value),
     }
 }
-
-/// Keep the released vector-bearing schemas byte-for-byte unchanged.
-fn vectorless_schema<T: Contract + JsonSchema>(version: fyrr_core::SchemaVersion) -> GeneratedFile {
-    let mut value = contract_schema::<T>();
-    value["x-fyrr-schema-version"] = json!(version);
-    value["properties"]["schema_version"]["pattern"] = json!(format!("^{}[.]", version.major));
-    let defs = &mut value["$defs"];
-    defs.as_object_mut()
-        .unwrap()
-        .retain(|name, _| !name.starts_with("Embedding") && name != "VectorAttribute");
-    let settings = &mut defs["NamespaceSettings"]["properties"];
-    settings["embedding"] = json!({"type":"null"});
-    settings["vectors"] = json!({"type":"object","maxProperties":0});
-    if let Some(index) = defs.get_mut("IndexIdentity") {
-        index["properties"]["partitions"] = json!({"type":"null"});
-        index["properties"]["name"]["not"] =
-            json!({"const":fyrr_core::layout::NamespaceLayout::VECTOR_INDEX});
-    }
-    GeneratedFile {
-        path: format!("schemas/{}-vectorless.schema.json", T::NAME),
-        contents: pretty(&value),
-    }
-}
-
-/// The policy for either kind of namespace while at least one document is hidden.
-fn hidden_policy_schema() -> GeneratedFile {
-    let mut value = contract_schema::<PolicyArtifact>();
-    let version = PolicyArtifact::HIDDEN_VERSION;
-    value["x-fyrr-schema-version"] = json!(version);
-    value["properties"]["schema_version"]["pattern"] = json!(format!("^{}[.]", version.major));
-    value["required"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!("hidden_documents"));
-    value["properties"]["hidden_documents"] = json!({
-        "type":"array", "minItems":1, "maxItems":PolicyArtifact::MAX_HIDDEN_DOCUMENTS,
-        "uniqueItems":true, "items":schema::<fyrr_core::mcp::DocumentKey>()
-    });
-    let mut rows = schema::<fyrr_core::publication::HiddenRows>();
-    rows["properties"]["dataset_version"]["minimum"] = json!(1);
-    rows["properties"]["ranges"]["maxItems"] =
-        json!(fyrr_core::publication::HiddenRows::MAX_RANGES);
-    rows["properties"]["ranges"]["uniqueItems"] = json!(true);
-    value["properties"]["hidden_rows"] = rows;
-    let settings = &mut value["$defs"]["NamespaceSettings"];
-    let profile = settings["properties"]["embedding"].take();
-    settings["properties"]["embedding"] = json!({"anyOf":[profile, {"type":"null"}]});
-    settings["if"] = json!({"properties":{"embedding":{"type":"null"}}});
-    settings["then"] = json!({"properties":{"vectors":{"maxProperties":0}}});
-    GeneratedFile {
-        path: "schemas/policy-artifact-hidden.schema.json".into(),
-        contents: pretty(&value),
-    }
-}
-
-/// Published schemas the Python SDK ships inside its package (published path,
-/// packaged copy), so the provider test kit validates against them outside
-/// this repository.
-const SDK_COPIES: [(&str, &str); 3] = [
-    (
-        "schemas/connector-batch.schema.json",
-        "connectors/src/fyrr_connectors/schemas/connector-batch.schema.json",
-    ),
-    (
-        "schemas/connector-document-changes.arrow.json",
-        "connectors/src/fyrr_connectors/schemas/connector-document-changes.arrow.json",
-    ),
-    (
-        "schemas/connector-provider.schema.json",
-        "connectors/src/fyrr_connectors/schemas/connector-provider.schema.json",
-    ),
-];
 
 /// All generated files, in a stable order.
 pub(super) fn generated_files() -> Vec<GeneratedFile> {
@@ -509,26 +524,6 @@ pub(super) fn generated_files() -> Vec<GeneratedFile> {
     sort_keys(&mut arrow);
     let mut files = published_files(&arrow);
     files.extend(crate::common::for_each_contract!(schema_file));
-    files.push(vectorless_schema::<ContentManifest>(
-        ContentManifest::VECTORLESS_VERSION,
-    ));
-    files.push(vectorless_schema::<PolicyArtifact>(
-        PolicyArtifact::VECTORLESS_VERSION,
-    ));
-    files.push(hidden_policy_schema());
-    for (published, shipped) in SDK_COPIES {
-        let contents = files
-            .iter()
-            .find(|file| file.path == published)
-            .map_or_else(
-                || unreachable!("{published} is generated"),
-                |file| file.contents.clone(),
-            );
-        files.push(GeneratedFile {
-            path: shipped.into(),
-            contents,
-        });
-    }
     files
 }
 
