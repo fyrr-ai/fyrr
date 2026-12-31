@@ -7,7 +7,7 @@ import pytest
 
 from . import excerpts
 from .excerpts import EXCERPTS, MATRIX, companion, load_excerpt
-from .graph import Stamp, View, load
+from .graph import Edge, Stamp, View, load
 from .syntax import GRAMMARS, parse
 from .wire import LIMIT, _positions, decode
 
@@ -70,6 +70,61 @@ def test_alias_and_value():
     assert graph.coverage[APP, LIB].confirmed_calls == 0
     assert sum(e.kind == "possible_invocation" for e in graph.edges) == 4
     assert "src/a.rs" not in repr(vars(graph))
+
+
+def test_rust_dispatch():
+    folder = FIX / "dispatch"
+    hashes = json.loads((folder / "sha256.json").read_bytes())
+    sources = {p: (folder / p).read_bytes() for p in ("lib.rs", "worker.rs")}
+    stamp = replace(A, config=digest((folder / "rust-project.json").read_bytes()))
+    assert stamp.config == hashes["rust-project.json"]
+    build = stamp, hashes, hashes["dispatch.scip"], (folder / "dispatch.scip").read_bytes()
+    index = load(stamp, sources, parse, artifact=build)
+    graph = view(index, stamp)
+    run = site(graph, " run().")
+    retry = site(graph, " worker/retry().")
+    method = site(graph, " worker/impl#[Worker][Retry]retry().")
+    trait = site(graph, " worker/Retry#retry().")
+    backup = site(graph, " worker/impl#[Backup][Retry]retry().")
+
+    def token(fragment, name=b"retry"):
+        start = sources["lib.rs"].index(fragment) + fragment.index(name)
+        return APP, "lib.rs", (start, start + len(name))
+
+    call = Edge(run, token(b"rerun()", b"rerun"), retry, "confirmed_call")
+    assert graph.walk(run) == graph.walk(retry, incoming=True) == [call]
+    assert [e.use for e in graph.walk(retry, incoming=True, references=True)] == [
+        token(b"pub use worker::{retry as"),
+        token(b"as rerun", b"rerun"),
+        call.use,
+    ]
+    assert graph.walk(method, incoming=True, references=True) == [
+        Edge(run, token(b"Worker::retry"), method, "reference")
+    ]
+    # SCIP identifies the trait declaration, but either implementation could run.
+    dynamic = token(b"service.retry")
+    occurrences = index.documents["lib.rs"][1]
+    assert [o.symbol for o in occurrences if o.span == dynamic[2]] == [
+        graph.definitions[trait].symbol
+    ]
+    assert [e for e in graph.edges if e.use == dynamic] == [
+        Edge(run, dynamic, None, "possible_invocation")
+    ]
+    assert not graph.walk(backup, incoming=True, references=True)
+    coverage = graph.coverage[APP, "lib.rs"]
+    assert coverage.syntax_coverage == (2, 2)
+    assert coverage.semantic_coverage == (1, 2)
+
+    hidden = View({APP: index}, {APP: stamp}, lambda p, path: path != "worker.rs")
+    assert "worker.rs" not in repr(vars(hidden))
+    assert hidden.coverage[APP, "lib.rs"].semantic_coverage == (0, 2)
+    stale = view(index, replace(stamp, dependencies="changed"))
+    assert not stale.definitions
+    assert stale.coverage[APP, "lib.rs"].compiler == "stale"
+    assert stale.coverage[APP, "lib.rs"].semantic_coverage is None
+    for limited in (hidden, stale):
+        assert [e.use for e in limited.edges] == [call.use, dynamic]
+        assert all(e.kind == "possible_invocation" and e.target is None for e in limited.edges)
 
 
 def test_typescript():

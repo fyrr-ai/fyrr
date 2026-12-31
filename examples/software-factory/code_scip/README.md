@@ -28,6 +28,26 @@ The tests use real SCIP protobufs. The Rust fixtures come from rust-analyzer
 by crate to model three separately authorized repositories. All fixtures
 omit machine paths.
 
+In [dispatch](fixtures/dispatch/lib.rs), `pub use` exposes the free function
+`worker::retry` as `rerun`. Only `rerun()` confirms a call. Taking
+`Worker::retry` refers to the [implementation](fixtures/dispatch/worker.rs)
+without calling it. For `service.retry()` on `&dyn Retry`, SCIP identifies
+the trait method. The runtime target stays unknown even with both
+implementations in the index. Hiding `worker.rs` or changing the dependency
+stamp leaves two possible calls and no exact targets.
+
+To regenerate this index with rust-analyzer 1.100.1, run from the repository root.
+
+```sh
+mkdir -p target
+rust-analyzer scip examples/software-factory/code_scip/fixtures/dispatch --output target/dispatch.scip
+```
+
+Set the SCIP metadata field `project_root` to `file:///workspace` before
+comparing with [dispatch.scip](fixtures/dispatch/dispatch.scip). The
+[SHA-256 pins](fixtures/dispatch/sha256.json) cover the normalized index,
+both Rust files and `rust-project.json`.
+
 The [TypeScript excerpt](fixtures/client.scip) comes from scip-typescript
 0.6.2 on `clients/typescript` at `f950d4e81`. In an approved build with
 the locked dependencies installed, run from the repository root:
