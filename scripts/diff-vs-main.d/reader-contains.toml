@@ -160,7 +160,3 @@ snapshot = false
 name = "stop the reader"
 stop = "reader"
 snapshot = false
-
-[[expect]]
-match = '^write titles \| (request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx: (1 -> 2|2 -> 1)|requests by kind GET dataset\.lance: (84 -> 85|85 -> 84))$'
-why = "On e7413c89f against itself, the writer reads auxiliary.idx once or twice during setup (84 or 85 GETs). All reader requests are compared."

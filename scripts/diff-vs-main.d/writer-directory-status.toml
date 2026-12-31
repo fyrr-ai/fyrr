@@ -21,7 +21,3 @@ run = ["writer", "sync", "--directory"]
 [[step]]
 name = "directory read time"
 run = ["writer", "status", "--sources"]
-
-[[expect]]
-match = '^directory read time \| report\[0\]: (.*"identity_generation": \d+, )("principals": .*) -> \1"last_pull_at": "\{time\}", "last_read_at": "\{time\}", \2$'
-why = "The diagnostic reports the local pull and published read times without another storage request."

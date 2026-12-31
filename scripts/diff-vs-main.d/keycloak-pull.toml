@@ -13,34 +13,12 @@ keycloak = { users = 40, groups = 5, delay_ms = 20 }
 
 # A pull that fails reads some users' memberships main never reached: the users
 # whose reads were in flight when the failing one failed, at most 16 at once.
-[[expect]]
-match = '^(Keycloak error partway|error on a user.s first read) \| keycloak\.GET user groups (count|page): '
-why = "users read beside the failing one; the pull fails with main's error and publishes nothing"
 
 # #1105: a user's groups are one page followed by one count (40 instead of 80
 # on a 40-user realm), and a transient failure is retried instead of failing.
-[[expect]]
-match = '^(first pull|removed during the group listing|removed before the user.s pages|removed for a later user|pull after the errors|pull after the last two) \| keycloak\.GET user groups count: 80 -> 40$'
-why = "one membership page followed by one count per user instead of two counts (#1105)"
-
-[[expect]]
-match = '^removed after the user.s page \| keycloak\.GET user groups (count|page): '
-why = "concurrent reads in flight beside the user whose post-page count disagrees; both sides fail incomplete and publish nothing"
-
-[[expect]]
-match = '^a transient Keycloak error \| keycloak\.GET user groups (count|page): '
-why = "#1105 retries the failed request and finishes the pull instead of failing partway"
 
 # Concurrent membership reads (#859): at most 16 users at once, each starting at
 # most 15 users ahead of user order. A wider bound fails the scenario.
-[[expect]]
-match = ' \| keycloak\.users in flight: 1 -> ([2-9]|1[0-6])$'
-why = "up to 16 users are read at once"
-
-[[expect]]
-match = ' \| keycloak\.lead: 0 -> ([1-9]|1[0-5])$'
-why = "a user's reads start at most 15 users ahead of user order"
-
 [[step]]
 name = "first pull"
 host = "commit"
@@ -96,18 +74,6 @@ keycloak_events = [{ path = "/users/u00013/groups$", do = "remove", after = true
 
 # #1105: one failed request. Main fails the pull (exit 1) and publishes nothing;
 # the head retries it (exit 0) and publishes the realm with u00031 removed from g001.
-[[expect]]
-match = '^a transient Keycloak error \| exit: 1 -> 0$'
-why = "#1105: main fails on the transient 500; head retries and succeeds"
-
-[[expect]]
-match = '^a transient Keycloak error \| (report(\[\d+\])?|messages\[\d+\]|state\.\S+|keycloak\.GET (users|groups) count|request \S+ \S+ \S+|requests by kind \S+ \S+): '
-why = "#1105: head retries and publishes, so it finishes the final counts and publishes the updated snapshot"
-
-[[expect]]
-match = '^pull after the last two \| (report\[0\]|state\.objects|state\.head\S*|state\.status\S*|request \S+ \S+ \S+|requests by kind \S+ \S+): '
-why = "#1105: the head already published the u00031 removal on the retried pull; what it publishes (state.identity) equals main's"
-
 [[step]]
 name = "a transient Keycloak error"
 host = "commit"

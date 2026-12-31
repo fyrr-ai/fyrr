@@ -5,10 +5,6 @@
 # and served must stay main's; the commit reads the stored rows once, not once
 # for each envelope.
 
-[[expect]]
-match = '^commit the eight \| (request GET ok dataset\.lance/(data|_indices)/\S+|requests by kind GET dataset\.lance): \d+ -> \d+$'
-why = "the envelopes of a commit step read the stored state once, not once each (#1096): a few data pages fewer or more, read in one scan, and the index pages it looks up in another order"
-
 [fixture]
 documents = 2
 # A provider that declares it states no revision order: the read's last change wins.
@@ -54,7 +50,3 @@ snapshot = false
 name = "commit the eight"
 host = "commit"
 run = ["writer", "commit"]
-
-[[expect]]
-match = '^(commit a to d \| request GET ok dataset\.lance/data/\{hex\}\.lance: 25 -> 24|commit a to d \| requests by kind GET dataset\.lance: 101 -> 100)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

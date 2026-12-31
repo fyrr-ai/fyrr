@@ -8,25 +8,10 @@
 documents = 8
 keycloak = { users = 40, groups = 5, delay_ms = 20 }
 
-[[expect]]
-match = '^(incomplete before a later count error|incomplete before a later page error|first count error before a later incomplete) \| keycloak\.GET user groups (count|page): '
-why = "users read beside the failing one"
-
 # #1105: a user's groups are one page followed by one count (40 instead of 80).
-[[expect]]
-match = '^(first pull|pull after) \| keycloak\.GET user groups count: 80 -> 40$'
-why = "one membership page followed by one count per user instead of two counts (#1105)"
 
 # Concurrent membership reads (#859): at most 16 users at once, each starting at
 # most 15 users ahead of user order. A wider bound fails the scenario.
-[[expect]]
-match = ' \| keycloak\.users in flight: 1 -> ([2-9]|1[0-6])$'
-why = "up to 16 users are read at once"
-
-[[expect]]
-match = ' \| keycloak\.lead: 0 -> ([1-9]|1[0-5])$'
-why = "a user's reads start at most 15 users ahead of user order"
-
 [[step]]
 name = "first pull"
 host = "commit"

@@ -5,10 +5,6 @@
 # head reads one page followed by one count per user and the children of 16
 # groups at once. What it publishes must equal main's.
 
-[[expect]]
-match = '^(first|second) pull \| keycloak\.GET user groups count: 4000 -> 2000$'
-why = "a user in fewer than 100 groups is read as one page followed by one count instead of two counts (#1105)"
-
 [fixture]
 documents = 2
 keycloak = { users = 2000, groups = 50, children = 2, delay_ms = 5, group_delay_ms = 5 }

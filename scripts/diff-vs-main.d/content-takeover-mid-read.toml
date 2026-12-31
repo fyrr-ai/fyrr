@@ -7,14 +7,6 @@
 # `b`) are main's.
 storage = ["local"]
 
-[[expect]]
-match = '^read taken over after the delete > the other worker reads \| (report\[0\]|requests? )'
-why = "the other worker's last batch writes `a`'s rows again (an embedding call and a data file) instead of presence only"
-
-[[expect]]
-match = '^commit \| '
-why = "the commit publishes the other worker's last batch (`a` written again, one more Lance version) where main writes its rejection"
-
 [fixture]
 documents = 8
 # A provider that declares it states no revision order: the read's last change wins.
@@ -50,7 +42,3 @@ events = [
 name = "commit"
 host = "commit"
 run = ["writer", "commit"]
-
-[[expect]]
-match = '^(commit a \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit a \| requests by kind GET dataset\.lance: 90 -> 89)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

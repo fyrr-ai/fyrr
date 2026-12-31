@@ -14,10 +14,6 @@ listen = "127.0.0.1:{port}"
 public_url = "http://127.0.0.1:{port}/mcp"
 """
 
-[[expect]]
-match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=687 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=679 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=895 accounted_bytes=2528 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=887 accounted_bytes=2528 capacity_subjects=1024 capacity_bytes=134217728")$'
-why = "A complete admission stores its row count as u64, saving 8 bytes per cached subject. The reservation is unchanged."
-
 [[step]]
 name = "initial"
 input = { epoch = 1, content = [[
@@ -80,10 +76,6 @@ name = "fetch a stale window in a list"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { documents = [{ source_id = "allowed", root_id = "1.txt" }, { source_id = "incremental", root_id = "a", window = { record_id = "a:0", revision = "stale", start = 0, end = 1 } }], deadline_ms = 120000 } }
 snapshot = false
 
-[[expect]]
-match = '^fetch a stale window in a list \| answer\.document_changed: false -> true$'
-why = "the flag of the whole response agrees with those of its documents"
-
 [[step]]
 name = "supplied vector followed by an empty text selection"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { sub_queries = [
@@ -140,10 +132,6 @@ name = "excerpts from similar spellings"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "documnt", retrieval = "lexical", query_fuzziness = 1, limit = 2, output = "excerpt", excerpt_chars = 12, consistency = "strong", deadline_ms = 120000 } }
 snapshot = false
 
-[[expect]]
-match = '^excerpts from similar spellings \| answer\.hits: (\[\{.*?"excerpt": \{"end": \d+, )(.*?"excerpt": \{"end": \d+, )(.*\}\]) -> \1"head_only": true, \2"head_only": true, \3$'
-why = "Both hits match only by spelling. The excerpts show the start of the text."
-
 [[step]]
 name = "list the second of the readable documents"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { order_by = [{ field = "root_id", direction = "desc" }], offset = 1, limit = 1, output = "metadata", deadline_ms = 120000 } }
@@ -153,19 +141,3 @@ snapshot = false
 name = "stop the reader"
 stop = "reader"
 snapshot = false
-
-[[expect]]
-match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 26 -> 25|commit \| requests by kind GET dataset\.lance: 102 -> 101)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
-
-[[expect]]
-match = '^.+ \| request GET (not_modified api-keys\.json: 0 -> 2|ok api-keys\.json: 2 -> 0|not_modified head\.json: 0 -> [145]|ok head\.json: [145] -> 0)$'
-why = "Strong checks still GET both objects. Unchanged versions return 304, with totals checked separately by request kind."
-
-[[expect]]
-match = '^.+ \| answer\.metadata\.telemetry\.(s3_bytes: 2002|stage_s3_bytes\.(admission|output_authorization): 1001) -> 0$'
-why = "Unchanged keys and heads transfer no body during admission or output authorization."
-
-[[expect]]
-match = '^.+ \| answer\.metadata\.schema_version: "4\.2" -> "4\.3"$'
-why = "MCP and HTTP responses share version 4.3 for the new list_filters attribute counts (#1889)."

@@ -1,5 +1,7 @@
 # A data file above the page-tree threshold. Fill the mirror completely,
 # then ask for scored hits as soon as the next process accepts requests.
+snapshot = false
+
 [fixture]
 documents = 280
 # 560 rows from both sources give the vector walk more than one wave of partitions.
@@ -26,19 +28,16 @@ host = "commit"
 run = ["writer", "commit"]
 # Concurrent index builds on main read this fixture 256 or 259 times.
 ignore_requests = ['^GET ok dataset\.lance/data/\{hex\}\.lance$']
-snapshot = false
 
 [[step]]
 name = "compact into one data file"
 host = "commit"
 run = ["writer", "maintain"]
-snapshot = false
 
 [[step]]
 name = "publish the key"
 host = "commit"
 run = ["writer", "keys"]
-snapshot = false
 
 [[step]]
 name = "fill the mirror"
@@ -46,22 +45,18 @@ bin = "reader"
 background = "reader"
 run = ["reader", "serve"]
 ready = { path = "/readyz", field = "warm_ready" }
-snapshot = false
 
 [[step]]
 name = "score the warm grant without a request filter"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, fields = { scores = true }, limit = 10, output = "metadata", deadline_ms = 120000 } }
-snapshot = false
 
 [[step]]
 name = "score a different vector over the same warm grant"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 1 }, fields = { scores = true }, limit = 10, output = "metadata", deadline_ms = 120000 } }
-snapshot = false
 
 [[step]]
 name = "stop the warm reader"
 stop = "reader"
-snapshot = false
 
 [[step]]
 name = "restart"
@@ -69,33 +64,19 @@ bin = "reader"
 background = "reader"
 run = ["reader", "serve"]
 ready = "/readyz"
-snapshot = false
 
 [[step]]
 name = "score after restart"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "document", query_attributes = [{ attribute = "searchable_text", weight = 1.0 }], fields = { scores = true }, limit = 10, output = "metadata", deadline_ms = 120000 } }
-snapshot = false
 
 [[step]]
 name = "first vector search over allowed and denied rows"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, fields = { scores = true }, limit = 10, output = "metadata", deadline_ms = 120000 } }
-snapshot = false
 
 [[step]]
 name = "hybrid with two full shortlists"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "document", vector = { "$vector" = 0 }, fields = { scores = true }, limit = 1, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
-snapshot = false
-
-[[expect]]
-# The entire hits array is one diff line. Keep everything around the score identical.
-match = '^hybrid with two full shortlists \| answer\.hits: (\[\{.*"score": )0\.\d+(.*\}\]) -> \1[01]\.\d+\2$'
-why = "The same nearest neighbor and raw scores now use L2 normalization."
 
 [[step]]
 name = "stop the restarted reader"
 stop = "reader"
-snapshot = false
-
-[[expect]]
-match = '^commit \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 1 -> 0$'
-why = "The writer keeps the immutable manifest from each successful publication for its receipt."

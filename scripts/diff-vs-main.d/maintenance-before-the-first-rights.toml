@@ -6,15 +6,6 @@
 [fixture]
 documents = 2
 
-[[expect]]
-match = '^search it \| report\[0\]: .* -> .*"root_id": "a"'
-why = "`a` is found once its readers are known"
-required = true
-
-[[expect]]
-match = '^(maintain before the rights|read the rights|commit the rights|search it) \|'
-why = "maintenance leaves the text of `a` until a permissions read has named its readers"
-
 [[step]]
 name = "publish a without rights"
 input = { epoch = 1, content = [[{ id = "a", revision = "r1", readers = [], texts = ["fixture document 0"] }]] }

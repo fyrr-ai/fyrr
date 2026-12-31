@@ -10,22 +10,6 @@
 # The `want` of "delete where" fails against main, whose request has no answer:
 # it shows the stuck commit. Against a revision with this change both sides
 # answer 400.
-[[expect]]
-match = '^condition on a new document \| '
-why = "refused when it arrives with 400 condition_invalid; main accepted it with 200 and wrote the document (#399 N129)"
-
-[[expect]]
-match = '^(delete where|condition on a live document) \| '
-why = "refused when it arrives with 400 filter_invalid or condition_invalid; main accepted the delete_where, which then failed the commit at every retry, and this request waited behind it (#399 N129)"
-
-[[expect]]
-match = '^a later write \| '
-why = "answered and published; on main it waited behind the stuck commit (#399 N129)"
-
-[[expect]]
-match = '^stop the writer \| (messages\[\d+\]|state\.rows\._api/(later|n)): '
-why = "main logged commit_failed changed_row_scan_failed at every retry and published neither the new document's refusal nor the later write; the branch published the later write (#399 N129)"
-
 [fixture]
 sources = false
 env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
@@ -87,28 +71,8 @@ name = "patch outside the UTC year range"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patches = [{ id = "first", modified = "9999-12-31T23:59:59-01:00" }] } }
 snapshot = false
 
-[[expect]]
-match = '^patch outside the UTC year range \| (status: 200 -> 400|answer\.error: - -> "attribute_value_invalid"|answer\.patched: 1 -> -|answer\.(deleted|skipped|upserted): 0 -> -)$'
-why = "Reject the patch before writing a value that the reader cannot filter."
-
-[[expect]]
-match = '^patch outside the UTC year range \| requests? (by kind )?(GET|HEAD|PUT) .*: ([1-9][0-9]* -> 0|3 -> 1)$'
-why = "The rejected patch skips the dataset reads and publication writes."
-
-[[expect]]
-match = '^stop the writer \| (state\.head\.content\.(lance_version: 19 -> 17|sequence: 3 -> 2)|state\.history: .*#3 v19 .* -> .*#2 v17 [^#]*)$'
-why = "The last publication is the second valid write. The invalid patch created a third one on main."
-
 [[step]]
 name = "stop the writer"
 stop = "writer"
 requests = false
 snapshot_parts = ["settings", "rows", "history"]
-
-[[expect]]
-match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 12 -> 7|first \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|first \| requests by kind GET dataset\.lance: 77 -> 72|first \| requests by kind PUT dataset\.lance: 69 -> 68)$'
-why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
-
-[[expect]]
-match = '^(first|a later write) \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 3 -> 2$'
-why = "The committer already read the same policy generation under this lease."
