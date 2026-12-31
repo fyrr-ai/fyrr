@@ -118,7 +118,7 @@ request and no comment requests.
 
 We have not confirmed whether Zendesk always exports a ticket when a reply is redacted
 or made private. After the initial export, the connector rechecks up to 1,000 indexed
-tickets at most once every 15 minutes, continuing after the last ID checked. A full
+tickets at a time. It starts a new group at most once every 15 minutes. A full
 group normally adds 10 ticket lookups and, with one page per ticket, 1,000 comment
 requests. Missing IDs need a second lookup.
 
@@ -127,6 +127,12 @@ connector retries from the same position with half as many tickets or comments.
 It also splits large ticket lookups. Each attempt counts toward the 10,000 requests
 per run. If a single comment exceeds the limit, the sync continues and the next
 commit removes that ticket from search.
+
+If the run uses up its requests, repeat the sync without `--full`. The connector
+retries an unfinished export page from the same position with fewer tickets.
+An unfinished scheduled check stays due. It resumes at the first unchecked ID.
+Both can reread tickets. If even one ticket needs more requests than a full run
+allows, the sync fails with `request_limit`.
 
 If a single ticket exceeds the limit in an export or lookup, the run fails with
 `response_limit` and keeps the last saved position. The error does not identify the

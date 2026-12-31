@@ -578,6 +578,59 @@ def test_oversized_ticket_pages(zendesk, monkeypatch, refresh):
     assert [s["text"] for s in edited["sections"]] == ["Přístup", "Answer"]
 
 
+@pytest.mark.parametrize("path", ["export", "refresh", "unordered"])
+def test_ticket_request_budget(zendesk, monkeypatch, path):
+    _, calls, origin, replies = zendesk
+    settings = {"api_endpoint": origin, "access_token": {"env": "FYRR_ZENDESK_ACCESS_TOKEN"}}
+    now = 1_800_000_000
+    monkeypatch.setattr("fyrr_connectors.zendesk.connector.time", lambda: now)
+    monkeypatch.setattr("fyrr_connectors.zendesk.connector._REFRESH_SIZE", 2)
+    refresh = path != "export"
+    budget = 5 if refresh else 4
+    monkeypatch.setattr("fyrr_connectors._http.MAX_PAGES", budget)
+    known = {}
+
+    def read(cursor, *pages):
+        calls.clear()
+        replies["Bearer test-bearer"] = list(pages)
+        batches = list(synced(settings, {"tickets": ["*"]}, known, fixed=True).content(cursor))
+        assert len(calls) == len(pages) <= budget
+        rows = [r for batch in batches for r in batch.changes.to_pylist()]
+        known.update((r["root_id"], r["source_revision"]) for r in rows if r["op"] == "upsert")
+        return batches[-1].cursor if batches else cursor, rows
+
+    other = TICKET | {"id": 43}
+    start, _ = read(None, export("a", TICKET, other), comments(COMMENT), comments(COMMENT))
+    private = COMMENT | {"public": False}
+    more = {"comments": [private], "meta": {"has_more": True, "after_cursor": "more"}}
+    edit = comments(COMMENT | {"id": 8, "plain_body": "Updated"})
+    hidden = comments(private | {"id": 8})
+    pages = [export("b", TICKET, other)]
+    if refresh:
+        now += 900
+        tickets = [other, TICKET] if path == "unordered" else [TICKET, other]
+        pages = [export("a"), {"tickets": tickets}]
+    saved, [changed] = read(start, *pages, more, edit, more)
+    if path == "unordered":
+        # Ticket 43 was complete but 42 was not. Advancing past 43 would skip 42.
+        assert changed["root_id"] == "zendesk:ticket:43"
+        saved, [changed] = read(
+            saved, export("a"), {"tickets": [TICKET]}, more, edit, {"tickets": [other]}
+        )
+        assert calls[1][1] == {"ids": ["42"]}
+    assert saved != start and changed["root_id"] == "zendesk:ticket:42"
+    if refresh:
+        done, rows = read(saved, export("a"), {"tickets": [other]}, more, hidden)
+        assert calls[1][1] == {"ids": ["43"]}
+    else:
+        saved, rows = read(saved, export("half", TICKET, end=False), more, edit)
+        assert not rows and calls[0][1]["cursor"] == ["a"] and calls[0][1]["per_page"] == ["1"]
+        done, rows = read(saved, export("b", other), more, hidden)
+        assert calls[0][1]["cursor"] == ["half"]
+    assert [(r["op"], r["root_id"]) for r in rows] == [("delete", "zendesk:ticket:43")]
+    assert read(done, export("a" if refresh else "b")) == (done, [])
+
+
 def test_ticket_export(zendesk, monkeypatch):
     _, calls, origin, replies = zendesk
     settings = {"api_endpoint": origin, "access_token": {"env": "FYRR_ZENDESK_ACCESS_TOKEN"}}

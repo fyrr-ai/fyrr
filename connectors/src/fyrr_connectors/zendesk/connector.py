@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime
+from itertools import chain
 from time import time
 
 from .. import _http
@@ -419,13 +420,19 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
         scope = [ctx.settings.api_endpoint, days, sorted(ctx.readers)]
         prefix = hashlib.sha256(json.dumps(scope).encode()).hexdigest() + ":"
         now = int(time())
+        pending = {}
         if ctx.full or not cursor or not cursor.startswith(prefix):
             position, due, marker = now - days * 86400 if days else 0, 0, 0
         else:
-            position, due, marker = json.loads(cursor[len(prefix) :])
+            position, due, marker, *extra = json.loads(cursor[len(prefix) :])
+            if extra:
+                [pending] = extra
 
         def checkpoint():
-            return prefix + json.dumps([position, due, marker])
+            state: list[object] = [position, due, marker]
+            if pending:
+                state.append(pending)
+            return prefix + json.dumps(state)
 
         durable = checkpoint()
         batcher = ContentBatcher(ctx.limits)
@@ -436,7 +443,6 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
         def changes(tickets):
             for ticket in tickets:
                 identity = ticket["id"]
-                touched.add(identity)
                 root = f"zendesk:ticket:{identity}"
                 previous.discard(root)
                 try:
@@ -445,6 +451,7 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
                     if exc.args != ("response_limit",):
                         raise
                     change = None
+                touched.add(identity)
                 if change is not None:
                     if known.get(root) == change.source_revision:
                         continue
@@ -466,7 +473,7 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
                 batcher.add(row)
 
         seen: set[str] = {position} if isinstance(position, str) else set()
-        size = _EXPORT_SIZE
+        size = pending.get("per_page", _EXPORT_SIZE)
         with self._client() as api:
             while True:
                 tickets, after, end, size = _export(api, position, seen, size)
@@ -477,9 +484,21 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
                 # Revisit a ticket that changed during pagination in a fresh revision view.
                 if any(t["id"] in touched for t in tickets):
                     return
-                yield from send(changes(tickets))
+                before = len(touched)
+                try:
+                    yield from send(changes(tickets))
+                except ValueError as exc:
+                    if exc.args != ("request_limit",) or len(tickets) <= 1:
+                        raise
+                    # Only Zendesk can issue the next cursor. Replay a smaller
+                    # page from this position, including already published rows.
+                    pending["per_page"] = max(len(tickets) // 2, len(touched) - before)
+                    yield ContentBatch(changes=batcher.take()[1], cursor=checkpoint())
+                    return
                 position = after
                 seen.add(after)
+                if end:
+                    pending.pop("per_page", None)
                 if end and not due:
                     # Drop documents from an earlier scope or the per-reply layout
                     # only after the new export has reached the end, even across runs.
@@ -503,8 +522,29 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
                     int(k.removeprefix("zendesk:ticket:")) for k in known.keys() - previous
                 )
                 rotated = [i for i in ids if i > marker] + [i for i in ids if i <= marker]
-                group = rotated[:_REFRESH_SIZE]
-                yield from send(changes(_refresh(api, [i for i in group if i not in touched])))
+                group = rotated[: pending.get("remaining", _REFRESH_SIZE)]
+                targets = [i for i in group if i not in touched]
+                # Responses can be unordered. On resume, check the first ID on
+                # its own so a long tail cannot keep it behind the budget.
+                if "remaining" in pending:
+                    tickets = chain(_refresh(api, targets[:1]), _refresh(api, targets[1:]))
+                else:
+                    tickets = _refresh(api, targets)
+                try:
+                    yield from send(changes(tickets))
+                except ValueError as exc:
+                    if exc.args != ("request_limit",):
+                        raise
+                    # Only a complete prefix can move the marker. Leave the rest due.
+                    stop = next(j for j, i in enumerate(group) if i not in touched)
+                    if stop:
+                        marker = group[stop - 1]
+                    elif "remaining" in pending or len(group) == 1:
+                        raise
+                    pending["remaining"] = len(group) - stop
+                    yield ContentBatch(changes=batcher.take()[1], cursor=checkpoint())
+                    return
+                pending.pop("remaining", None)
                 marker = group[-1] if group else 0
                 due = now + _REFRESH_SECONDS
                 yield ContentBatch(changes=batcher.take()[1], cursor=checkpoint())
