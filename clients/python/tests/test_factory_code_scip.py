@@ -8,17 +8,21 @@ from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from fyrr_client import Client
-from fyrr_client.models import FetchDocument, WriteRow
+from fyrr_client.models import FetchDocument, WriteRequest, WriteRow
 
 from .conftest import ROOT, WRITE_TIMEOUT, Deployment
 
 sys.path.insert(0, str(ROOT / "examples/software-factory"))
 from code_memory import replay  # type: ignore[import-not-found]
+from code_publication import File, Generation, Source, Unavailable  # type: ignore[import-not-found]
+from code_symbols.lookup import blob_sha  # type: ignore[import-not-found]
 
 sys.path.pop(0)
 
@@ -32,13 +36,14 @@ def deployment(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Deplo
         yield instance
 
 
-def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # Use the pinned optional grammars without adding them to the HTTP client.
     monkeypatch.syspath_prepend(ROOT / "examples/software-factory")
     packages = next((ROOT / "connectors/.venv/lib").glob("python*/site-packages"), None)
     if packages is None:
         pytest.fail("Missing connectors/.venv. Run: cd connectors && uv sync --locked --all-extras")
     monkeypatch.syspath_prepend(packages)
+    monkeypatch.syspath_prepend(ROOT / "connectors/src")
     scip = import_module("code_scip.test_graph")
     namespace = "scip-" + uuid4().hex
     files = {
@@ -70,6 +75,7 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
         ]
         writer.write(namespace, {"settings": {"write_api": {"open": False}}, "upserts": rows})
         indexes = scip.matrix() | scip.chain()
+        heads = dict.fromkeys(indexes, scip.A)
 
         def fetch(user: Client, paths: Iterable[str]) -> tuple[str, dict[str, bytes]]:
             lookups: list[FetchDocument] = [
@@ -90,14 +96,14 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
                 for doc in page["documents"]
             }
 
-        def query(user: Client, denied: set[str]) -> Any:
+        def query(user: Client, denied: set[str], contract: Any = scip.CONTRACT) -> Any:
             _, visible = fetch(user, files)
             assert visible == {path: data for path, data in files.items() if path not in denied}
             return scip.View(
                 indexes,
-                dict.fromkeys(indexes, scip.A),
+                heads,
                 lambda p, path: visible.get(path) == files[path],
-                contract=scip.CONTRACT,
+                contract=contract,
             )
 
         graph = query(ann, set())
@@ -129,7 +135,7 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
         # Remove each grant separately, keeping the other two available.
         writer.write(namespace, {"patches": [{"id": "openapi.json", "readers": []}]})
         no_schema = query(ann, {"openapi.json"})
-        baseline = scip.View(indexes, dict.fromkeys(indexes, scip.A), lambda p, path: True)
+        baseline = scip.View(indexes, heads, lambda p, path: True)
         assert vars(no_schema) == vars(baseline)
         writer.write(
             namespace,
@@ -159,8 +165,6 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
         assert all(
             word not in repr(vars(hidden)) for word in ("bridge", "service.py", "scip-python")
         )
-        writer.write(namespace, {"patches": [{"id": path, "readers": []} for path in private]})
-        assert vars(query(ann, private)) == vars(hidden)
 
         # Change only the re-export. All five calls keep their original byte ranges.
         web = scip.WEB
@@ -182,17 +186,42 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
         assert after != before and sources == {**original, "public.ts": edited}
         assert fetch(ann, old.syntax) == (after, sources)
 
-        head = replace(scip.A, revision="b")
+        # Publish the extractor's sections under one repository grant. Keep the
+        # symbol map with the producer, keyed by path and immutable Git blob.
+        extract = import_module("fyrr_connectors.github.code_extract").extract
+        tree = {}
+        symbols = {}
+        for path, data in sources.items():
+            meta: dict[str, Any] = {}
+            sections = extract(path, data, "", meta)
+            assert meta["extraction_status"] == "parsed"
+            blob = blob_sha(data)
+            tree[path] = File(blob, tuple(section.text for section in sections))
+            symbols[path, blob] = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
+        source = Source(tmp_path / "web")
+        source.initialize(writer)
+        source.access(writer, 1, ["usr:ann", "usr:bob"], minimum=1)
+        source.publish(writer, 1, "b", {p: f.blob_sha for p, f in tree.items()}, tree)
+        version, stage = source.status()
+        assert stage is None and version.revision == "b"
+        head = replace(scip.A, revision=version.revision)
         stale = scip.View({web: old}, {web: head}, lambda _, path: sources[path] == original[path])
         assert not stale.edges and not stale.definitions
         syntax = scip.load(head, sources, scip.parse)
-        fallback = scip.View({web: syntax}, {web: head}, lambda *_: True)
+        fallback = scip.View({web: syntax}, {web: head}, lambda _, path: path in sources)
         pins = json.loads((scip.MATRIX / "ts-rebound.json").read_bytes())
         raw = (scip.MATRIX / "ts-rebound.scip").read_bytes()
         build = head, pins, pins["ts-rebound.scip"], raw
         index = scip.load(head, sources, scip.parse, artifact=build)
         assert index.documents.keys() == sources.keys() == pins.keys() - {"ts-rebound.scip"}
-        current = scip.View({web: index}, {web: head}, lambda *_: True)
+        heads[web] = head
+        indexes[web] = index
+        files["public.ts"] = edited
+        outdated = query(ann, set())
+        assert not any(e.kind == "service_contract" for e in outdated.edges)
+        renewed = ((web, head), *scip.CONTRACT[1:])
+        current = query(ann, set(), renewed)
+        assert [e for e in current.edges if e.kind == "service_contract"] == [contract]
         rebound = scip.site(current, "`rebound.js`/retry().")
         assert scip.site(current, "`generated.ts`/retry().") == binding
         assert not current.walk(binding, incoming=True, references=True)
@@ -215,3 +244,82 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
             assert stale.coverage[key].compiler == "stale"
             assert current.coverage[key].compiler == "matched"
             assert current.coverage[key].semantic_coverage == (0, hidden.coverage[key].syntax_calls)
+
+        def published(user: Client, generation: Generation) -> tuple[Any, dict[str, bytes]]:
+            visible: dict[str, bytes] = {}
+            for path in sources:
+                page = source.fetch(user, writer, generation, path)
+                assert page["next_cursor"] is None
+                for doc in page["documents"]:
+                    assert doc["root_id"] == "file:" + path
+                    visible[path] = b"".join(r["text"].encode() for r in doc["records"])
+            stamp = replace(head, revision=generation.revision)
+            view = scip.View(
+                {web: index}, {web: stamp}, lambda _, path: visible.get(path) == sources[path]
+            )
+            return view, visible
+
+        live, fetched = published(bob, version)
+        assert fetched == sources
+        # The extractor can omit the export prefix. Join by name-token containment.
+        for site in [binding, rebound, *(call.caller for call in calls)]:
+            assert site in live.definitions
+            _, path, (lo, hi) = site
+            data = fetched[path]
+            (symbol,) = [
+                s
+                for s in symbols[path, blob_sha(data)]
+                if s["kind"] in ("function", "method")
+                and s["source_span"]["start_byte"] <= lo < hi <= s["source_span"]["end_byte"]
+            ]
+            assert symbol["qualified_name"].split(".")[-1] == data[lo:hi].decode()
+        assert [e for e in live.edges if e.target == rebound] == [
+            e for e in current.edges if e.target == rebound
+        ]
+        source.access(writer, 2, ["usr:ann"], minimum=1)
+        restricted, stage = source.status()
+        assert stage is None
+        with pytest.raises(Unavailable):
+            published(ann, version)
+        with pytest.raises(Unavailable):
+            published(bob, restricted)
+        retained, _ = published(ann, restricted)
+        assert vars(retained) == vars(live)
+
+        shared = query(bob, private, renewed)
+        assert scip.site(shared, "`rebound.js`/retry().") == rebound
+        writer.write(namespace, {"patches": [{"id": "rebound.js", "readers": ["usr:ann"]}]})
+        denied = query(bob, private | {"rebound.js"}, renewed)
+        assert "rebound.js" not in repr(vars(denied))
+        assert not any(e.kind == "service_contract" for e in denied.edges)
+        assert vars(query(ann, set(), renewed)) == vars(current)
+        for call in calls:
+            assert [e for e in denied.edges if e.use == call.use] == [
+                replace(call, kind="possible_invocation", target=None)
+            ]
+        writer.write(namespace, {"patches": [{"id": path, "readers": []} for path in private]})
+        assert vars(query(ann, private, renewed)) == vars(shared)
+
+        # Lose the first acknowledgement while removing both the export and its target.
+        remaining = {p: f for p, f in tree.items() if p not in ("public.ts", "rebound.js")}
+        expected = {p: f.blob_sha for p, f in remaining.items()}
+        write = writer.write
+
+        def interrupt(namespace: str, request: WriteRequest) -> None:
+            assert write(namespace, request)["deleted"] == 1
+            raise httpx.ReadError("lost reply")
+
+        with patch.object(writer, "write", interrupt), pytest.raises(httpx.ReadError):
+            source.publish(writer, 2, "c", expected, remaining, limit=1)
+        assert source.status() == (restricted, "write")
+        with pytest.raises(Unavailable):
+            published(ann, restricted)
+        source.publish(writer, 2, "c", expected, remaining, limit=1)
+        with pytest.raises(Unavailable):
+            published(ann, restricted)
+        repaired, stage = source.status()
+        assert stage is None and repaired.revision == "c"
+        obsolete, fetched = published(ann, repaired)
+        assert fetched == {path: sources[path] for path in remaining}
+        assert not obsolete.edges and not obsolete.definitions
+        assert obsolete.coverage[web, "app.ts"].compiler == "stale"
