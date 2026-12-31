@@ -30,20 +30,27 @@ PAIRS = [
 ]
 
 
-def run_worker(directory: Path, sender: str, store: Path, job: dict[str, Any], stop: str) -> None:
-    check = (
-        "import os, signal; os.kill(os.getppid(), signal.SIGKILL)"
-        if stop == "before"
-        else CART_CHECK
-    )
+def run_worker(
+    directory: Path,
+    sender: str,
+    store: Path,
+    job: dict[str, Any],
+    stop: str,
+    *,
+    check: str = CART_CHECK,
+    expected: int = 1,
+) -> None:
+    if stop == "before":
+        check = "import os, signal; os.kill(os.getppid(), signal.SIGKILL)"
     launch = f"""
 import os, signal, sys
 from pathlib import Path
 sys.path.insert(0, {str(FACTORY)!r})
 from recovery.check_event import run_check
 Path("uncommitted").write_text("private-diff")
-run_check([sys.executable, "-c", {check!r}], store=Path({str(store)!r}),
-          principal="ann", job={job!r}, retry_seconds=600)
+code = run_check([sys.executable, "-I", "-c", {check!r}], store=Path({str(store)!r}),
+                 principal="ann", job={job!r}, retry_seconds=600)
+assert code == {expected}
 if {stop == "after"}:
     os.kill(os.getpid(), signal.SIGKILL)
 """

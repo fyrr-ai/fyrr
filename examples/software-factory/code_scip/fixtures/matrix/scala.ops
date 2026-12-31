@@ -1,0 +1,3 @@
+invokespecial retry:(I)V
+invokespecial retry:(D)V
+invokeinterface Service.retry:(I)V

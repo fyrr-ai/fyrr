@@ -1,8 +1,10 @@
 """Resolve only the frozen source bytes a caller can fetch in one publication."""
 
+import json
 import shutil
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -69,9 +71,9 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
         writer.write(namespace, {"settings": {"write_api": {"open": False}}, "upserts": rows})
         indexes = scip.matrix() | scip.chain()
 
-        def query(user: Client, denied: set[str]) -> Any:
+        def fetch(user: Client, paths: Iterable[str]) -> tuple[str, dict[str, bytes]]:
             lookups: list[FetchDocument] = [
-                {"source_id": "_api", "root_id": path} for path in files
+                {"source_id": "_api", "root_id": path} for path in paths
             ]
             pages = [
                 user.fetch(
@@ -80,13 +82,16 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
                 )
                 for start in range(0, len(lookups), 5)
             ]
-            assert len({page["metadata"]["publication_id"] for page in pages}) == 1
+            (publication,) = {page["metadata"]["publication_id"] for page in pages}
             assert all(page["next_cursor"] is None for page in pages)
-            visible = {
+            return publication, {
                 doc["root_id"]: doc["records"][0]["text"].encode()
                 for page in pages
                 for doc in page["documents"]
             }
+
+        def query(user: Client, denied: set[str]) -> Any:
+            _, visible = fetch(user, files)
             assert visible == {path: data for path, data in files.items() if path not in denied}
             return scip.View(
                 indexes,
@@ -156,3 +161,57 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
         )
         writer.write(namespace, {"patches": [{"id": path, "readers": []} for path in private]})
         assert vars(query(ann, private)) == vars(hidden)
+
+        # Change only the re-export. All five calls keep their original byte ranges.
+        web = scip.WEB
+        old = indexes[web]
+        before, original = fetch(ann, old.syntax)
+        assert original == {path: files[path] for path in old.syntax}
+        calls = hidden.walk(binding, incoming=True)
+        assert len({call.use for call in calls}) == 5
+        refs = [e for e in hidden.edges if e.target == binding and e.kind == "reference"]
+        assert len({ref.use for ref in refs}) == 7
+        edited = original["public.ts"].replace(b"./generated", b"./rebound")
+        row: WriteRow = {
+            "id": "public.ts",
+            "text": edited.decode(),
+            "readers": ["usr:ann", "usr:bob"],
+        }
+        writer.write(namespace, {"upserts": [row]})
+        after, sources = fetch(bob, old.syntax)
+        assert after != before and sources == {**original, "public.ts": edited}
+        assert fetch(ann, old.syntax) == (after, sources)
+
+        head = replace(scip.A, revision="b")
+        stale = scip.View({web: old}, {web: head}, lambda _, path: sources[path] == original[path])
+        assert not stale.edges and not stale.definitions
+        syntax = scip.load(head, sources, scip.parse)
+        fallback = scip.View({web: syntax}, {web: head}, lambda *_: True)
+        pins = json.loads((scip.MATRIX / "ts-rebound.json").read_bytes())
+        raw = (scip.MATRIX / "ts-rebound.scip").read_bytes()
+        build = head, pins, pins["ts-rebound.scip"], raw
+        index = scip.load(head, sources, scip.parse, artifact=build)
+        assert index.documents.keys() == sources.keys() == pins.keys() - {"ts-rebound.scip"}
+        current = scip.View({web: index}, {web: head}, lambda *_: True)
+        rebound = scip.site(current, "`rebound.js`/retry().")
+        assert scip.site(current, "`generated.ts`/retry().") == binding
+        assert not current.walk(binding, incoming=True, references=True)
+        assert not current.walk(rebound, incoming=True)
+        for ref in refs:
+            assert [e for e in current.edges if e.use == ref.use] == [replace(ref, target=rebound)]
+        for call in calls:
+            _, path, span = call.use
+            possible = replace(call, kind="possible_invocation", target=None)
+            assert [e for e in fallback.edges if e.use == call.use] == [
+                replace(possible, caller=None)
+            ]
+            # SCIP identifies the declaration, but retry = other makes dispatch uncertain.
+            assert [o.symbol for o in index.documents[path][1] if o.span == span] == [
+                current.definitions[rebound].symbol
+            ]
+            assert [e for e in current.edges if e.use == call.use] == [possible]
+            assert not current.walk(call.caller)
+        for key in {call.use[:2] for call in calls}:
+            assert stale.coverage[key].compiler == "stale"
+            assert current.coverage[key].compiler == "matched"
+            assert current.coverage[key].semantic_coverage == (0, hidden.coverage[key].syntax_calls)
