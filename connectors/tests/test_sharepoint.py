@@ -809,7 +809,7 @@ def test_unrelated_group_failure_does_not_prevent_removal(graph, monkeypatch, st
     assert set(known) == {kept}
 
 
-def test_failed_named_path_does_not_keep_excluded_site(graph):
+def test_failed_named_path_does_not_keep_excluded_site(graph, monkeypatch):
     exclude = []
     source, sync, known = multi(graph, sites=["/sites/docs", "/sites/docs2"], exclude=exclude)
     files = graph.responses
@@ -822,6 +822,20 @@ def test_failed_named_path_does_not_keep_excluded_site(graph):
     sync()
     exclude.append("/sites/docs")
     graph.views["synthetic"] = {path + "2": 403}
+    # Each walk takes two requests. The two missing site IDs share the same budget.
+    with monkeypatch.context() as patch:
+        patch.setattr("time.sleep", lambda _: None)
+        for cap in (3, 5):
+            patch.setattr("fyrr_connectors._http.MAX_PAGES", cap)
+            for walk in (source().content, source().listing):
+                # The fifth call fails, leaving no budget to retry it.
+                graph.views["synthetic"][SITE_PATH] = [500, files[path]]
+                graph.views["synthetic"][SITE_PATH.replace(SITE, broken)] = [500, files[path + "2"]]
+                graph.calls.clear()
+                with pytest.raises(ValueError, match="request_limit"):
+                    list(walk(None))
+                assert len(graph.calls) == cap
+        graph.views["synthetic"] = {path + "2": 403}
     assert set(next(source().listing(None)).root_ids) == {f"sharepoint:{broken}:page:{ID}"}
     assert len(sync()) == 2
     assert set(known) == {f"sharepoint:{broken}:page:{ID}"}
@@ -861,6 +875,50 @@ def test_missing_or_locked_part(graph, status, reason, part):
     check = source()
     assert set(next(check.listing(None)).root_ids) == known.keys()
     assert len(known) == 3 and check._unread_counts() == {reason: 1}
+
+
+@pytest.mark.parametrize("part", [SITES, GROUPS, DRIVES], ids=["sites", "groups", "drives"])
+def test_empty_discovery_keeps_only_affected_roots(graph, part):
+    source, sync, known = multi(graph)
+    files = graph.responses
+    saved = files[part]
+    files[part] = {"value": []}
+    assert next(source().listing(None)).complete
+    assert len(sync()) == (1 if part == DRIVES else 0)
+    files[part] = saved
+    sync()
+    assert len(known) == 2
+
+    files[part] = {"value": []}
+    [listing] = source().listing(None)
+    assert not listing.complete and set(listing.root_ids) == known.keys()
+    assert not sync()
+    files[part] = saved
+    assert not sync() and next(source().listing(None)).complete
+
+    # An empty first page with a continuation is not an empty collection.
+    endpoint = graph.source["settings"]["api_endpoint"]
+    first = {"value": [], "@odata.nextLink": endpoint + part + "?more"}
+    files[part] = [first, saved] * 2
+    assert next(source().listing(None)).complete
+    files[part] = [first, {"value": [], "partial": True}]
+    with pytest.raises(ValueError, match="graph_response_invalid"):
+        next(source().listing(None))
+    assert len(known) == 2
+
+    # The empty list protects only its own scope, even on a single walk.
+    if part == DRIVES:
+        files[LIST] = {"value": []}
+        files[DRIVES] = [{"value": []}, {"value": [dict(DRIVE, driveType="personal")]}] * 2
+        [listing] = source().listing(None)
+        assert listing.complete and set(listing.root_ids) == {
+            f"sharepoint:{SITE}:file:b!docs:01ABC"
+        }
+        [removed] = sync()
+        assert removed["op"] == "delete" and ":page:" in removed["root_id"]
+        files[DRIVES] = {"value": [dict(DRIVE, driveType="personal")]}
+        [removed] = sync()
+        assert removed["op"] == "delete" and ":file:" in removed["root_id"]
 
 
 def test_discover_and_confirm_private_site(graph, monkeypatch):

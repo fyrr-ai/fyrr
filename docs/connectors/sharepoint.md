@@ -132,8 +132,18 @@ fails, the connector checks missing indexed sites by ID.
 
 A site or library listing that returns `403`, `404`, `423` or a persistent
 server error keeps its indexed documents while other sites and libraries
-continue. An empty library also keeps its old documents, even when other
-libraries still contain files.
+continue. A new source can start empty. If a list later comes back empty,
+even twice, the connector keeps the affected documents.
+
+- An empty site list keeps all indexed sites for `sites = ["*"]`.
+- An empty group list keeps matching sites that still need a public group.
+  Exclusions and personal site checks still apply.
+- An empty list of libraries keeps that site's files. Pages can still change
+  or leave the index. An empty library keeps only its own files.
+
+Reconcile reports an incomplete listing when it keeps documents this way,
+unless it must apply confirmed removals elsewhere. In that case the listing
+includes the affected document IDs from the index.
 
 Use `fyrr writer sync SOURCE --dry-run` before publishing and
 `fyrr writer status --sources` afterwards. SharePoint has no `writer check`
@@ -195,8 +205,9 @@ to download and verify the file. No folder needed a separate request.
 
 Each published page takes one detail request. A file download with a redirect and a version check
 takes three. A content sync can continue with the remaining files on the next run.
-Full reads and synchronized access must fit all selected sites, pages and libraries
-in 10,000 requests per pass. If a page changes during the read, the run stops
+With `sites`, each content or reconcile run has a budget of 10,000 requests
+across both walks, retries and lookups by ID. With `site_id`, the limit
+remains 10,000 requests per pass. If a page changes during the read, the run stops
 because the listing no longer confirms which version is published.
 
 **Needs v0.3.0.** If a library file cannot be opened, changes during the read or
