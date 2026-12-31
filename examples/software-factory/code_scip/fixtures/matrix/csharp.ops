@@ -1,0 +1,3 @@
+call Orders::retry(int32)
+call Orders::retry(float64)
+callvirt Service::retry(int32)

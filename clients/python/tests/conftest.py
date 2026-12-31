@@ -27,6 +27,13 @@ START = (
 WRITE_TIMEOUT = 600.0 + 30.0
 
 
+class FixtureKey(str):
+    """Keep values out of pytest's argument and subprocess environment displays."""
+
+    def __repr__(self) -> str:
+        return "<fixture key>"
+
+
 @dataclass(frozen=True)
 class Deployment:
     reader_url: str
