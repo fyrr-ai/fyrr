@@ -1,0 +1,28 @@
+#!/bin/sh
+# Approved build only. Write compiler excerpts to an empty output directory.
+set -eu
+export LC_ALL=C.UTF-8
+cd "$(dirname "$0")/matrix"
+out=$1
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/java" "$work/kotlin" "$work/scala"
+javac -d "$work/java" Orders.java
+kotlinc -d "$work/kotlin" Orders.kt
+scalac -d "$work/scala" Orders.scala
+for pair in java/Orders kotlin/OrdersKt scala/Orders; do
+    javap -p -c "$work/$pair.class" >"$work/jvm"
+    awk '/invoke.*retry:/ {print $2, $NF}' "$work/jvm" >"$out/${pair%/*}.ops"
+done
+mcs -target:library -out:"$work/Orders.dll" Orders.cs
+monodis "$work/Orders.dll" >"$work/il"
+awk '/call.*::retry/ {print $2, $NF}' "$work/il" >"$out/csharp.ops"
+
+php -dopcache.enable_cli=1 -dopcache.file_update_protection=0 -dopcache.opt_debug_level=0x10000 \
+    -r 'opcache_compile_file("orders.php");' >"$work/php" 2>&1
+awk '/INIT_.*retry/ {print $2, $NF}' "$work/php" >"$out/php.ops"
+ruby -e 'puts RubyVM::InstructionSequence.compile_file("orders.rb").disasm' >"$work/ruby"
+awk '/opt_send/ {print $2, $3, $NF}' "$work/ruby" >"$out/ruby.ops"
+luac -l -p orders.lua >"$work/lua"
+awk '/GETUPVAL|SELF/ {print $2, $3, $4, $5, $NF}
+     /CALL/ {print $2, $3, $4, $5, $6}' "$work/lua" >"$out/lua.ops"

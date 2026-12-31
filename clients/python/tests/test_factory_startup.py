@@ -1,8 +1,8 @@
 """Run each installed launcher with a recording worker and a counting reader relay."""
 
-import base64
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import threading
@@ -18,6 +18,7 @@ import pytest
 from fyrr_client import Client
 
 from .conftest import ROOT, WRITE_TIMEOUT, Deployment
+from .test_factory_refs import context as reopen
 
 STARTUP = ROOT / "examples/software-factory/startup/startup.py"
 PLUGIN = ROOT / "plugins/fyrr"
@@ -64,6 +65,7 @@ sys.stdout.buffer.write(packet)
     ("client", "args"), [("claude", "-p"), ("codex", "exec -"), ("gemini", "")]
 )
 def test_factory_startup(deployment: Deployment, tmp_path: Path, client: str, args: str) -> None:
+    binary = Path(shutil.which("fyrr") or "fyrr")
     namespace = f"factory-{uuid.uuid4().hex[:10]}"
     texts = {
         "original": "📦 " * 200 + QUESTION + " requires approval.",
@@ -194,31 +196,20 @@ def test_factory_startup(deployment: Deployment, tmp_path: Path, client: str, ar
         response = json.loads(line)
         assert response["outcome"] == outcome
         evidence: list[dict[str, str]] = response["evidence"]
+        other = deployment.bob_key if key == deployment.read_key else deployment.read_key
         for item in evidence:
             ref = item["evidence_ref"]
             assert ref.startswith("v1.") and "=" not in ref
-            ns, source, root, record, revision, start = json.loads(
-                base64.urlsafe_b64decode(ref[3:] + "===")
-            )
-            assert (ns, source) == (namespace, "_api") and record and revision
-            assert item["link"] == f"https://example.org/{root}"
-            assert texts[root][start:].startswith(item["excerpt"])
-            with Client(deployment.reader_url, api_key=key) as reader:
-                page = reader.fetch(
-                    ns,
-                    {
-                        "source_id": source,
-                        "root_id": root,
-                        "consistency": "strong",
-                        "window": {
-                            "record_id": record,
-                            "revision": revision,
-                            "start": start,
-                            "end": start + len(item["excerpt"]),
-                        },
-                    },
-                )
-            assert page["documents"][0]["records"][0]["text"] == item["excerpt"]
+            # Follow-up reads go directly to the reader, outside the startup call count.
+            (opened,) = reopen(binary, deployment.reader_url, namespace, key, evidence_ref=ref)
+            assert opened["status"] == "ok" and opened["record_id"] and opened["revision"]
+            root = item["link"].rsplit("/", 1)[-1]
+            assert opened["uri"] == item["link"] == f"https://example.org/{root}"
+            # The match in the long record is at the end, after a Unicode prefix.
+            assert opened["text"] == item["excerpt"] == texts[root][-320:]
+            assert reopen(binary, deployment.reader_url, namespace, other, evidence_ref=ref) == [
+                {"status": "unavailable"}
+            ]
         return evidence
 
     assert run(worker, *args.split()) == reminder + TASK

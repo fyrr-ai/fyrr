@@ -1,0 +1,3 @@
+function_ref @$s6orders5retryyySiF
+function_ref @$s6orders5retryyySdF
+witness_method #Service.retry

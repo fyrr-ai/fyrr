@@ -65,6 +65,36 @@ class ReplayTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid acceptance"):
             replay.validate(timeout)
 
+        supplement = replay.replay(self.binary, 711, native_handoff=True)
+        self.assertEqual(len(supplement["sessions"]), 42)
+        self.assertEqual(set(supplement["paired_acceptance_95"]), {"N+E vs N", "S+E vs N+E"})
+        self.assertEqual(supplement["arms"]["N"], result["arms"]["N"])
+        native = supplement["arms"]["N+E"]
+        self.assertEqual((native["repeated_s"], native["blocked_s"]), (0, 60))
+        self.assertEqual((native["confirmations"], native["handoff_writes"]), (4, 4))
+        self.assertEqual((native["handoff_reads"], native["cache_reads"]), (4, 4))
+        self.assertEqual((native["storage_ops"], native["cash"], native["seconds"]), (0, 229, 1781))
+        pairs = {
+            (row["arm"], row["task"], row["phase"]): Counter(row) for row in supplement["sessions"]
+        }
+        for task in range(7):
+            for phase in ("cold", "repeat"):
+                control = pairs["N+E", task, phase]
+                indexed = pairs["S+E", task, phase]
+                for field in (
+                    "E_delivered",
+                    "invalid_hints",
+                    "verified",
+                    "E_used",
+                    "no_delivery",
+                    "cached_input",
+                    "ci",
+                    "retries",
+                    "timeout",
+                    "accepted",
+                ):
+                    self.assertEqual(control[field], indexed[field], (task, phase, field))
+
     def test_frozen_inputs(self):
         snapshot = json.loads((replay.HERE / "snapshot.json").read_bytes())
         held_out = json.loads((replay.HERE / "held_out.json").read_bytes())

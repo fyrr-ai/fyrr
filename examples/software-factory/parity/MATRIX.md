@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 584 | 0 | 2,507 | 357 | 2 |
-| With held-out files | 590 | 0 | 2,501 | 357 | 2 |
+| Offline | 600 | 0 | 2,491 | 357 | 2 |
+| With held-out files | 606 | 0 | 2,485 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -127,8 +127,9 @@ three windows have no structural labels. Null means unmeasured.
   `repo.set_source`, `repo.set_documents`, `repo_group.*`, `coverage`,
   `index_errors`, `recent_commits`, `changed_paths`, `coverage.watch`
   and `coverage.unwatch` remain untested.
-- [Compiler fixtures](../code_scip/README.md) label every call site in nine
-  files. Clang 21.1.8 and Go 1.27.3 excerpts cover function references.
+- [Compiler fixtures](../code_scip/README.md) label every call site in 17
+  files. A separate shell sample checks syntax alone. Clang 21.1.8 and
+  Go 1.27.3 excerpts cover function references.
   SCIP fixtures also cover module and parameter references. In JavaScript
   and JSX, `scip-typescript` 0.6.2 resolves the import and call of `send` to
   `retry` in `generated.ts`. The callback `f()` stays uncertain. Both readers
@@ -141,6 +142,15 @@ three windows have no structural labels. Null means unmeasured.
 
   | Row | Companion | Confirmed calls / sites | Non-call references | Precision | Recall |
   | --- | --- | ---: | ---: | ---: | ---: |
+  | `A.java` | `Orders.java` | 2/3 | 0 | 2/2 | 2/2 |
+  | `A.cs` | `Orders.cs` | 2/3 | 0 | 2/2 | 2/2 |
+  | `A.kt` | `Orders.kt` | 2/3 | 0 | 2/2 | 2/2 |
+  | `A.scala` | `Orders.scala` | 2/3 | 0 | 2/2 | 2/2 |
+  | `a.swift` | `orders.swift` | 2/3 | 0 | 2/2 | 2/2 |
+  | `a.php` | `orders.php` | 1/2 | 0 | 1/1 | 1/1 |
+  | `a.lua` | `orders.lua` | 1/2 | 0 | 1/1 | 1/1 |
+  | `a.rb` | `orders.rb` | 0/2 | 0 | n/e | n/e |
+  | `a.sh` | `orders.sh` | n/e | 0 | n/e | n/e |
   | `a.c` | `meter.c` | 1/2 | 1 | 2/2 | 2/2 |
   | `a.cpp` | `orders.cpp` | 2/5 | 1 | 3/3 | 3/3 |
   | `a.go` | `client.go` | 2/3 | 1 | 3/3 | 3/3 |
@@ -157,7 +167,11 @@ three windows have no structural labels. Null means unmeasured.
   `scip_ingest` checks missing compiler coverage for an extra source file
   and rejects the original artifact against the edited bytes at the same
   build stamp. For `contract`, link the TypeScript client to the Python
-  handler only with the pinned OpenAPI digest and matching build.
+  handler only with the pinned OpenAPI digest and matching builds. Without
+  the contract, the two `retry` definitions yield no cross-project edge.
+  Revoke either endpoint or the schema, or change either dependency stamp.
+  Each case must remove the edge. Ruby and shell only score call detection.
+  Both sites in each file must have unknown targets.
   Examples, verification, registrations and path guards remain untested.
 - [History](../code_history/README.md) follows `účtuj` from `src/účtuj.py`
   to `src/pay.py`. For `history` and `symbol_history`, compare path and
