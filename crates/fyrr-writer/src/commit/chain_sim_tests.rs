@@ -131,15 +131,7 @@ impl ChainHarness {
         env.kind = kind.to_sync_kind();
         env.lease_generation = lease_generation;
         env.previous = previous;
-        env.envelope_id = leased_envelope_id(
-            &env.namespace,
-            &env.source_id,
-            env.kind,
-            env.sequence,
-            env.rejection_generation,
-            env.cursor.start.as_deref(),
-            env.lease_generation,
-        );
+        env.envelope_id = env.derived_id();
         env
     }
 

@@ -74,6 +74,19 @@ pub mod fuzzing {
     pub use crate::write_api::fuzz::check_body;
 }
 
+/// 16 cryptographically random bytes from the OS CSPRNG.
+pub(crate) fn random_bytes_16() -> Result<[u8; 16]> {
+    let mut bytes = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+        .map_err(|_| WriterError::RuntimeUnavailable)?;
+    Ok(bytes)
+}
+
+/// 16 cryptographically random bytes formatted as 32 lowercase hex digits.
+pub(crate) fn random_hex_16() -> Result<String> {
+    Ok(hex::encode(random_bytes_16()?))
+}
+
 use fyrr_core::config::{Config, Issue};
 
 /// Provider issues of every source (`fyrr config check`); discovers the

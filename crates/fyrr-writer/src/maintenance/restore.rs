@@ -441,7 +441,7 @@ mod tests {
     /// not be told apart. Switched off, the index is not needed.
     #[tokio::test]
     async fn a_kept_index_lance_names_no_files_of_refuses_a_restore() {
-        let (config, root) = crate::lease::tests::local_config("unnamed-present");
+        let (config, _root) = crate::lease::tests::local_config("unnamed-present");
         // A namespace whose storage the writer recognizes.
         crate::lease::tests::put_head(&config).await;
         let uri = fyrr_storage::dataset_uri(&config);
@@ -471,7 +471,6 @@ mod tests {
         assert!(present(false, None).await.unwrap());
         let latest = lance::Dataset::open(&uri).await.unwrap();
         assert_eq!(latest.versions().await.unwrap().len(), versions);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Forward clock skew on a publishing writer must not cause `restore_held` to
@@ -479,7 +478,7 @@ mod tests {
     /// an expired publication is still rejected with `RestoreHorizonExpired`.
     #[tokio::test]
     async fn restore_held_accepts_future_skewed_publication_timestamp() {
-        let (config, root) = crate::lease::tests::created("clock-skew-restore").await;
+        let (config, _root) = crate::lease::tests::created("clock-skew-restore").await;
         let lease = LeaseGuard::acquire(&config).await.unwrap();
         let (store, ns) = namespace_store(&config).unwrap();
         let mut head = lease.head().await.unwrap();
@@ -560,7 +559,6 @@ mod tests {
             Err(WriterError::RestoreUnsupported)
         );
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// On a schema-changed API namespace whose live `policy.settings` diverge from a
@@ -735,6 +733,5 @@ mod tests {
             "missing policy object must fail restore_missing_held even when cached"
         );
         let _ = lease.release().await;
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

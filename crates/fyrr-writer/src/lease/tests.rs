@@ -90,7 +90,7 @@ pub(super) async fn flushed() {
 /// While that flush is slow, a renewal still gets the state and the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_observed_flush_does_not_block_renewal_on_local_storage() {
-    let (config, root) = local_config("flush-renewal");
+    let (config, _root) = local_config("flush-renewal");
     let mut head: ServingHead = serde_json::from_str(include_str!(
         "../../../../fixtures/contracts/serving-head/head.json"
     ))
@@ -139,7 +139,6 @@ async fn slow_observed_flush_does_not_block_renewal_on_local_storage() {
         .unwrap()
         .expect("the publication completes");
     lease.release().await.unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Of a lease whose renewals a test waits for: one every second. A renewal
@@ -165,12 +164,10 @@ pub(crate) async fn answered_late<T>(late: Duration, operation: impl Future<Outp
     ANSWER_LATE.scope(late, operation).await
 }
 
-pub(crate) fn local_config(name: &str) -> (Config, std::path::PathBuf) {
-    let root = std::env::temp_dir().join(format!(
-        "fyrr-{name}-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ));
+use fyrr_test_support::temp::TempDir;
+
+pub(crate) fn local_config(name: &str) -> (Config, TempDir) {
+    let root = TempDir::new(&format!("fyrr-{name}"));
     let config = fyrr_core::config::parse(&format!(
         "[namespace]\nname='{name}'\n[storage]\nuri='file://{}'\n\
          [embedding]\nendpoint='http://127.0.0.1:9/v1'\n",
@@ -181,8 +178,8 @@ pub(crate) fn local_config(name: &str) -> (Config, std::path::PathBuf) {
     (config, root)
 }
 
-/// A namespace `name` created on local storage, and the directory to remove.
-pub(crate) async fn created(name: &str) -> (Config, std::path::PathBuf) {
+/// A namespace `name` created on local storage, with an auto-cleaned directory.
+pub(crate) async fn created(name: &str) -> (Config, TempDir) {
     let (mut config, root) = local_config(name);
     config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
     crate::commit::create(&config).await.unwrap();
@@ -231,9 +228,8 @@ async fn namespace_renewal(config: &Config) {
 
 #[tokio::test(start_paused = true)]
 async fn namespace_renewal_finishes_before_release_on_local_storage() {
-    let (config, root) = local_config("namespace-renewal");
+    let (config, _root) = local_config("namespace-renewal");
     namespace_renewal(&config).await;
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A renewal that takes longer than its interval is followed at once by the
@@ -274,7 +270,7 @@ async fn a_renewal_that_outlasts_its_interval_is_followed_at_once() {
 /// hold nor, in wall time, the expiries written.
 #[tokio::test(start_paused = true)]
 async fn a_slow_renewal_within_the_ttl_keeps_the_lease_on_local_storage() {
-    let (config, root) = local_config("slow-renewal");
+    let (config, _root) = local_config("slow-renewal");
     put_head(&config).await;
     let mut lease = LeaseGuard::acquire(&config).await.unwrap();
     let (inner, path) = (lease.store.clone(), lease.path.clone());
@@ -327,7 +323,6 @@ async fn a_slow_renewal_within_the_ttl_keeps_the_lease_on_local_storage() {
     assert!(renewed.is_ok(), "the lease is renewed after the slow write");
     renewal.stop().await.unwrap();
     lease.release().await.unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A renewal whose write is answered late holds the lease no longer than the
@@ -336,7 +331,7 @@ async fn a_slow_renewal_within_the_ttl_keeps_the_lease_on_local_storage() {
 /// where the wall clock barely moves and the local guard alone decides.
 #[tokio::test(start_paused = true)]
 async fn a_late_answered_renewal_holds_no_longer_than_the_expiry_it_wrote_on_local_storage() {
-    let (config, root) = local_config("late-renewal");
+    let (config, _root) = local_config("late-renewal");
     put_head(&config).await;
     let mut lease = LeaseGuard::acquire(&config).await.unwrap();
     let (store, entered, resume) = held_store(lease.store.clone(), true);
@@ -363,14 +358,13 @@ async fn a_late_answered_renewal_holds_no_longer_than_the_expiry_it_wrote_on_loc
         matches!(lease.head().await, Err(WriterError::LeaseLost)),
         "the lease outlived the expiry its renewal wrote"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// An acquisition whose write is answered late holds the lease no longer than
 /// the expiry it wrote, as a renewal does.
 #[tokio::test(start_paused = true)]
 async fn a_late_answered_acquisition_holds_no_longer_than_the_expiry_it_wrote_on_local_storage() {
-    let (config, root) = local_config("late-acquisition");
+    let (config, _root) = local_config("late-acquisition");
     put_head(&config).await;
     let late = Duration::from_secs(20);
     let written = tokio::time::Instant::now();
@@ -389,7 +383,6 @@ async fn a_late_answered_acquisition_holds_no_longer_than_the_expiry_it_wrote_on
         matches!(lease.head().await, Err(WriterError::LeaseLost)),
         "the lease outlived the expiry its acquisition wrote"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -452,7 +445,7 @@ async fn rewrite(config: &Config, file: &str, change: impl FnOnce(&mut serde_jso
 /// a write of a holder whose lease another took is refused.
 #[tokio::test(start_paused = true)]
 async fn the_namespace_lease_is_refused_where_it_lapsed_on_local_storage() {
-    let (config, root) = local_config("lease-edges");
+    let (config, _root) = local_config("lease-edges");
     let head = put_head(&config).await;
     let (a, b) = tokio::join!(LeaseGuard::acquire(&config), LeaseGuard::acquire(&config));
     let (first, refused) = match (a, b) {
@@ -479,7 +472,6 @@ async fn the_namespace_lease_is_refused_where_it_lapsed_on_local_storage() {
     );
     assert_eq!(second.head().await.err(), Some(WriterError::LeaseLost));
     third.release().await.unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The cursor lease where it must be refused or kept, as the namespace lease above.
@@ -487,7 +479,7 @@ async fn the_namespace_lease_is_refused_where_it_lapsed_on_local_storage() {
 async fn the_cursor_lease_is_refused_where_it_lapsed_on_local_storage() {
     use crate::sync_lease::CursorLease;
     use fyrr_core::connector::{CursorState, SyncKind};
-    let (config, root) = local_config("cursor-edges");
+    let (config, _root) = local_config("cursor-edges");
     put_head(&config).await;
     let file = "cursors/edges-members.json";
     let acquire = || CursorLease::acquire(&config, "edges", SyncKind::Members);
@@ -516,7 +508,6 @@ async fn the_cursor_lease_is_refused_where_it_lapsed_on_local_storage() {
         Some(WriterError::SyncLeaseLost)
     );
     third.release().await.unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// When a held lease is renewed and when its holder stops counting it as held, in
@@ -559,7 +550,7 @@ async fn renewal_schedule(
 async fn both_leases_renew_on_the_same_schedule_on_local_storage() {
     use crate::sync_lease::CursorLease;
     use fyrr_core::connector::SyncKind;
-    let (config, root) = local_config("lease-schedule");
+    let (config, _root) = local_config("lease-schedule");
     put_head(&config).await;
     let (store, root_path) = namespace_store(&config).unwrap();
     let version = |file: &str| {
@@ -585,7 +576,6 @@ async fn both_leases_renew_on_the_same_schedule_on_local_storage() {
     let file = "cursors/schedule-members.json";
     let ttl = fyrr_storage::lease_ttl();
     renewal_schedule(begun, ttl, cursor.keepalive(), version(file), live).await;
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A cursor lease given back is held no more: its holder can neither read nor write
@@ -595,7 +585,7 @@ async fn both_leases_renew_on_the_same_schedule_on_local_storage() {
 async fn a_released_cursor_lease_is_held_no_more_on_local_storage() {
     use crate::sync_lease::CursorLease;
     use fyrr_core::connector::{CursorState, SyncKind};
-    let (config, root) = local_config("cursor-released");
+    let (config, _root) = local_config("cursor-released");
     put_head(&config).await;
     let acquire = || CursorLease::acquire(&config, "released", SyncKind::Members);
     let first = acquire().await.unwrap();
@@ -620,14 +610,13 @@ async fn a_released_cursor_lease_is_held_no_more_on_local_storage() {
     assert_eq!(stored.lease.as_ref(), Some(&held));
     assert_eq!(acquire().await.err(), Some(WriterError::SyncBusy));
     second.release().await.unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A publication, which writes no new expiry, does not move the instant the local
 /// guard counts from: the lease ends a TTL after its acquisition.
 #[tokio::test(start_paused = true)]
 async fn a_publication_does_not_extend_the_namespace_lease_on_local_storage() {
-    let (config, root) = local_config("publication-guard");
+    let (config, _root) = local_config("publication-guard");
     put_head(&config).await;
     let begun = tokio::time::Instant::now();
     let lease = LeaseGuard::acquire(&config).await.unwrap();
@@ -637,7 +626,6 @@ async fn a_publication_does_not_extend_the_namespace_lease_on_local_storage() {
     assert!(lease.head().await.is_ok());
     tokio::time::sleep_until(begun + lease.ttl).await;
     assert_eq!(lease.head().await.err(), Some(WriterError::LeaseLost));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A cursor that replaces a lost one is written under the namespace lease. Its writes
@@ -649,7 +637,7 @@ async fn a_publication_does_not_extend_the_namespace_lease_on_local_storage() {
 async fn a_cursor_lease_whose_namespace_release_fails_is_given_back_on_local_storage() {
     use crate::sync_lease::CursorLease;
     use fyrr_core::connector::SyncKind;
-    let (config, root) = local_config("failed-namespace-release");
+    let (config, _root) = local_config("failed-namespace-release");
     put_head(&config).await;
     let (source, kind) = ("replaced", SyncKind::Members);
     let id = fyrr_core::envelope::leased_envelope_id(
@@ -688,7 +676,6 @@ async fn a_cursor_lease_whose_namespace_release_fails_is_given_back_on_local_sto
     other.release().await.unwrap();
     let next = CursorLease::acquire(&config, source, kind).await;
     assert!(next.is_ok(), "{:?}", next.err());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A renewal that storage refuses ends the lease where it failed, not a TTL after
@@ -698,7 +685,7 @@ async fn a_cursor_lease_whose_namespace_release_fails_is_given_back_on_local_sto
 async fn a_refused_renewal_ends_the_lease_at_once_on_local_storage() {
     use crate::sync_lease::CursorLease;
     use fyrr_core::connector::SyncKind;
-    let (config, root) = local_config("refused-renewal");
+    let (config, _root) = local_config("refused-renewal");
     put_head(&config).await;
     let moment = Duration::from_millis(1);
     let ttl = fyrr_storage::lease_ttl();
@@ -731,7 +718,6 @@ async fn a_refused_renewal_ends_the_lease_at_once_on_local_storage() {
     tokio::time::sleep_until(begun + namespace.ttl / 3 + moment).await;
     renewal.stop().await.unwrap();
     assert_eq!(namespace.head().await.err(), Some(WriterError::LeaseLost));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A holder whose lease another process took over, while its own clock still
@@ -739,7 +725,7 @@ async fn a_refused_renewal_ends_the_lease_at_once_on_local_storage() {
 /// release is refused and leaves the new holder's lease as it was.
 #[tokio::test(start_paused = true)]
 async fn a_lease_taken_over_is_not_held_in_storage_nor_released_on_local_storage() {
-    let (config, root) = local_config("taken-over");
+    let (config, _root) = local_config("taken-over");
     put_head(&config).await;
     let first = LeaseGuard::acquire(&config).await.unwrap();
     lapse(&config, "head.json").await;
@@ -764,7 +750,6 @@ async fn a_lease_taken_over_is_not_held_in_storage_nor_released_on_local_storage
     assert!(lease.expires_at > fyrr_core::clock::now(), "given back");
     assert!(second.held_in_storage().await.is_ok());
     second.release().await.unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A lease at the last epoch is refused a takeover, not wrapped to an epoch that
@@ -792,7 +777,7 @@ fn a_lease_at_its_last_epoch_is_not_taken_over() {
 /// A head that names another namespace is not this one's: no lease is taken on it.
 #[tokio::test]
 async fn a_head_of_another_namespace_is_not_leased() {
-    let (config, root) = created("head-namespace").await;
+    let (config, _root) = created("head-namespace").await;
     let (store, namespace) = namespace_store(&config).unwrap();
     let path = namespace.join("head.json");
     let stored = store.get(&path).await.unwrap().bytes().await.unwrap();
@@ -806,7 +791,6 @@ async fn a_head_of_another_namespace_is_not_leased() {
         LeaseGuard::acquire(&config).await.err(),
         Some(WriterError::PublicationNamespaceInvalid)
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Taking the lease forgets what this process recorded under the namespace's
@@ -848,7 +832,7 @@ async fn taking_the_lease_forgets_the_recorded_files_of_its_dataset() {
         assert!(!keys.is_empty());
         keys
     };
-    let ((leased, leased_root), (other, other_root)) = (
+    let ((leased, _leased_root), (other, _other_root)) = (
         local_config("forgets-leased"),
         local_config("forgets-other"),
     );
@@ -861,8 +845,6 @@ async fn taking_the_lease_forgets_the_recorded_files_of_its_dataset() {
     for key in other_keys {
         assert!(fyrr_storage::written::take(&key).is_some(), "{key}");
     }
-    std::fs::remove_dir_all(leased_root).unwrap();
-    std::fs::remove_dir_all(other_root).unwrap();
 }
 
 /// A dataset at `uri` with a B-tree index of several files, and that index's

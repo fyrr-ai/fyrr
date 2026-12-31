@@ -1956,7 +1956,6 @@ mod tests {
         // Ends the read the timeout left waiting.
         drop(std::fs::OpenOptions::new().write(true).open(&path).unwrap());
         assert_eq!(pulled, Err(WriterError::DirectoryPullTimeout));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[allow(clippy::print_stdout)] // Report the observed timeout boundary.
@@ -2037,7 +2036,6 @@ mod tests {
             "the pull reads it whole"
         );
         writer.join().unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A FIFO put at the snapshot path after status pinned the regular file
@@ -2086,7 +2084,6 @@ mod tests {
                 .unwrap();
         assert_eq!(pulled.built_at, sent.built_at);
         writer.recv().unwrap().join().unwrap().unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A snapshot file stamped beyond `clock::now() + max_clock_skew` is

@@ -200,9 +200,7 @@ impl CursorLease {
         if state.lease.as_ref().is_some_and(|l| l.expires_at > now) {
             return Err(WriterError::SyncBusy);
         }
-        let mut nonce = [0; 16];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
-            .map_err(|_| WriterError::RuntimeUnavailable)?;
+        let nonce = crate::random_bytes_16()?;
         let mut seed = format!(
             "{}:{}:{}:{now}:",
             state.source_id,
@@ -571,7 +569,7 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_late_answered_cursor_acquisition_holds_no_longer_than_the_expiry_it_wrote() {
-        let (config, root) = crate::lease::tests::local_config("late-cursor-acquisition");
+        let (config, _root) = crate::lease::tests::local_config("late-cursor-acquisition");
         crate::lease::tests::put_head(&config).await;
         // The cursor exists, so the acquisition below is one conditional write.
         let first = CursorLease::acquire(&config, "late", SyncKind::Members)
@@ -587,12 +585,11 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(written.elapsed(), LATE);
         lost_at_the_expiry_it_wrote(&lease, written).await;
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_late_answered_cursor_write_holds_no_longer_than_the_expiry_it_wrote() {
-        let (config, root) = crate::lease::tests::local_config("late-cursor-write");
+        let (config, _root) = crate::lease::tests::local_config("late-cursor-write");
         crate::lease::tests::put_head(&config).await;
         let lease = CursorLease::acquire(&config, "late", SyncKind::Members)
             .await
@@ -606,12 +603,11 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(written.elapsed(), LATE);
         lost_at_the_expiry_it_wrote(&lease, written).await;
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_late_answered_cursor_renewal_holds_no_longer_than_the_expiry_it_wrote() {
-        let (config, root) = crate::lease::tests::local_config("late-cursor-renewal");
+        let (config, _root) = crate::lease::tests::local_config("late-cursor-renewal");
         crate::lease::tests::put_head(&config).await;
         let mut lease = CursorLease::acquire(&config, "late", SyncKind::Members)
             .await
@@ -629,15 +625,13 @@ pub(crate) mod tests {
         resume.notify_one();
         stopping.await.unwrap();
         lost_at_the_expiry_it_wrote(&lease, written).await;
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn cursor_renewal_finishes_before_release_on_local_storage() {
-        let (config, root) = crate::lease::tests::local_config("cursor-renewal");
+        let (config, _root) = crate::lease::tests::local_config("cursor-renewal");
         crate::lease::tests::put_head(&config).await;
         renewal_finishes_before_release(&config).await;
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -692,7 +686,6 @@ pub(crate) mod tests {
                 "operation_failed={operation_failed}, release_failed={release_failed}"
             );
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A cursor made to follow a chain whose rejection generation is the last
@@ -763,7 +756,7 @@ pub(crate) mod tests {
                 WriterError::RejectionGenerationOverflow,
             ),
         ] {
-            let (config, root) = crate::lease::tests::local_config(&format!("reread-{label}"));
+            let (config, _root) = crate::lease::tests::local_config(&format!("reread-{label}"));
             crate::lease::tests::put_head(&config).await;
             let (source, kind) = ("replaced", SyncKind::Members);
             let id = leased_envelope_id(
@@ -824,7 +817,6 @@ pub(crate) mod tests {
                 .await
                 .expect("namespace lease must be released after early cursor error");
             guard.release().await.unwrap();
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -837,7 +829,7 @@ pub(crate) mod tests {
     {
         // Part 1: keepalive renews `head.json` during slow replacement acquisition.
         {
-            let (config, root) = crate::lease::tests::local_config("reread-keepalive");
+            let (config, _root) = crate::lease::tests::local_config("reread-keepalive");
             crate::lease::tests::put_head(&config).await;
             let (source, kind) = ("slow", SyncKind::Members);
             let id = fyrr_core::envelope::leased_envelope_id(
@@ -876,13 +868,12 @@ pub(crate) mod tests {
             );
             let lease = taken.expect("replacement cursor acquisition succeeds");
             lease.release().await.unwrap();
-            std::fs::remove_dir_all(root).unwrap();
         }
 
         // Part 2: conditional `delete_if_match` removes only our version when
         // namespace release fails and leaves another worker's cursor intact.
         {
-            let (config, root) = crate::lease::tests::local_config("reread-delete-if-match");
+            let (config, _root) = crate::lease::tests::local_config("reread-delete-if-match");
             crate::lease::tests::put_head(&config).await;
             let (source, kind) = ("replaced", SyncKind::Members);
             let id = fyrr_core::envelope::leased_envelope_id(
@@ -929,7 +920,6 @@ pub(crate) mod tests {
                 .expect("another worker's newer cursor must not be deleted");
             assert_eq!(stored.cursor.as_deref(), Some("newer-worker"));
             other.release().await.unwrap();
-            std::fs::remove_dir_all(root).unwrap();
         }
 
         // Part 3: an S3 5xx->412 retry on our own `PutMode::Create` adopts our
@@ -937,7 +927,7 @@ pub(crate) mod tests {
         // it up if releasing the namespace lease fails), and when both cursor
         // creation and namespace release fail, the release error wins.
         {
-            let (config, root) = crate::lease::tests::local_config("reread-create-412");
+            let (config, _root) = crate::lease::tests::local_config("reread-create-412");
             crate::lease::tests::put_head(&config).await;
             let (source, kind) = ("retry412", SyncKind::Members);
             let id = fyrr_core::envelope::leased_envelope_id(
@@ -1018,7 +1008,6 @@ pub(crate) mod tests {
                 "namespace release failure must win over body SyncBusy on double failure"
             );
             stolen.release().await.unwrap();
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -1029,7 +1018,7 @@ pub(crate) mod tests {
     async fn cursor_release_writes_unix_epoch_and_checks_liveness() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let (config, root) = crate::lease::tests::local_config("cursor-release-epoch");
+        let (config, _root) = crate::lease::tests::local_config("cursor-release-epoch");
         crate::lease::tests::put_head(&config).await;
         let mut lease = CursorLease::acquire(&config, "epoch", SyncKind::Members)
             .await
@@ -1099,7 +1088,6 @@ pub(crate) mod tests {
             after_failed_renewal,
             "release must not touch storage after a failed renewal"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// After an ambiguous cursor write error, `HeldCursor` stays poisoned so
@@ -1117,7 +1105,7 @@ pub(crate) mod tests {
             } else {
                 "rejected-503"
             };
-            let (config, root) =
+            let (config, _root) =
                 crate::lease::tests::local_config(&format!("cursor-write-poison-{label}"));
             crate::lease::tests::put_head(&config).await;
             let mut lease = CursorLease::acquire(&config, "poison", SyncKind::Members)
@@ -1210,13 +1198,12 @@ pub(crate) mod tests {
                 "{label}"
             );
             assert_eq!(puts.load(Ordering::SeqCst), after_release, "{label}");
-            std::fs::remove_dir_all(root).unwrap();
         }
 
         // If the namespace is deleted and recreated with a new incarnation
         // between pre- and post-create `sources_allowed` checks, acquisition
         // must fail with `NamespaceChanged` and remove the stale created cursor.
-        let (config, root) = crate::lease::tests::local_config("cursor-incarnation-swap");
+        let (config, _root) = crate::lease::tests::local_config("cursor-incarnation-swap");
         crate::lease::tests::put_head(&config).await;
         let (store, ns) = namespace_store(&config).unwrap();
         let observed = fyrr_storage::observed_durability(&config).unwrap();
@@ -1261,7 +1248,6 @@ pub(crate) mod tests {
             store.head(&cursor).await.is_err(),
             "stale cursor created across incarnation swap must be removed"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A panic inside `CursorLease::with` stops and joins the background
@@ -1272,7 +1258,7 @@ pub(crate) mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (config, root) = crate::lease::tests::local_config("cursor-with-panic");
+        let (config, _root) = crate::lease::tests::local_config("cursor-with-panic");
         rt.block_on(crate::lease::tests::put_head(&config));
         let weak = std::sync::OnceLock::new();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1297,6 +1283,5 @@ pub(crate) mod tests {
             0,
             "renewal task must be stopped and dropped on unwind"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -343,21 +343,20 @@ impl Batch<'_> {
 mod tests {
     use super::*;
 
-    fn index() -> (Index, std::path::PathBuf) {
+    fn index() -> (Index, fyrr_test_support::temp::TempDir) {
         let (config, root) = crate::lease::tests::local_config("scratch-index");
         (Index::command(&config).unwrap(), root)
     }
 
     #[test]
     fn sql_failure_discards_all_cached_evidence() {
-        let (index, root) = index();
+        let (index, _root) = index();
         index.put(Evidence::Preparation, "known", &()).unwrap();
         assert_eq!(
             index.with_db(|db| db.execute("invalid SQL", []).map(|_| ()).map_err(|_| ERROR)),
             Err(ERROR)
         );
         assert_eq!(index.get::<()>(Evidence::Preparation, "known"), Err(ERROR));
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Sets the page allowance to `extra` pages above those in use, as the
@@ -378,17 +377,16 @@ mod tests {
 
     #[test]
     fn unavailable_working_space_refuses_growth_and_poisons_the_index() {
-        let (index, root) = index();
+        let (index, _root) = index();
         allow(&index, 0);
         std::fs::remove_dir(&index.scratch).unwrap();
         assert_eq!(index.put(Evidence::Preparation, "new", &()), Err(ERROR));
         assert_eq!(index.get::<()>(Evidence::Preparation, "new"), Err(ERROR));
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn large_metadata_grows_the_page_allowance_before_insertion() {
-        let (index, root) = index();
+        let (index, _root) = index();
         allow(&index, 20);
         let value = "x".repeat(128 * 1024);
         index.put(Evidence::Preparation, "large", &value).unwrap();
@@ -404,12 +402,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(cap, index.cap.load(Ordering::Relaxed));
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn a_scan_reads_one_kind_in_key_order() {
-        let (index, root) = index();
+        let (index, _root) = index();
         let keys = ["é", "b", "B", "a", "a0"];
         for (n, key) in keys.iter().enumerate() {
             index.replace(Evidence::PendingRevision, key, &n).unwrap();
@@ -423,13 +420,12 @@ mod tests {
             sorted
         );
         assert_eq!(scanned[0], ("B".into(), 2));
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn command_index_errors_remove_their_private_directory() {
         use std::os::unix::fs::PermissionsExt;
-        let (config, root) = crate::lease::tests::local_config("scratch-error-cleanup");
+        let (config, _root) = crate::lease::tests::local_config("scratch-error-cleanup");
         let index = Index::command(&config).unwrap();
         let directory = index.scratch.clone();
         index.invalidate();
@@ -439,12 +435,11 @@ mod tests {
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
         assert!(Index::open(directory.clone(), true).is_err());
         assert!(!directory.exists());
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn drop_removes_non_empty_scratch_directory_and_uses_memory_temp_store() {
-        let (index, root) = index();
+        let (index, _root) = index();
         let temp_store: i64 = index
             .with_db(|db| {
                 db.pragma_query_value(None, "temp_store", |row| row.get(0))
@@ -459,7 +454,6 @@ mod tests {
             !scratch.exists(),
             "Drop must remove non-empty scratch directory"
         );
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -476,7 +470,7 @@ mod tests {
 
     #[test]
     fn batch_writes_and_reads_with_one_page_count_check() {
-        let (index, root) = index();
+        let (index, _root) = index();
         index
             .batch(|tx| {
                 for n in 0..120usize {
@@ -513,12 +507,11 @@ mod tests {
             .unwrap();
         assert_eq!(read, Some(119));
         assert_eq!(index.page_count_queries(), 1);
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn batch_poisons_index_on_closure_error_with_journal_mode_off() {
-        let (index, root) = index();
+        let (index, _root) = index();
         let journal_mode: String = index
             .with_db(|db| {
                 db.pragma_query_value(None, "journal_mode", |row| row.get(0))
@@ -541,7 +534,6 @@ mod tests {
             index.get::<String>(Evidence::Preparation, "partial"),
             Err(ERROR)
         );
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -595,7 +587,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
 
         // Space exhaustion mid-batch poisons the index and removes the scratch directory.
-        let (index, root) = self::index();
+        let (index, _root) = self::index();
         index.put(Evidence::Preparation, "before", &1usize).unwrap();
         allow(&index, 40);
         let scratch = index.scratch.clone();
@@ -617,6 +609,5 @@ mod tests {
             index.get::<usize>(Evidence::Preparation, "first"),
             Err(ERROR)
         );
-        let _ = std::fs::remove_dir_all(root);
     }
 }

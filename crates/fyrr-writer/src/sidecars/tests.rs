@@ -229,7 +229,7 @@ fn holder(seed: u8) -> String {
 #[tokio::test]
 async fn a_file_above_the_threshold_gets_a_sidecar_that_holds() {
     let _serial = SERIAL.lock().await;
-    let (config, root) = crate::lease::tests::created("sidecar-written").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-written").await;
     let kept = bytes(3, BIG + 4096);
     let manifest = served(
         &config,
@@ -279,7 +279,6 @@ async fn a_file_above_the_threshold_gets_a_sidecar_that_holds() {
     // Every sidecar there: nothing queued, nothing written.
     assert_eq!(scan_of(&target, &manifest).await.unwrap(), 0);
     assert_eq!(finished(&target).await, Tally::default());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A file whose bytes are not what the publication records writes no
@@ -287,7 +286,7 @@ async fn a_file_above_the_threshold_gets_a_sidecar_that_holds() {
 #[tokio::test]
 async fn a_file_of_other_bytes_or_too_large_for_w_writes_no_sidecar() {
     let _serial = SERIAL.lock().await;
-    let (config, root) = crate::lease::tests::created("sidecar-refused").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-refused").await;
     let other = bytes(5, BIG);
     let manifest = served(&config, &[("data/a.lance", bytes(4, BIG), Some(&other))]).await;
     let target = target(&config).await;
@@ -325,7 +324,6 @@ async fn a_file_of_other_bytes_or_too_large_for_w_writes_no_sidecar() {
             .iter()
             .any(|key| key.starts_with("pages/"))
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A job drops only when the head is gone, is another incarnation, or a
@@ -334,7 +332,7 @@ async fn a_file_of_other_bytes_or_too_large_for_w_writes_no_sidecar() {
 /// stop it.
 #[tokio::test]
 async fn a_job_drops_only_when_its_namespace_is_gone_or_a_delete_holds_its_lease() {
-    let (config, root) = crate::lease::tests::created("sidecar-gone").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-gone").await;
     let target = target(&config).await;
     assert!(!gone(&target).await.unwrap());
     let other = Target::of(&config, &"0".repeat(32)).unwrap();
@@ -355,7 +353,6 @@ async fn a_job_drops_only_when_its_namespace_is_gone_or_a_delete_holds_its_lease
     let (store, ns) = namespace_store(&config).unwrap();
     store.delete(&ns.clone().join("head.json")).await.unwrap();
     assert!(gone(&target).await.unwrap(), "no head");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A deletion that fails leaves its fence, which drops the jobs queued
@@ -368,7 +365,7 @@ async fn a_failed_delete_does_not_stop_sidecars() {
     let export = std::env::temp_dir().join(format!("fyrr-no-export-{}", std::process::id()));
     std::fs::create_dir_all(&export).unwrap();
     for name in ["sidecar-failed-a", "sidecar-failed-b"] {
-        let (config, root) = crate::lease::tests::created(name).await;
+        let (config, _root) = crate::lease::tests::created(name).await;
         let manifest = served(&config, &[("data/a.lance", bytes(6, BIG), None)]).await;
         let file = &manifest.files[0];
         let refused = crate::commit::delete(&config, Some(&export), None).await;
@@ -399,7 +396,6 @@ async fn a_failed_delete_does_not_stop_sidecars() {
             assert_eq!(finished(&target).await.written, 1);
         }
         assert!(holds(&config, file).await);
-        std::fs::remove_dir_all(root).unwrap();
     }
     std::fs::remove_dir(export).unwrap();
 }
@@ -411,7 +407,7 @@ async fn a_failed_delete_does_not_stop_sidecars() {
 #[tokio::test]
 async fn repair_sidecars_writes_every_missing_sidecar() {
     let _serial = SERIAL.lock().await;
-    let (config, root) = crate::lease::tests::created("sidecar-repair").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-repair").await;
     let files: Vec<_> = (0..3)
         .map(|i| (format!("data/{i}.lance"), bytes(i, BIG)))
         .collect();
@@ -441,7 +437,6 @@ async fn repair_sidecars_writes_every_missing_sidecar() {
     let other = bytes(9, BIG);
     served(&config, &[("data/3.lance", bytes(8, BIG), Some(&other))]).await;
     assert_eq!(repair(&config).await, Err(WriterError::FileDigestMismatch));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// `repair-sidecars` reads whole every sidecar of a publication made while it
@@ -450,7 +445,7 @@ async fn repair_sidecars_writes_every_missing_sidecar() {
 #[tokio::test]
 async fn repair_sidecars_reads_whole_the_sidecars_of_a_publication_made_meanwhile() {
     let _serial = SERIAL.lock().await;
-    let (config, root) = crate::lease::tests::created("sidecar-repair-meanwhile").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-repair-meanwhile").await;
     let a: Stored = ("data/a.lance", bytes(11, BIG), None);
     let manifest = served(&config, std::slice::from_ref(&a)).await;
     let hold = Hold::at(&manifest.files[0].path, Stage::Check);
@@ -477,7 +472,6 @@ async fn repair_sidecars_reads_whole_the_sidecars_of_a_publication_made_meanwhil
     for file in &later.files {
         assert!(holds(&config, file).await, "{}", file.path);
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// `repair-sidecars` waits without the lease. A deletion that fails while it
@@ -492,7 +486,7 @@ async fn a_delete_while_repair_sidecars_waits() {
         ("sidecar-wait-failed", false),
         ("sidecar-wait-deleted", true),
     ] {
-        let (config, root) = crate::lease::tests::created(name).await;
+        let (config, _root) = crate::lease::tests::created(name).await;
         let manifest = served(&config, &[("data/a.lance", bytes(7, BIG), None)]).await;
         let file = &manifest.files[0];
         let hold = Hold::at(&file.path, Stage::Check);
@@ -517,7 +511,6 @@ async fn a_delete_while_repair_sidecars_waits() {
             assert_eq!(repaired.unwrap()["written"], 1);
             assert!(holds(&config, file).await);
         }
-        let _ = std::fs::remove_dir_all(root);
     }
     std::fs::remove_dir(export).unwrap();
 }
@@ -529,7 +522,7 @@ async fn a_delete_while_repair_sidecars_waits() {
 async fn a_sidecar_put_after_a_namespace_delete_does_not_block_recreation() {
     let _serial = SERIAL.lock().await;
     for (stage, lands) in [(Stage::Put, true), (Stage::Check, false)] {
-        let (config, root) = crate::lease::tests::created("sidecar-late").await;
+        let (config, _root) = crate::lease::tests::created("sidecar-late").await;
         let manifest = served(&config, &[("data/a.lance", bytes(10, BIG), None)]).await;
         let file = &manifest.files[0];
         let target = target(&config).await;
@@ -560,7 +553,6 @@ async fn a_sidecar_put_after_a_namespace_delete_does_not_block_recreation() {
             .await
             .unwrap();
         assert!(keys(&config).await.is_empty());
-        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -579,7 +571,7 @@ async fn create_new_removes_headless_sidecar_debris_and_checks_again() {
         ("pages/data/a.lance", false, false),
         ("pages/data/a.lance.ABC", false, false),
     ] {
-        let (config, root) = crate::lease::tests::local_config("sidecar-debris");
+        let (config, _root) = crate::lease::tests::local_config("sidecar-debris");
         let (store, ns) = namespace_store(&config).unwrap();
         store
             .put(&Path::from(format!("{ns}/{debris}")), "x".into())
@@ -609,7 +601,6 @@ async fn create_new_removes_headless_sidecar_debris_and_checks_again() {
         } else {
             assert!(!keys(&config).await.contains(&debris.to_owned()));
         }
-        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -625,7 +616,7 @@ fn w_permits() -> u32 {
 #[tokio::test(start_paused = true)]
 async fn the_sidecar_scan_lists_once_per_five_minutes_of_leased_turns() {
     let _serial = SERIAL.lock().await;
-    let (config, root) = crate::lease::tests::created("sidecar-scans").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-scans").await;
     let manifest = served(&config, &[("data/a.lance", bytes(11, BIG), None)]).await;
     let file = manifest.files[0].clone();
     let target = target(&config).await;
@@ -652,7 +643,6 @@ async fn the_sidecar_scan_lists_once_per_five_minutes_of_leased_turns() {
         let tally = finished(&target).await;
         assert_eq!(tally.written, scans, "{after} s later: {tally:?}");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A killed writer's sidecar job leaves nothing under the namespace: stopped
@@ -664,7 +654,7 @@ async fn the_sidecar_scan_lists_once_per_five_minutes_of_leased_turns() {
 fn a_killed_sidecar_upload_leaves_no_debris_on_local_storage() {
     let _serial = SERIAL.blocking_lock();
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (config, root, target, file) = runtime.block_on(async {
+    let (config, _root, target, file) = runtime.block_on(async {
         let (config, root) = crate::lease::tests::created("sidecar-killed").await;
         let manifest = served(&config, &[("data/k.lance", bytes(12, BIG), None)]).await;
         let target = target(&config).await;
@@ -695,7 +685,6 @@ fn a_killed_sidecar_upload_leaves_no_debris_on_local_storage() {
         ));
         assert!(store.put_multipart(&sidecar).await.is_err());
     });
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// W never deadlocks the queues: with W held whole, kept jobs whose PUTs fail
@@ -705,7 +694,7 @@ fn a_killed_sidecar_upload_leaves_no_debris_on_local_storage() {
 async fn full_w_does_not_deadlock_the_sidecar_queues() {
     let _serial = SERIAL.lock().await;
     *RETRY.lock().unwrap() = Some(Duration::from_millis(300));
-    let (config, root) = crate::lease::tests::created("sidecar-full-w").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-full-w").await;
     let files: Vec<_> = (0..6u8)
         .map(|i| (format!("data/{i}.lance"), bytes(20 + i, BIG)))
         .collect();
@@ -741,7 +730,6 @@ async fn full_w_does_not_deadlock_the_sidecar_queues() {
     assert_eq!(w.available_permits(), written::budget_bytes());
     *RETRY.lock().unwrap() = None;
     store.delete(&pages).await.unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A read job waiting for W is served before a later `try_acquire`, as the
@@ -749,7 +737,7 @@ async fn full_w_does_not_deadlock_the_sidecar_queues() {
 #[tokio::test]
 async fn read_back_jobs_are_not_starved_by_recorder_puts() {
     let _serial = SERIAL.lock().await;
-    let (config, root) = crate::lease::tests::created("sidecar-starved").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-starved").await;
     let manifest = served(&config, &[("data/s.lance", bytes(13, BIG), None)]).await;
     let file = &manifest.files[0];
     let target = target(&config).await;
@@ -768,7 +756,6 @@ async fn read_back_jobs_are_not_starved_by_recorder_puts() {
     assert!(w.try_acquire_many(1).is_err(), "the recorder went ahead");
     drop(all);
     assert_eq!(finished(&target).await.written, 1);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A backlog of repairs holds W only in its two running jobs, and a fresh
@@ -776,7 +763,7 @@ async fn read_back_jobs_are_not_starved_by_recorder_puts() {
 #[tokio::test]
 async fn a_repair_backlog_does_not_hold_w() {
     let _serial = SERIAL.lock().await;
-    let (config, root) = crate::lease::tests::created("sidecar-backlog").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-backlog").await;
     let files: Vec<_> = (0..6u8)
         .map(|i| (format!("data/{i}.lance"), bytes(30 + i, BIG)))
         .collect();
@@ -821,7 +808,6 @@ async fn a_repair_backlog_does_not_hold_w() {
         hold.open();
     }
     assert_eq!(finished(&target).await.written, 6);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A target on `store`, a copy of the namespace of `config` (its head), that
@@ -858,7 +844,7 @@ async fn leaving(left: u64) -> tokio::sync::OwnedSemaphorePermit {
 async fn a_sidecar_larger_than_w_streams_in_parts() {
     let _serial = SERIAL.lock().await;
     *PART.lock().unwrap() = Some(4096);
-    let (config, root) = crate::lease::tests::created("sidecar-streamed").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-streamed").await;
     let data = bytes(40, 3 << 20);
     let manifest = served(&config, &[("data/s.lance", data.clone(), None)]).await;
     let file = &manifest.files[0];
@@ -893,7 +879,6 @@ async fn a_sidecar_larger_than_w_streams_in_parts() {
     assert_eq!(finished(&local).await.written, 1);
     assert!(holds(&config, file).await);
     *PART.lock().unwrap() = None;
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A copy carries the source's sidecar, checked whole against the manifest
@@ -1148,7 +1133,7 @@ async fn a_read_back_waiting_for_w_takes_the_room_of_a_tree_no_publication_took(
         .await
         .unwrap();
     let mut tree = 0;
-    let mut pending = vec![left_root.clone()];
+    let mut pending = vec![left_root.to_path_buf()];
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(directory).unwrap() {
             let entry = entry.unwrap();
@@ -1187,7 +1172,7 @@ async fn a_read_back_waiting_for_w_takes_the_room_of_a_tree_no_publication_took(
 #[tokio::test]
 async fn no_sidecar_job_starts_before_its_head_is_written() {
     let _serial = SERIAL.lock().await;
-    let (config, root) = crate::lease::tests::created("sidecar-pending").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-pending").await;
     let data = bytes(43, BIG);
     let manifest = served(&config, &[("data/p.lance", data.clone(), None)]).await;
     let file = &manifest.files[0];
@@ -1213,7 +1198,6 @@ async fn no_sidecar_job_starts_before_its_head_is_written() {
     published.start();
     assert_eq!(finished(&target).await.written, 1);
     assert!(holds(&config, file).await);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A restore's scan of what it publishes is the lease's one scan: none when
@@ -1221,7 +1205,7 @@ async fn no_sidecar_job_starts_before_its_head_is_written() {
 #[tokio::test(start_paused = true)]
 async fn a_restore_scan_respects_the_five_minutes() {
     let _serial = SERIAL.lock().await;
-    let (config, root) = crate::lease::tests::created("sidecar-restore-scan").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-restore-scan").await;
     let manifest = served(&config, &[("data/r.lance", bytes(44, BIG), None)]).await;
     let target = target(&config).await;
     let incarnation = target.incarnation.clone();
@@ -1242,7 +1226,6 @@ async fn a_restore_scan_respects_the_five_minutes() {
             .unwrap();
         assert_eq!(finished(&target).await.written, written, "{after} s later");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A publication without a file above the threshold has nothing to scan: a
@@ -1250,121 +1233,74 @@ async fn a_restore_scan_respects_the_five_minutes() {
 #[tokio::test]
 async fn a_scan_of_small_files_lists_nothing() {
     let _serial = SERIAL.lock().await;
-    let (config, root) = crate::lease::tests::created("sidecar-small-scan").await;
+    let (config, _root) = crate::lease::tests::created("sidecar-small-scan").await;
     let manifest = served(&config, &[("data/small.lance", bytes(45, 1 << 20), None)]).await;
     let target = target(&config).await;
     let _hold = Hold::at(&target.space, Stage::List);
     let scanned = tokio::time::timeout(Duration::from_secs(5), scan_of(&target, &manifest)).await;
     assert_eq!(scanned.expect("it listed").unwrap(), 0);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Counting wrapper over `InMemory` for multipart opens and data-file reads.
-#[derive(Debug)]
-struct CountingStore {
-    inner: object_store::memory::InMemory,
-    multipart_opens: std::sync::atomic::AtomicUsize,
-    data_gets: std::sync::atomic::AtomicUsize,
+struct StoreCounts {
+    multipart_opens: Arc<std::sync::atomic::AtomicUsize>,
+    data_gets: Arc<std::sync::atomic::AtomicUsize>,
     stream_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-impl CountingStore {
-    fn new() -> Self {
-        Self {
-            inner: object_store::memory::InMemory::new(),
-            multipart_opens: std::sync::atomic::AtomicUsize::new(0),
-            data_gets: std::sync::atomic::AtomicUsize::new(0),
-            stream_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }
-    }
-}
-
-impl std::fmt::Display for CountingStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("counting-store")
-    }
-}
-
-#[async_trait::async_trait]
-impl ObjectStore for CountingStore {
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.multipart_opens
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        if location.as_ref().contains("/dataset.lance/") {
-            self.data_gets
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        let result = self.inner.get_opts(location, options).await?;
-        if !location.as_ref().contains("/dataset.lance/") {
-            return Ok(result);
-        }
-        let meta = result.meta.clone();
-        let range = result.range.clone();
-        let bytes = result.bytes().await?;
-        let reads = self.stream_reads.clone();
-        let stream = futures::stream::once(async move {
-            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(bytes)
-        });
-        Ok(object_store::GetResult {
-            payload: object_store::GetResultPayload::Stream(Box::pin(stream)),
-            meta,
-            range,
-            attributes: Default::default(),
-            extensions: Default::default(),
-        })
-    }
-
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(
-        &self,
-        prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
+fn counting_store() -> (Arc<dyn ObjectStore>, StoreCounts) {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let multipart_opens = Arc::new(AtomicUsize::new(0));
+    let data_gets = Arc::new(AtomicUsize::new(0));
+    let stream_reads = Arc::new(AtomicUsize::new(0));
+    let store: Arc<dyn ObjectStore> = Arc::new(
+        fyrr_storage::hooked::Hooked::new(Arc::new(object_store::memory::InMemory::new()))
+            .on_put_multipart({
+                let opens = multipart_opens.clone();
+                move |inner, location, opts| {
+                    opens.fetch_add(1, SeqCst);
+                    async move { inner.put_multipart_opts(&location, opts).await }
+                }
+            })
+            .on_get({
+                let gets = data_gets.clone();
+                let reads = stream_reads.clone();
+                move |inner, location, options| {
+                    let gets = gets.clone();
+                    let reads = reads.clone();
+                    async move {
+                        if location.as_ref().contains("/dataset.lance/") {
+                            gets.fetch_add(1, SeqCst);
+                        }
+                        let result = inner.get_opts(&location, options).await?;
+                        if !location.as_ref().contains("/dataset.lance/") {
+                            return Ok(result);
+                        }
+                        let (meta, range) = (result.meta.clone(), result.range.clone());
+                        let bytes = result.bytes().await?;
+                        let stream = futures::stream::once(async move {
+                            reads.fetch_add(1, SeqCst);
+                            Ok(bytes)
+                        });
+                        Ok(object_store::GetResult {
+                            payload: object_store::GetResultPayload::Stream(Box::pin(stream)),
+                            meta,
+                            range,
+                            attributes: Default::default(),
+                            extensions: Default::default(),
+                        })
+                    }
+                }
+            }),
+    );
+    (
+        store,
+        StoreCounts {
+            multipart_opens,
+            data_gets,
+            stream_reads,
+        },
+    )
 }
 
 /// Pre-stream checks avoid wasted I/O:
@@ -1386,7 +1322,7 @@ async fn pre_checks_and_lazy_sink_avoid_wasted_streaming_and_multipart_opens() {
     let key = sidecar_key(path, &digest).unwrap();
 
     // 1. `stream_once` when namespace is cancelled: 0 data GETs, 0 multipart opens.
-    let store = Arc::new(CountingStore::new());
+    let (store, counts) = counting_store();
     let root = Path::from("gone-ns");
     store
         .put(
@@ -1412,8 +1348,8 @@ async fn pre_checks_and_lazy_sink_avoid_wasted_streaming_and_multipart_opens() {
         queued: Instant::now(),
     };
     assert_eq!(stream_once(&job, false).await, Ok(Some(Outcome::Dropped)));
-    assert_eq!(store.data_gets.load(SeqCst), 0);
-    assert_eq!(store.multipart_opens.load(SeqCst), 0);
+    assert_eq!(counts.data_gets.load(SeqCst), 0);
+    assert_eq!(counts.multipart_opens.load(SeqCst), 0);
     state()
         .cancelled
         .remove(&("memory/gone-ns".to_owned(), "inc-1".to_owned()));
@@ -1432,8 +1368,8 @@ async fn pre_checks_and_lazy_sink_avoid_wasted_streaming_and_multipart_opens() {
             .unwrap(),
         Streamed::Mismatch
     );
-    assert_eq!(store.stream_reads.load(SeqCst), 0);
-    assert_eq!(store.multipart_opens.load(SeqCst), 0);
+    assert_eq!(counts.stream_reads.load(SeqCst), 0);
+    assert_eq!(counts.multipart_opens.load(SeqCst), 0);
 
     // 3. `copy_into` with missing source sidecar and wrong-size source sidecar:
     //    only 1 multipart open (for `from_file`), never one for `from_sidecar`.
@@ -1449,7 +1385,7 @@ async fn pre_checks_and_lazy_sink_avoid_wasted_streaming_and_multipart_opens() {
     let (from, to) = (Path::from("from"), Path::from("to"));
     for source_bytes in [None, Some(vec![0u8; 100])] {
         let src = object_store::memory::InMemory::new();
-        let dst = CountingStore::new();
+        let (dst, dst_counts) = counting_store();
         if let Some(bad) = source_bytes {
             src.put(&Path::from(format!("{from}/{key}")), bad.into())
                 .await
@@ -1461,11 +1397,11 @@ async fn pre_checks_and_lazy_sink_avoid_wasted_streaming_and_multipart_opens() {
         )
         .await
         .unwrap();
-        copy_into((&src, &from), (&dst, &to), &manifest)
+        copy_into((&src, &from), (dst.as_ref(), &to), &manifest)
             .await
             .unwrap();
         assert_eq!(
-            dst.multipart_opens.load(SeqCst),
+            dst_counts.multipart_opens.load(SeqCst),
             1,
             "failed source sidecar must not open a multipart upload"
         );

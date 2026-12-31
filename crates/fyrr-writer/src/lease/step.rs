@@ -283,6 +283,5 @@ mod tests {
         tokio::time::resume();
         cas_delay.store(false, Ordering::SeqCst);
         let _ = lease.release().await;
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

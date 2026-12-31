@@ -987,7 +987,7 @@ mod tests {
 
     #[tokio::test]
     async fn group_permission_rereads_confirm_only_the_required_access() {
-        let (mut config, root) = crate::lease::tests::created("group-reread").await;
+        let (mut config, _root) = crate::lease::tests::created("group-reread").await;
         config.sources.push(
             serde_json::from_value(serde_json::json!({
                 "id": "own", "type": "gitlab", "permissions": "sync", "scope": {"group_id": 9}
@@ -1194,7 +1194,6 @@ mod tests {
             assert_ne!(stored.last, prior);
             assert_eq!(stored.last.is_none(), copy);
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1228,7 +1227,7 @@ mod tests {
 
     #[tokio::test]
     async fn command_cache_discards_bodies_when_head_identity_changes() {
-        let (config, root) = crate::lease::tests::local_config("preparation-evidence");
+        let (config, _root) = crate::lease::tests::local_config("preparation-evidence");
         let mut head: ServingHead = serde_json::from_str(include_str!(
             "../../../../../fixtures/contracts/serving-head/head.json"
         ))
@@ -1271,7 +1270,6 @@ mod tests {
         );
         drop(index);
         drop(cache);
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// An envelope body is taken from the index only while its object is
@@ -1309,15 +1307,7 @@ mod tests {
         ))
         .unwrap();
         envelope.namespace = config.namespace.name.clone();
-        envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
-            &envelope.namespace,
-            &envelope.source_id,
-            envelope.kind,
-            envelope.sequence,
-            envelope.rejection_generation,
-            envelope.cursor.start.as_deref(),
-            envelope.lease_generation,
-        );
+        envelope.envelope_id = envelope.derived_id();
         let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
         let path = namespace.clone().join("envelopes").join("written.json");
         let second = namespace.clone().join("envelopes").join("written-2.json");
@@ -1348,15 +1338,7 @@ mod tests {
         let bad = namespace.join("envelopes").join("z-bad.json");
         let mut wrong_ns = envelope.clone();
         wrong_ns.namespace = "other".into();
-        wrong_ns.envelope_id = fyrr_core::envelope::leased_envelope_id(
-            &wrong_ns.namespace,
-            &wrong_ns.source_id,
-            wrong_ns.kind,
-            wrong_ns.sequence,
-            wrong_ns.rejection_generation,
-            wrong_ns.cursor.start.as_deref(),
-            wrong_ns.lease_generation,
-        );
+        wrong_ns.envelope_id = wrong_ns.derived_id();
         store
             .put(&bad, fyrr_core::write_contract(&wrong_ns).into())
             .await
@@ -1373,6 +1355,5 @@ mod tests {
         );
         drop(partial_cache);
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

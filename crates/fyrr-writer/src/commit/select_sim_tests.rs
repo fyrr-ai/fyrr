@@ -110,15 +110,7 @@ impl SelectHarness {
             // Keep one tiny document so `publishes(&env)` is true and weights stay small.
             c.documents.truncate(1);
         }
-        env.envelope_id = leased_envelope_id(
-            &env.namespace,
-            &env.source_id,
-            env.kind,
-            env.sequence,
-            env.rejection_generation,
-            env.cursor.start.as_deref(),
-            env.lease_generation,
-        );
+        env.envelope_id = env.derived_id();
         env
     }
 }

@@ -1063,7 +1063,6 @@ mod tests {
         assert_eq!(listed().await, left);
         assert!(!listed().await.contains(&other_bytes) && !listed().await.contains(&no_file));
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Of the files a version cleanup deletes, the manifests go last, in chunks
@@ -1089,7 +1088,7 @@ mod tests {
     /// lands at a chunk's end, no delete of the next chunk is sent.
     #[tokio::test]
     async fn a_deletion_stops_at_the_chunk_after_a_publication() {
-        let (config, root) = crate::lease::tests::created("delete-each-stop").await;
+        let (config, _root) = crate::lease::tests::created("delete-each-stop").await;
         let lease = LeaseGuard::acquire(&config).await.unwrap();
         let fixture: ServingHead = serde_json::from_str(include_str!(
             "../../../../fixtures/contracts/serving-head/head.json"
@@ -1155,7 +1154,6 @@ mod tests {
             assert_eq!(left.len(), count - sent, "{before}");
         }
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Before every 64th delete of the count a deletion reads the publication's
@@ -1163,7 +1161,7 @@ mod tests {
     /// manifest missing, it sends no delete of that chunk and fails.
     #[tokio::test]
     async fn a_deletion_reads_the_publication_log_before_every_64th_delete() {
-        let (config, root) = crate::lease::tests::created("delete-each-boundary").await;
+        let (config, _root) = crate::lease::tests::created("delete-each-boundary").await;
         let lease = LeaseGuard::acquire(&config).await.unwrap();
         let fixture: ServingHead = serde_json::from_str(include_str!(
             "../../../../fixtures/contracts/serving-head/head.json"
@@ -1206,7 +1204,6 @@ mod tests {
             assert_eq!(left.len(), count - sent, "{before}");
         }
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The orphan step reads no manifest that the run's chain read: a missing
@@ -1292,7 +1289,7 @@ mod tests {
     /// partial step deadline (`DeleteOutcome::Deadline`) from normal completion.
     #[tokio::test]
     async fn delete_each_checks_held_in_storage_and_propagates_deadline() {
-        let (mut config, root) = crate::lease::tests::created("delete-each-guard").await;
+        let (mut config, _root) = crate::lease::tests::created("delete-each-guard").await;
         let lease = LeaseGuard::acquire(&config).await.unwrap();
         let head = lease.head().await.unwrap();
         let (ns_store, ns_root) = namespace_store(&config).unwrap();
@@ -1389,6 +1386,5 @@ mod tests {
 
         tokio::time::resume();
         let _ = lease.release().await;
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
