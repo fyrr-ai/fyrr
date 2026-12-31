@@ -147,8 +147,8 @@ jobs:
                docs/software-factory.md; then
             quick=true
           fi
-          # A rename lists its source path too. A row that scripts/ci-shards.json
-          # splits runs as its shards, each a matrix leg of its own.
+          # A rename lists its source path too. Each shard declared in
+          # scripts/ci-cases.json runs as a separate matrix leg.
           git diff --no-renames --name-only -z "$BASE" HEAD | scripts/ci-rows-for-paths -z |
             scripts/ci-cases steps > "$RUNNER_TEMP/rows"
           rows="$(jq -Rsc 'split("\n") | map(select(. != ""))' < "$RUNNER_TEMP/rows")"
@@ -691,10 +691,8 @@ jobs:
           retention-days: 7
 
   # The full-tier rows the `select` job named, each on its own runner beside the
-  # `quick-tests` jobs: a row whole, or one shard of a row that
-  # scripts/ci-shards.json splits. The slowest leg, not their sum, sets the wall
-  # time. Branch protection requires `rows-result`, which reports them under one
-  # fixed name.
+  # `quick-tests` jobs. The slowest row or shard sets the wall time. Branch
+  # protection requires `rows-result`, which reports all legs under one name.
   rows:
     name: full-tier row
     needs: [select, build]

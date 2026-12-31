@@ -451,6 +451,7 @@
     "title": "local: identity",
     "kind": "rust",
     "backend": "local",
+    "shards": 3,
     "owns": {
       "full:fyrr:test:integration/dense_path::api_keys::": {"tier": "quick", "seconds": 14.543},
       "full:fyrr:test:integration/dense_path::http_json::": {"tier": "full", "seconds": 30},
@@ -491,6 +492,7 @@
     "title": "local: maintenance",
     "kind": "rust",
     "backend": "local",
+    "shards": 3,
     "owns": {
       "full:fyrr:test:integration/dense_path::maintenance::": {"tier": "full", "seconds": 111.956}
     }
@@ -515,6 +517,7 @@
     "title": "local: incremental",
     "kind": "rust",
     "backend": "local",
+    "shards": 6,
     "owns": {
       "full:fyrr:test:integration/dense_path::incremental::": {"tier": "full", "seconds": 25.288}
     },

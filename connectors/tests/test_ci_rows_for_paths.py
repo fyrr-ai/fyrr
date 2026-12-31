@@ -209,6 +209,7 @@ loader.exec_module(rows)
         (["crates/fyrr/tests/dense_path/index_errors.rs"], []),
         (["crates/fyrr/tests/dense_path/jira.rs"], ["local: jira"]),
         ([".github/actions/setup-forge/action.yml"], EVERY),
+        (["scripts/ci-cases.json"], EVERY),
         (["crates/fyrr/tests/dense_path.rs"], EVERY),
         # A helper that more than one module uses lives in the harness.
         (["crates/fyrr/tests/dense_path/harness/hosts.rs"], EVERY),
@@ -293,6 +294,7 @@ loader.exec_module(rows)
         "unmapped-tests",
         "connector-tests",
         "setup-forge",
+        "ci-cases",
         "harness",
         "harness-module",
         "core-mcp",
