@@ -209,6 +209,9 @@ def _clang(rows, sources, path, declarations, bases):
     lines = sources[path].splitlines(keepends=True)
     offsets = [0]
     for line in lines:
+        if path == "orders.cpp":
+            # Clang can extend a // comment over the next call even with trailing whitespace.
+            require(not line.rstrip().endswith(b"\\"))
         offsets.append(offsets[-1] + len(line))
     for row in rows:
         kind, name, usr, lang, cursor, loc, *rest = row.split(" | ")
