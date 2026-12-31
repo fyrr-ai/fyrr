@@ -207,11 +207,11 @@ def _cpp_checks(root, declarations, bases, occurrences):
 
 def _clang(rows, sources, path, declarations, bases):
     lines = sources[path].splitlines(keepends=True)
+    # C17 translates the ??/ trigraph to a backslash before joining lines.
+    continuations = (b"\\", b"??/") if path == "meter.c" else (b"\\",)
     offsets = [0]
     for line in lines:
-        if path == "orders.cpp":
-            # Clang can extend a // comment over the next call even with trailing whitespace.
-            require(not line.rstrip().endswith(b"\\"))
+        require(not line.rstrip().endswith(continuations))
         offsets.append(offsets[-1] + len(line))
     for row in rows:
         kind, name, usr, lang, cursor, loc, *rest = row.split(" | ")

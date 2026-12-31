@@ -124,6 +124,10 @@ module=$(mise exec go@1.27.3 -- go list -m)
 mise exec go@1.27.3 -- go run ../emit.go "$module" | diff - client.types
 ```
 
+In `meter.c` and `orders.cpp`, the loader rejects lines ending in a backslash,
+even with trailing whitespace. Clang can extend a `//` comment over the next
+call. In C17, `??/` also represents a backslash, so the same check applies.
+
 - In [C](fixtures/matrix/meter.c), the declaration in `meter.h` and the
   definition share a Clang unified symbol reference (USR). The direct call
   resolves to the definition. Taking its address is a reference. The call
@@ -144,8 +148,6 @@ mise exec go@1.27.3 -- go run ../emit.go "$module" | diff - client.types
   checks the signature of `run` and matches the four supported literals
   (`1`, `1.0`, `2` and `2.0`) to the Clang overloads. The function pointer
   cast is fixed to `void (*)(double)`.
-  The loader rejects lines ending in a backslash, even with trailing
-  whitespace. Clang can extend a `//` comment over the next call.
   If the argument changes from `1.0` to `1`, regenerate the excerpt before
   updating the hashes.
   Both virtual calls and the function pointer call keep unknown targets.
