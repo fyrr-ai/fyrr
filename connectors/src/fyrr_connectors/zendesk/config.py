@@ -1,4 +1,4 @@
-"""One public Help Center locale and sections, or specific support tickets."""
+"""One public Help Center locale and sections, or Support tickets."""
 
 from typing import Literal
 
@@ -49,6 +49,18 @@ class Scope(ConfigModel):
         min_items=1,
         max_items=64,
     )
+    tickets: list[Literal["*"]] | None = setting(
+        description='Set ["*"] to export all tickets with fixed readers',
+        default=None,
+        min_items=1,
+        max_items=1,
+    )
+    since_days: int | None = setting(
+        description="Days to look back on the initial ticket export",
+        default=None,
+        minimum=1,
+        maximum=365,
+    )
     ticket_ids: list[int] | None = setting(
         description="Unique Support ticket IDs instead of Help Center sections",
         default=None,
@@ -57,6 +69,15 @@ class Scope(ConfigModel):
     )
 
     def __post_init__(self):
+        if self.tickets is not None:
+            if any(
+                x is not None
+                for x in (self.ticket_ids, self.locale, self.sections, self.section_ids)
+            ):
+                raise ConfigError("scope.tickets", "cannot combine with ticket_ids or Help Center")
+            return
+        if self.since_days is not None:
+            raise ConfigError("scope.since_days", 'requires tickets = ["*"]')
         if self.sections is not None:
             if self.section_ids is not None or self.ticket_ids is not None:
                 raise ConfigError("scope.sections", "cannot combine with section_ids or ticket_ids")
@@ -70,7 +91,7 @@ class Scope(ConfigModel):
         else:
             if self.locale is None or self.section_ids is None:
                 raise ConfigError(
-                    "scope", "set locale with sections or section_ids, or set ticket_ids"
+                    "scope", "set locale with sections or section_ids, or set tickets or ticket_ids"
                 )
             name, ids = "section_ids", self.section_ids
         if len(set(ids)) != len(ids) or not all(0 < i < 1 << 63 for i in ids):

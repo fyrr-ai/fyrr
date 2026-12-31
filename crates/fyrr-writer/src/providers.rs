@@ -666,6 +666,13 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                 "not set: people who are linked through the directory find nothing in this source",
             ));
         }
+        if sync && source.provider == "zendesk" && source.scope.contains_key("tickets") {
+            issues.push(Issue::error(
+                at("scope.tickets"),
+                "requires permissions = \"fixed\"",
+            ));
+            continue;
+        }
         // The connectors that read as an anonymous visitor (`_delegated.py`).
         let public = match source.provider.as_str() {
             "web" | "rss" | "mediawiki" | "discourse" => true,
