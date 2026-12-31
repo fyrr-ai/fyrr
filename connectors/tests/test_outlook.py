@@ -692,6 +692,13 @@ def test_team_mailboxes(team, monkeypatch):
     assert not team.grants()[changed]
     assert list(team.sync()) == [changed]
     assert team.grants()[changed]
+    with monkeypatch.context() as patch:
+        patch.delitem(team.members[0], "userType")
+        assert {r for r, g in team.grants().items() if g} == {
+            r for r in rows if _user("a") not in r
+        }
+        assert team.listed() == rows.keys() and not team.sync()
+        assert all(owner != "a" for owner, _ in team.calls)
     team.members.pop(0)
     team.members[0]["accountEnabled"] = False
     kept = {r for r in rows if _user("c") in r}

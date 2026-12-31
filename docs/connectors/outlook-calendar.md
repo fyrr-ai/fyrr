@@ -71,6 +71,7 @@ Team calendars have been tested only against a local Microsoft Graph stand-in.
 These tests used synthetic accounts and events without a Microsoft 365 tenant.
 
 1. Add people directly to an Entra group. Copy its object ID into `group_id`.
+   Graph must report `accountEnabled = true` and `userType = "Member"`.
    fyrr skips guests, disabled users, nested groups, devices, contacts and service principals.
 2. [Register an app](README.md#microsoft-365-app-registration-needs-v030).
    Get admin consent for the application permissions
@@ -106,14 +107,21 @@ since_days = 90
 
 The rolling UTC window starts `since_days` days ago (1–365, default 90) and
 ends 365 days ahead. Graph needs an end time to expand recurring meetings.
-A permissions sync and commit hide an event when it leaves the window, becomes
-private or its owner leaves the group or is disabled. Content or reconcile
-and commit remove the copy after two reads miss it.
+To withdraw access when an owner leaves or is disabled, run
+`fyrr writer sync team-calendar --kind permissions` and then `fyrr writer commit`.
+This also hides events that become private or leave the window. Content or
+reconcile and commit remove the copy after two reads miss it.
+`fyrr writer sync team-calendar --kind content --dry-run` checks the import
+without changing any documents or rights.
 
 Two group lists must agree before any calendar is read. A failed group read
-preserves the published rights and documents. When one calendar cannot be read
-or an account's status is unknown, its copies stay indexed without readers.
-The other calendars continue syncing. Check [`fyrr writer status --sources`](../cli.md#status)
+preserves the published rights and documents. If Graph cannot confirm the
+account status or user type, or the calendar cannot be read, the permissions
+sync and commit hide that owner's copies without deleting them. Other calendars
+continue syncing. Once Graph confirms membership again, sync both permissions
+and members and commit to restore access.
+
+Check [`fyrr writer status --sources`](../cli.md#status)
 for `unread_parts` and `reconcile_unread_parts`. The `unreadable` count clears
 after the next complete read of that kind.
 

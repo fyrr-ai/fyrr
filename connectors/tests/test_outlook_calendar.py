@@ -472,7 +472,17 @@ def test_team_calendars(monkeypatch, request):
     assert [r["root_id"] for r in changes(reader)] == [b, departed]
     assert reader._unread_counts() == {"unreadable": 1}
     views.clear()
-    for key, value in (("accountEnabled", None), ("userType", "unknown")):
+    with monkeypatch.context() as patch:
+        complete = members[0].copy()
+        patch.delitem(members[0], "userType")
+        calls.clear()
+        assert grants() == {a: (), b: br, departed: ()} and listing() == {a, b}
+        assert [r["root_id"] for r in changes()] == [departed]
+        assert f"/v1.0/users/{alice}/calendar/calendarView" not in calls
+        groups = iter([[complete, *members[1:]], members])
+        with pytest.raises(ValueError, match="outlook_group_changed"):
+            grants()
+    for key, value in (("accountEnabled", None), ("userType", None), ("userType", "unknown")):
         with monkeypatch.context() as patch:
             patch.setitem(members[0], key, value)
             assert grants() == {a: (), b: br, departed: ()} and listing() == {a, b}

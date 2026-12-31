@@ -64,9 +64,10 @@ def _members(api, group: str) -> dict[str, str]:
         ):
             raise invalid
         upn = member.get("userPrincipalName")
+        user_type = member.get("userType")
         if (
             member.get("accountEnabled") is False
-            or member.get("userType", "Member") == "Guest"
+            or user_type == "Guest"
             or (isinstance(upn, str) and "#ext#" in upn.lower())
         ):
             continue
@@ -75,7 +76,7 @@ def _members(api, group: str) -> dict[str, str]:
             raise invalid
         # A limited directory response can contain just an ID. Withhold
         # access, but keep the copies until a complete read proves departure.
-        if member.get("accountEnabled") is None or member.get("userType", "Member") != "Member":
+        if member.get("accountEnabled") is None or user_type != "Member":
             accounts[uid.lower()] = ""
             continue
         email = member.get("mail") or upn
