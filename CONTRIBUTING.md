@@ -682,12 +682,20 @@ SDK wheel. The Mac build skips LTO to fit the hosted runner.
 Each Linux platform packages its full binary in a `fyrr` wheel for glibc 2.34
 or newer, including when you pass `--no-packages`. Each wheel takes its version
 from the workspace and pins `fyrr-connectors` to the version in
-`connectors/pyproject.toml`. To test before publication, use the combined
-release directory for `DIR` and the wheel for your platform for `WHEEL`.
-Run `uvx --find-links DIR --from WHEEL fyrr --version` online once to cache
+`connectors/pyproject.toml`.
+
+To test before publication, set `CLI_WHEEL` to the path of the `fyrr` wheel
+for your Linux architecture (x86_64 or aarch64) and `SDK_WHEEL` to the path
+of the `fyrr_connectors` wheel from the same combined release directory.
+Set `FOLDER` to a folder of test notes. Run the first command online to cache
 PyArrow and its package index metadata. A locked `uv sync` can cache the
-wheel without that metadata. Then use the same Python and uv cache for
-`uvx --offline --find-links DIR --from WHEEL fyrr mcp FOLDER`.
+wheel without that metadata. Use the same Python interpreter and uv cache
+for both commands.
+
+```sh
+uvx --from "$CLI_WHEEL" --with "$SDK_WHEEL" fyrr --version
+uvx --offline --from "$CLI_WHEEL" --with "$SDK_WHEEL" fyrr mcp "$FOLDER"
+```
 
 The x86_64 job also builds the Python client and SDK (source archives and
 wheels) and the TypeScript client (npm tarball). For a local build, use
