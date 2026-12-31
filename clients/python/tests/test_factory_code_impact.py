@@ -240,6 +240,27 @@ def test_impact(
         ):
             job = replace(job, indexes=missing)
             assert select(client) == dict(measured, gaps=["incomplete_index", "unknown_coverage"])
+
+        # An unreadable root gives the same answer with or without its index.
+        limited = dict(measured, gaps=["access_limited", "unknown_coverage"])
+        writer.write(namespace, {"patches": [{"id": "shop.rs", "readers": ["usr:bob"]}]})
+        job = replace(job, indexes=app_job.indexes)
+        assert select(client) == limited
+        assert select(bob) == both
+        job = replace(job, indexes=indexes)
+        revoked = select(client)
+        writer.write(namespace, {"deletes": ["shop.rs"]})
+        deleted = select(bob)
+        assert (revoked, deleted) == (limited, limited)
+        writer.write(
+            namespace,
+            {
+                "upserts": [
+                    {"id": "shop.rs", "text": files["shop.rs"], "readers": ["usr:ann", "usr:bob"]}
+                ]
+            },
+        )
+
         job = replace(app_job, change={fixture.HELPER[:2]})
         partial = select(client)
         assert list(partial["tests"]) == [ci.MODULE]

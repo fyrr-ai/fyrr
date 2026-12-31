@@ -108,6 +108,9 @@ def _select(client: Client, job: ApprovedChange, budget_bytes: int) -> bytes:
     )
     tests: dict[str, list[dict[str, object]]] = {}
     gaps = report["gaps"]
+    # A missing root may also be absent from every index inspected by impact.
+    if records.keys() != job.files.keys():
+        gaps.append("access_limited")
     # Preserve coverage per changed definition, even when two paths select one suite.
     truncated = [*gaps, "truncated"]
     findings = report["post_edit"]["tests"]
