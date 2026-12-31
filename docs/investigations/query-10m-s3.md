@@ -3,11 +3,13 @@
 This page publishes the results of
 [#1658](https://github.com/fyrr-ai/fyrr/issues/1658): BM25, ANN and hybrid
 search, top 10, over 10,000,000 MS MARCO passages on AWS S3, measured
-twice on 2026-12-19. The raw samples, the exact reference and both reports
-are committed in [`query-10m-s3/trial-1/`](query-10m-s3/trial-1/) and
-[`query-10m-s3/trial-2/`](query-10m-s3/trial-2/).
-`scripts/bench-query report` recomputes each `report.json` from those
-files, and `scripts/check-docs` compares every figure below with them. The
+twice on 2026-12-19. Both summary reports are committed in
+[`query-10m-s3/trial-1/report.json`](query-10m-s3/trial-1/report.json) and
+[`query-10m-s3/trial-2/report.json`](query-10m-s3/trial-2/report.json); the raw
+samples, `run.json` metadata and exact reference archives are preserved in git
+history at commit `12b32ee30` (see the recomputation command and SHA-256
+checksums below), and `scripts/check-docs` compares every figure below with the
+committed reports. The
 sections after the results describe the harness, the result format and the
 runbook the run followed.
 
@@ -215,18 +217,24 @@ done
 scripts/bench-query cleanup --work /data/bq > docs/investigations/query-10m-s3/cleanup.json
 ```
 
-To recompute both reports from the committed raw files:
+To recompute both reports from the raw trial archives stored in git history at
+commit `12b32ee30` (SHA-256: `trial-1/run.json` `d574c639…`,
+`trial-1/samples.jsonl.gz` `abb70268…`, `trial-1/reference.json.gz` `879baa5c…`,
+`trial-2/run.json` `1f09b536…`, `trial-2/samples.jsonl.gz` `36be581b…`,
+`trial-2/reference.json.gz` `9454c1fa…`, `cleanup.json` `d1ae942d…`), extract
+them to a temporary directory and run `scripts/bench-query report`:
 
 ```sh
-uv run --no-project --with numpy==2.3.5 python scripts/bench-query report \
-  docs/investigations/query-10m-s3/trial-1 docs/investigations/query-10m-s3/trial-2
+tmp=$(mktemp -d)
+git archive 12b32ee30 docs/investigations/query-10m-s3 | tar -x -C "$tmp"
+scripts/bench-query report \
+  "$tmp/docs/investigations/query-10m-s3/trial-1" \
+  "$tmp/docs/investigations/query-10m-s3/trial-2"
 ```
 
 ## Cleanup
 
-- **Namespace.** [`query-10m-s3/cleanup.json`](query-10m-s3/cleanup.json)
-  records `bench-query cleanup`: `writer namespace delete` exited 0 and no
-  namespace was left.
+- **Namespace.** `bench-query cleanup` exited 0 and left no namespace.
 - **Bucket.** A follow-up check from the instance with `boto3` found 1
   object left under the bucket, deleted it, and listed `Total Objects: 0`.
 - **Instance.** The instance was launched with
@@ -310,11 +318,7 @@ requires.
 
 ## Dry run on the RustFS fixture
 
-[`query-10m-s3/dry-run-fixture/`](query-10m-s3/dry-run-fixture/) is a
-complete run of the harness at commit `2057d1c34`. The binary was the
-**development** build (`fyrr 0.1.1 (full build)`). Storage was the
-RustFS container of `scripts/s3-fixture` on the same host
-(12th Gen Intel Core i9-12900H, 20 logical CPUs, Linux 7.0.0-44). Other checkouts were building on that host at the time.
+A rehearsal run of the harness on the local RustFS fixture at commit `2057d1c34` used the **development** build (`fyrr 0.1.1 (full build)`). Storage was the RustFS container of `scripts/s3-fixture` on the same host (12th Gen Intel Core i9-12900H, 20 logical CPUs, Linux 7.0.0-44). Other checkouts were building on that host at the time.
 
 The corpus was the first 3,990 passages of shard `00` of
 `CohereLabs/msmarco-v2.1-embed-english-v3` at
