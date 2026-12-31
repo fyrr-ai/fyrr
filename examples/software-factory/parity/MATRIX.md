@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 738 | 0 | 2,353 | 357 | 2 |
-| With held-out files | 747 | 0 | 2,344 | 357 | 2 |
+| Offline | 742 | 0 | 2,349 | 357 | 2 |
+| With held-out files | 751 | 0 | 2,340 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -161,9 +161,7 @@ three windows have no structural labels. Null means unmeasured.
   the receiver and the selected method value in `methods()`. Both require
   `svc.run(order)` to remain uncertain despite its static `Service.run`
   symbol. These rows cover single inheritance in this fixture.
-  SCIP fixtures also cover module and parameter references. In JavaScript
-  and JSX, `scip-typescript` 0.6.2 resolves the import and call of `send` to
-  `retry` in `generated.ts`. The callback `f()` stays uncertain. Both readers
+  SCIP fixtures also cover module and parameter references. Both readers
   return the source bytes used for scoring. The resolved rows include all exact edges,
   even at unexpected sites. Check the project, target file, byte spans and
   kind, including the renamed import in both Rust builds. Every unconfirmed
@@ -192,6 +190,20 @@ three windows have no structural labels. Null means unmeasured.
   | `a.js` | `worker.js` | 1/2 | 1 | 2/2 | 2/2 |
   | `a.jsx` | `panel.jsx` | 1/2 | 1 | 2/2 | 2/2 |
 
+- The `import` rows check two [scip-typescript 0.6.2 builds](../code_scip/README.md)
+  of the same eight files. In each build, check both names in the
+  [re-export](../code_scip/fixtures/matrix/public.ts), the local import,
+  caller, UTF-8 byte ranges, edge kind and full target symbol. TypeScript
+  uses `send as rerun` and also takes `rerun` as a value. TSX, JavaScript
+  and JSX import `send` directly. Only `public.ts` changes. Each reader
+  reopens all eight files at the new pin (1,134 bytes, eight access checks
+  and eight file fetches). Seven references move from `generated.ts` to
+  `rebound.js`. All five direct calls lose confirmation because the new
+  module reassigns `retry`. Each call token must still have the new static
+  symbol. Callbacks and the two TypeScript method calls stay uncertain.
+  The scores count edges across both builds, including uncertain calls
+  and the shared re-export in each row. TypeScript checks 18 edges and
+  each other dialect checks 10. Only these named fixtures earn credit.
 - For `callers` and `callees`, walk every definition in both directions,
   including those with no expected calls. Compare the caller, call token
   and target by file and UTF-8 byte range for each direct result. Report

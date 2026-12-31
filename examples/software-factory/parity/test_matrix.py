@@ -103,6 +103,10 @@ def test_reader(rows):
         assert rows[f"fyrr/a.rs/{capability}"]["status"] == "passed"
         for arm in ("native", "Loom"):
             assert rows[f"{arm}/a.rs/{capability}"]["status"] == "untested"
+    for path in ("a.ts", "a.tsx", "a.js", "a.jsx"):
+        assert rows[f"fyrr/{path}/import"]["status"] == "passed", path
+        for arm in ("native", "Loom"):
+            assert rows[f"{arm}/{path}/import"]["status"] == "untested"
     for key in (
         "fyrr/a.go/embed",
         "fyrr/a.go/implement",
@@ -429,6 +433,60 @@ def test_release_controls(rows, monkeypatch, tmp_path):
             else:
                 assert changed[key] == rows[key]
         assert changed["fyrr/a.rs/resolved"] == rows["fyrr/a.rs/resolved"]
+
+    def damage_import(view, indexes, heads, allowed, **kwargs):
+        view_init(view, indexes, heads, allowed, **kwargs)
+        project = matrix.PROJECT
+        if project not in heads or heads[project].revision != revision:
+            return
+        edge = next(e for e in view.edges if e.use == (project, path, span))
+        if fault == "duplicate":
+            view.edges.append(edge)
+        elif fault == "missing":
+            view.edges.remove(edge)
+        elif fault == "identity":
+            view.definitions[edge.target] = replace(view.definitions[edge.target], symbol="wrong")
+        elif fault == "occurrence":
+            _, occurrences = indexes[project].documents[path]
+            occurrences.remove(next(o for o in occurrences if o.span == span))
+        else:
+            view.edges.remove(edge)
+            if fault == "span":
+                edge = replace(edge, use=(project, path, (18, 23)))
+            if fault == "stale":
+                edge = replace(edge, target=(project, *matrix.BINDING))
+            if fault == "caller":
+                edge = replace(edge, caller=None)
+            if fault == "call":
+                edge = replace(
+                    edge, kind="confirmed_call", target=(project, "rebound.js", (16, 21))
+                )
+            view.edges.append(edge)
+
+    monkeypatch.setattr(matrix.graph.View, "__init__", damage_import)
+    imports = {"app.ts": "a.ts", "form.tsx": "a.tsx", "worker.js": "a.js", "panel.jsx": "a.jsx"}
+    for revision, path, span, fault in (
+        ("ts", "app.ts", (17, 22), "span"),
+        ("ts", "form.tsx", (9, 13), "missing"),
+        ("ts", "worker.js", (59, 63), "caller"),
+        ("ts", "panel.jsx", (9, 13), "duplicate"),
+        ("ts-rebound", "app.ts", (416, 421), "stale"),
+        ("ts-rebound", "form.tsx", (71, 75), "call"),
+        ("ts-rebound", "worker.js", (9, 13), "stale"),
+        ("ts-rebound", "worker.js", (59, 63), "occurrence"),
+        ("ts-rebound", "panel.jsx", (73, 74), "call"),
+        ("ts", "public.ts", (18, 22), "missing"),
+        ("ts-rebound", "public.ts", (9, 14), "identity"),
+    ):
+        changed = rows | matrix.task_rows()
+        matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+        for source, dialect in imports.items():
+            key = f"fyrr/{dialect}/import"
+            if path in (source, "public.ts"):
+                assert changed[key]["status"] == "failed", (key, revision, span, fault)
+                assert matrix.release(clean | {key: changed[key]}) == "blocked"
+            else:
+                assert changed[key] == rows[key]
 
     denied = matrix.check(2223, "Access denied", [1], [1], available=False)
     assert denied["status"] == "unavailable"
