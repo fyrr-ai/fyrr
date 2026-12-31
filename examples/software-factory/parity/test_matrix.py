@@ -29,6 +29,7 @@ def rows():
         grammar = expected.get(file["language"], file["language"].lower())
         assert file["grammar"] == ("ipynb" if path == "a.ipynb" else grammar)
     for path, file in report["files"].items():
+        assert file["freshness"] == ("passed" if file.get("extraction") else None), path
         if file.get("extraction") and path not in parsed:
             assert (file["extraction"], file["reason"]) == ("text_fallback", "unsupported_grammar")
     versions = [run["binary"] for run in report["readers"]]
@@ -69,9 +70,12 @@ def test_reader(rows):
         if row["language"] in {"C", "C++", "Scala", "Swift", "Ruby", "Lua", "Shell"}:
             added.add(path)
         assert rows[f"fyrr/{path}/discovery"]["status"] == "passed"
+        freshness = "passed" if source is not None else "untested"
+        assert rows[f"fyrr/{path}/freshness"]["status"] == freshness, path
+        for arm in ("native", "Loom"):
+            assert rows[f"{arm}/{path}/freshness"]["status"] == "untested"
         for capability, paths in (
             ("syntax", original | added),
-            ("freshness", original),
             ("resolved", resolved),
         ):
             assert (rows[f"fyrr/{path}/{capability}"]["status"] == "passed") == (path in paths)
@@ -310,7 +314,13 @@ def test_release_controls(rows, monkeypatch, tmp_path):
             assert changed[key]["status"] == "failed", (seed, fault)
             assert {k for k, ok in changed[key]["metrics"].items() if not ok} == {"exact", path}
             assert changed["fyrr/shared/" + good] == rows["fyrr/shared/" + good]
-            assert all(changed[f"fyrr/{k}/resolved"]["status"] == "passed" for k in matrix.CALLS)
+            for k in matrix.CALLS:
+                assert changed[f"fyrr/{k}/call"]["status"] == "passed"
+                resolved = f"fyrr/{k}/resolved"
+                if k in {"a.rb", "a.sh"}:
+                    assert resolved not in changed
+                else:
+                    assert changed[resolved]["status"] == "passed"
             assert matrix.release(clean | {key: changed[key]}) == "blocked"
 
     data = "// π\r\nfn Needle() {}".encode()
@@ -375,6 +385,7 @@ def test_release_controls(rows, monkeypatch, tmp_path):
 def test_replay_faults(monkeypatch, fault):
     source = matrix.publication.Source
     search = source.search
+    fetch = source.fetch
     publish = source.publish
     initialize = source.__init__
     lookup_hints = matrix.recall.Recall.lookup
@@ -382,6 +393,26 @@ def test_replay_faults(monkeypatch, fault):
     def ignore_namespace(repo, user, code, version, query):
         version = replace(version, namespace=repo.status()[0].namespace)
         return search(repo, user, code, version, query)
+
+    def wrong_move(repo, user, code, version, path):
+        if repo.directory.name == "upstream" and repo.status()[0].event == 2:
+            if path == "a.proto":
+                version = repo.status()[0]
+            if path == "a.md" and version.event == 2:
+                path = "č/a.md"
+            if path == "č/a.json" and version.event == 2:
+                return code.fetch(
+                    version.namespace,
+                    dict(source_id="_api", root_id="file:" + path, consistency="strong"),
+                )
+        page = fetch(repo, user, code, version, path)
+        if path == "č/a.unknown":
+            page["documents"][0]["records"][0]["text"] = "Needle"
+        if path == "č/a.go":
+            page["documents"].clear()
+        if path == "č/a.txt":
+            page["metadata"]["stale_version"] = True
+        return page
 
     def accept_subset(repo, writer, event, revision, expected, files, **kwargs):
         if expected and files.keys() < expected.keys():
@@ -412,6 +443,7 @@ def test_replay_faults(monkeypatch, fault):
         checks = (("index_status", "unrendered"),)
     elif fault == "search-refetch-restart":
         monkeypatch.setattr(source, "__init__", forget_write)
+        monkeypatch.setattr(source, "fetch", wrong_move)
         monkeypatch.setattr(source, "search", ignore_namespace)
         monkeypatch.setattr(matrix.recall.Recall, "lookup", refetch)
         checks = (("repo.add", "isolated"), ("follow-up", "once"), ("reindex", "reopened"))
@@ -420,6 +452,15 @@ def test_replay_faults(monkeypatch, fault):
 
     report = matrix.run(Path(os.environ["FYRR_BINARY"]))
     clean = {key: {"status": "passed"} for key in report["rows"]}
+    if fault == "search-refetch-restart":
+        for path in ("a.unknown", "a.go", "a.proto", "a.md", "a.json", "a.txt"):
+            key = f"fyrr/{path}/freshness"
+            assert report["rows"][key]["status"] == "failed", path
+            assert report["files"][path]["freshness"] == "failed"
+            assert matrix.release(clean | {key: report["rows"][key]}) == "blocked"
+        assert report["rows"]["fyrr/a.rs/freshness"]["status"] == "passed"
+    if fault == "combined":
+        assert report["rows"]["fyrr/a.rs/freshness"]["status"] == "failed"
     for name, metric in checks:
         key = "fyrr/shared/" + name
         row = report["rows"][key]
