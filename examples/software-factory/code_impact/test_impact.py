@@ -10,6 +10,7 @@ from code_scip.graph import Index, Project, Site, Stamp, Syntax
 from code_scip.wire import Occurrence, decode
 
 from . import File, Link, Record, Report, RevisionRange, Symbol, impact
+from .diagram import diagram
 
 CHAIN = Path(__file__).parents[1] / "code_scip/fixtures/chain"
 STAMP = Stamp("rev", "debug", "lock")
@@ -142,6 +143,35 @@ def test_change() -> None:
     assert build.run(TEST)["pre_edit"] == []
     assert build.run(Symbol(BRIDGE, "rust-analyzer cargo bridge . forward()."))["pre_edit"] == []
     assert not hidden["post_edit"]["tests"]
+
+    # The only visible caller imports or takes the function value before calling it.
+    shop = ("shop", "main")
+    for body in ("use service::retry; retry();", "let f = service::retry; service::retry();"):
+        build = Build()
+        build.denied.add(BRIDGE)
+        data = f"fn shop() {{ {body} }}".encode()
+        build.records[shop, "shop.rs"] = build.records[shop, "shop.rs"]._replace(data=data)
+        first, call = data.index(b"retry"), data.rindex(b"retry")
+        use, invoked = (first, first + 5), (call, call + 5)
+        build.indexes[shop].syntax["shop.rs"] = Syntax({}, {invoked: True})
+        build.indexes[shop].documents["shop.rs"] = (
+            "rust",
+            [
+                Occurrence((3, 7), "shop", True, (0, len(data)), True),
+                Occurrence(use, SYMBOL, False, None, False),
+                Occurrence(invoked, SYMBOL, False, None, False),
+            ],
+        )
+        if body.startswith("use"):
+            build.imports.add((shop, "shop.rs", use))
+        for direct in (True, False):
+            request = Symbol(SERVICE, SYMBOL) if direct else {HELPER[:2]}
+            for limit in (10, 1):
+                result = build.run(request, fanout=limit)
+                tree = diagram(result, direct=direct)
+                assert tree.text.count("confirmed_call") == 1
+                assert fields(tree.evidence[1])[-1] == call
+                assert ("fanout_limit" in result["gaps"]) == (limit == 1)
 
 
 def test_reports() -> None:
