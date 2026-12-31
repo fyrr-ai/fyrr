@@ -99,6 +99,10 @@ def test_reader(rows):
         references = 8 if key == "a.go" else 1
         assert metrics["precision"] == metrics["recall"] == [confirmed + references] * 2
         assert metrics["incorrect_exact_edges"] == 0
+    for capability in ("use", "impl"):
+        assert rows[f"fyrr/a.rs/{capability}"]["status"] == "passed"
+        for arm in ("native", "Loom"):
+            assert rows[f"{arm}/a.rs/{capability}"]["status"] == "untested"
     for key in (
         "fyrr/a.go/embed",
         "fyrr/a.go/implement",
@@ -377,6 +381,55 @@ def test_release_controls(rows, monkeypatch, tmp_path):
             assert changed[key]["metrics"]["incorrect_exact_edges"] == 1
             expected = [11, 12] if fault == "decoy" else [12, 13]
             assert changed[key]["metrics"]["precision"] == expected
+
+    monkeypatch.setattr(matrix.graph, "load", load)
+    view_init = matrix.graph.View.__init__
+
+    def damage_dispatch(view, indexes, heads, allowed, **kwargs):
+        project = matrix.PROJECT
+        if project not in indexes or "worker.rs" not in indexes[project].documents:
+            return view_init(view, indexes, heads, allowed, **kwargs)
+        if fault == "stale":
+            heads = {project: replace(heads[project], dependencies="other")}
+        if fault == "hidden":
+            return view_init(view, indexes, heads, lambda _, path: path != "worker.rs", **kwargs)
+        view_init(view, indexes, heads, allowed, **kwargs)
+        for i, edge in enumerate(view.edges):
+            if fault == "alias" and edge.use[2] == (38, 43):
+                view.edges[i] = replace(edge, target=(project, "worker.rs", (112, 117)))
+            if fault == "span" and edge.use[2] == (160, 165):
+                view.edges[i] = replace(edge, use=(project, "lib.rs", (159, 164)))
+            if fault == "receiver" and edge.use[2] == (166, 172):
+                view.edges[i] = replace(edge, target=(project, "worker.rs", (72, 78)))
+            if fault == "dynamic" and edge.use[2] == (180, 185):
+                view.edges[i] = replace(
+                    edge, kind="confirmed_call", target=(project, "worker.rs", (44, 49))
+                )
+        if fault == "symbol":
+            backup = project, "worker.rs", (182, 187)
+            view.definitions[backup] = replace(view.definitions[backup], symbol="wrong")
+
+    monkeypatch.setattr(matrix.graph.View, "__init__", damage_dispatch)
+    for fault, failures in (
+        ("alias", {"use"}),
+        ("span", {"use"}),
+        ("receiver", {"impl"}),
+        ("symbol", {"impl"}),
+        ("dynamic", {"use", "impl"}),
+        ("stale", {"use", "impl"}),
+        ("hidden", {"use", "impl"}),
+    ):
+        changed = matrix.task_rows()
+        matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+        for capability in ("use", "impl"):
+            key = f"fyrr/a.rs/{capability}"
+            if capability in failures:
+                assert changed[key]["status"] == "failed", (fault, key)
+                assert matrix.release(clean | {key: changed[key]}) == "blocked"
+            else:
+                assert changed[key] == rows[key]
+        assert changed["fyrr/a.rs/resolved"] == rows["fyrr/a.rs/resolved"]
+
     denied = matrix.check(2223, "Access denied", [1], [1], available=False)
     assert denied["status"] == "unavailable"
     assert matrix.release(clean | {"Engram/Codex/startup": denied}) == "open"
