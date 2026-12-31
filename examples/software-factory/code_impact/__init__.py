@@ -87,8 +87,11 @@ def impact(
     gaps: set[str] = set()
     if len(view.coverage) < sum(len(i.syntax) for i in indexes.values()):
         gaps.add("access_limited")
-    if any(c.compiler != "matched" for c in view.coverage.values()):
-        gaps.add("incomplete_index")
+    # Some callers retain records outside the current reader's grants.
+    if any(allowed(*file) for file in records.keys() - view.coverage.keys()) or any(
+        c.compiler != "matched" or c.syntax_coverage is None for c in view.coverage.values()
+    ):
+        gaps.update(("incomplete_index", "unknown_coverage"))
     if isinstance(change, RevisionRange):
         if not diff or not any(
             p == change.project and c.revision == change.head and c.source_matches

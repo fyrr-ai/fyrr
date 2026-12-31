@@ -2,15 +2,20 @@
 
 > **In short**
 >
-> - **Reads** posts and replies in one channel or all standard channels of a team (needs v0.3.0).
+> - **Reads** posts and replies in one channel, one team or the standard channels
+>   of selected public teams (needs v0.3.0).
 > - **Leaves out** chats, system messages, files, images and reactions.
 > - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
 > - **Rights with `sync`** come from
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
-> - **Tested** against a simulation only. We have not checked a real tenant.
+> - **Tested** with HTTP simulations, including multi-team discovery. We have
+>   not tested against a live Microsoft 365 tenant.
 >   [Start with test data](README.md#all-connectors).
 
 ## Setup
+
+For several teams, follow [Read public teams](#read-public-teams-needs-v030).
+For one team or channel, follow these steps.
 
 1. Get a Microsoft Graph token. Put it into `FYRR_TEAMS_TOKEN` in the writer's environment.
    There are two ways:
@@ -56,13 +61,77 @@ To [list channels](https://learn.microsoft.com/en-us/graph/api/channel-list),
 an app needs `ChannelSettings.Read.Group` alongside `ChannelMessage.Read.Group`.
 An account needs `Channel.ReadBasic.All` alongside `ChannelMessage.Read.All`.
 
+### Read public teams (needs v0.3.0)
+
+**Everyone in `readers` can search all messages in the standard channels of
+every selected public team.** This includes newly created teams and channels.
+fyrr does not check whether a reader belongs to the team.
+
+[Register a Microsoft 365 app](README.md#microsoft-365-app-registration-needs-v030)
+and get tenant admin consent for these Graph application permissions.
+
+| Permission | What fyrr reads |
+| --- | --- |
+| `Team.ReadBasic.All` | [Teams](https://learn.microsoft.com/en-us/graph/api/teams-list?view=graph-rest-1.0), including display names and visibility |
+| `Channel.ReadBasic.All` | [Channel IDs and membership types](https://learn.microsoft.com/en-us/graph/api/channel-list) |
+| `ChannelMessage.Read.All` | [Posts and replies](https://learn.microsoft.com/en-us/graph/api/channel-list-messages) |
+
+```toml
+[[sources]]
+id = "teams-public"
+type = "teams"
+permissions = "fixed"
+readers = ["grp:staff"]
+
+[sources.intervals]
+content = "1d"
+
+[sources.settings.app]
+tenant_id = "11111111-1111-4111-8111-111111111111"
+client_id = "22222222-2222-4222-8222-222222222222"
+client_secret = { env = "FYRR_GRAPH_SECRET" }
+
+[sources.scope]
+teams = ["*"]
+exclude = ["Social*"]
+```
+
+Use `teams` with `fixed` only. Omit `team_id` and `channel_id`. To narrow the
+selection, use `teams = ["Engineering*", "Operations"]`. Both `teams` and
+`exclude` match display names case-sensitively. Only `*` is a wildcard and
+matches zero or more characters. Brackets and `?` are literal, so
+`[Legal] Cases` matches only that name. If any entry matches no team, the
+run fails before reading channels. `exclude` always wins.
+
+Every scan lists the teams again. Even an exact name requires Graph to report
+`visibility` as `public` (ignoring case). Teams with private, hidden, missing or
+unknown visibility stay out. Use a separate `team_id` source with its own
+`readers` for a private team. Only channels marked `standard` are read.
+
+A new public team or standard channel appears after the next content sync and
+commit. When a team becomes private or leaves the selection, its indexed
+threads remain searchable until two complete scans omit them and the writer
+commits. A failed or incomplete team list cannot confirm a deletion.
+
+If one team or channel returns `403`, `404` or repeated `500` responses, its
+indexed threads stay searchable while the others keep syncing. The same
+applies if a channel that had posts returns an empty list, or if Graph lists
+no channels for a team or omits every channel's `membershipType`. Check the
+unread counts in the content results of `writer sync`. To see them for the
+last completed content read, run [`writer status --sources`](../cli.md#status).
+The `--sources` flag makes extra storage requests.
+
 ### How often to check for changes
 
 [Microsoft's Teams API polling rule](https://learn.microsoft.com/en-us/graph/api/resources/teams-api-overview#polling-requirements)
 says, “If your app polls to see whether a resource has changed, you can only do that once per day.”
 
-The example changes the default content interval from `15m` to `1d`. The daily
-`reconcile` run also reads channel messages.
+Set `content = "1d"` instead of the default `15m`. With fixed readers, this
+still reads each channel **three times a day** in steady state. The content
+run reads it once and the default daily `reconcile` reads it twice. A content
+run that checks a deletion reads it a second time, bringing the total to four.
+The daily setting alone does not meet the one-poll rule. Check the polling
+requirements before scheduling the source.
 
 With `permissions = "sync"`, both `intervals.permissions` and `intervals.members`
 schedule [additional reads](access.md#what-a-run-costs) of messages and channel membership.
@@ -127,7 +196,14 @@ private. Its indexed threads are removed like those of a deleted channel.
 
 In v0.3.0 [one request](https://learn.microsoft.com/en-us/graph/api/channel-list-messages)
 reads up to 50 posts with replies. Long threads can take additional requests.
-One scan can make 10,000 requests across all channels.
+For example, with 10 teams, 5 standard channels per team and 100 posts per
+channel, one scan takes **111 Graph requests** by calculation. That assumes
+one team list page, 10 channel list pages and 50 × 2 message pages, with all
+replies included and no retries. Three scans take 333 requests.
+
+One scan can make 10,000 requests and read 100,000 threads across all teams.
+If you hit `request_limit` or `document_limit`, split the source into
+non-overlapping sets of team names or use separate sources per channel.
 
 ## Synchronized access
 

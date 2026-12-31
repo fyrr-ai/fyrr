@@ -204,7 +204,7 @@ pick up changes and deletions.
 | Loopio | `jsonl` | Fixed only | Export Library questions and answers. |
 | LumApps | `jsonl` | Fixed only | Export published intranet content. |
 | MediaWiki | [`mediawiki`](connectors/mediawiki.md) | Public | List public pages. Links and categories are not followed. |
-| Microsoft Teams | [`teams`](connectors/teams.md) | Profiles for one channel | All standard channels of a team need `fixed`. Chats and files stay out. |
+| Microsoft Teams | [`teams`](connectors/teams.md) | Profiles for one channel | Use `fixed` for standard channels of one team or selected public teams. Chats and files stay out. |
 | Notion | [`notion`](connectors/notion.md) | Profiles | Select root pages. Nested pages and database rows come along. |
 | OCI Object Storage | [`s3`](connectors/s3.md#compatible-services) | Profiles | Use Oracle's [S3 compatibility API](https://docs.oracle.com/en-us/iaas/Content/Object/Tasks/s3compatibleapi.htm) with a customer secret key and path-style addresses. |
 | OneDrive | [`onedrive`](connectors/onedrive.md) | Profiles | Choose one folder and turn on subfolders if needed. |
