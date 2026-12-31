@@ -47,12 +47,66 @@ class CppOverride(Occurrence):
     base: Span
 
 
+@dataclass(frozen=True)
+class CppInheritance(Occurrence):
+    base: Span
+    mention: Span
+
+
 def _clang_position(node):
     line, column = node.start_point
     return f"{line + 1}:{column + 1}"
 
 
-def _cpp_override(root, methods, occurrences):
+def _cpp_declaration(node, usr, container, declarations, occurrences):
+    require(node.byte_range in occurrences and usr in declarations)
+    occurrence = occurrences[node.byte_range]
+    require(occurrence.definition and occurrence.symbol == usr)
+    lang, cursor, location, rest = declarations.pop(usr)
+    require(location == "loc: " + _clang_position(node))
+    require(
+        rest
+        == [
+            "semantic-container: " + container,
+            "lexical-container: " + container,
+            "isRedecl: 0",
+            "isDef: 1",
+            "isContainer: 1",
+            "isImplicit: 0",
+        ]
+    )
+    return occurrence, lang, cursor
+
+
+def _cpp_inheritance(service, child, bases, occurrences):
+    # The two compiler records must describe the same base token and its owner.
+    base, _ = service.named_children
+    derived, clause, _ = child.named_children
+    require(clause.type == "base_class_clause" and clause.text == b": Service")
+    (mention,) = clause.named_children
+    require(mention.type == "type_identifier" and mention.text == base.text)
+    target = occurrences[base.byte_range]
+    source = occurrences[derived.byte_range]
+    decl = f"Service:{_clang_position(base)}"
+    loc = _clang_position(mention)
+    entity = f"kind: struct | name: Service | USR: {target.symbol} | lang: C++"
+    specifier, reference = bases
+    require(
+        specifier == f"     <base>: {entity} | cursor: C++ base class specifier={decl} "
+        f"[access=public isVirtual=false] | loc: {loc}"
+    )
+    require(
+        reference
+        == f"[indexEntityReference]: {entity} | cursor: TypeRef=struct {decl} | loc: {loc} "
+        f"| <parent>:: kind: struct | name: Child | USR: {source.symbol} | lang: C++ "
+        f"| container: [Child:{_clang_position(derived)}] | refkind: direct | role: ref"
+    )
+    occurrences[source.span] = CppInheritance(
+        source.span, source.symbol, True, source.enclosing, False, target.span, mention.byte_range
+    )
+
+
+def _cpp_checks(root, declarations, bases, occurrences):
     # Only the three structs and inline overloads in orders.cpp are supported.
     service, child, client, alias, run = root.named_children
     require(alias.text == b"using Alias = Client;" and run.type == "function_definition")
@@ -67,34 +121,31 @@ def _cpp_override(root, methods, occurrences):
         ident = owner.child_by_field_name("name")
         body = owner.child_by_field_name("body")
         require(ident and ident.text == name.encode() and body)
-        bases = [n.text for n in owner.named_children if n.type == "base_class_clause"]
-        require(bases == ([b": Service"] if owner == child else []))
-        container = f"[{name}:{_clang_position(ident)}]"
+        # No additional specifiers such as final on the base class.
+        require(owner.named_child_count == (3 if owner == child else 2))
+        position = _clang_position(ident)
+        if owner != client:
+            _, lang, cursor = _cpp_declaration(
+                ident, "c:@S@" + name, "[TU]", declarations, occurrences
+            )
+            require(
+                lang == "lang: C++"
+                and cursor == f"cursor: StructDecl={name}:{position} (Definition)"
+            )
+        container = f"[{name}:{position}]"
         for method, (param, code) in zip(body.named_children, signatures, strict=True):
             require(method.text == declaration.format(param).encode())
             decl = method.child_by_field_name("declarator")
             require(decl and decl.type == "function_declarator")
             token = decl.child_by_field_name("declarator")
-            require(token and token.byte_range in occurrences)
-            occurrence = occurrences[token.byte_range]
+            require(token)
             static = owner == client
             usr = f"c:@S@{name}@F@retry#{code}#" + ("S" if static else "")
-            require(occurrence.definition and occurrence.symbol == usr)
-            require(occurrence.function == static and usr in methods)
-            loc = _clang_position(token)
-            lang, cursor, location, rest = methods.pop(usr)
-            require(location == "loc: " + loc)
-            require(
-                rest
-                == [
-                    "semantic-container: " + container,
-                    "lexical-container: " + container,
-                    "isRedecl: 0",
-                    "isDef: 1",
-                    "isContainer: 1",
-                    "isImplicit: 0",
-                ]
+            occurrence, lang, cursor = _cpp_declaration(
+                token, usr, container, declarations, occurrences
             )
+            require(occurrence.function == static)
+            loc = _clang_position(token)
             modifier = "static" if static else "virtual"
             signature, marker, base = cursor.partition(" [Overrides @")
             require(signature == f"cursor: CXXMethod=retry:{loc} (Definition) ({modifier})")
@@ -109,10 +160,11 @@ def _cpp_override(root, methods, occurrences):
             occurrences[token.byte_range] = CppOverride(
                 token.byte_range, usr, True, method.byte_range, False, target.span
             )
-    require(not methods)
+    require(not declarations)
+    _cpp_inheritance(service, child, bases, occurrences)
 
 
-def _clang(rows, sources, path, methods):
+def _clang(rows, sources, path, declarations, bases):
     lines = sources[path].splitlines(keepends=True)
     offsets = [0]
     for line in lines:
@@ -120,9 +172,15 @@ def _clang(rows, sources, path, methods):
     for row in rows:
         kind, name, usr, lang, cursor, loc, *rest = row.split(" | ")
         event, category = kind.split(": kind: ")
+        if path == "orders.cpp" and category == "struct" and event != "[indexDeclaration]":
+            bases.append(row)
+            continue
         require(
             category == "function"
-            or (path == "orders.cpp" and category in {"c++-static-method", "c++-instance-method"})
+            or (
+                path == "orders.cpp"
+                and category in {"struct", "c++-static-method", "c++-instance-method"}
+            )
         )
         require(
             usr.startswith("USR: c:@") and name.startswith("name: ") and loc.startswith("loc: ")
@@ -130,7 +188,7 @@ def _clang(rows, sources, path, methods):
         token = name[6:].encode()
         symbol = usr[5:]
         if event == "[indexDeclaration]" and category != "function":
-            methods[symbol] = lang, cursor, loc, rest
+            declarations[symbol] = lang, cursor, loc, rest
         else:
             expected = "lang: C" if category == "function" else "lang: C++"
             require(lang == expected and "Overrides" not in row)
@@ -144,7 +202,7 @@ def _clang(rows, sources, path, methods):
         start = offsets[line - 1] + column - 1
         if event == "[indexDeclaration]":
             require("isDef: 1" in rest)
-            role = "def"
+            role = "type" if category == "struct" else "def"
         else:
             require(event == "[indexEntityReference]" and rest)
             role = {
@@ -153,7 +211,7 @@ def _clang(rows, sources, path, methods):
                 "role: ref addr": "value",
             }.get(rest[-1], "")
             require(role and rest[-1].endswith(" dyn") == (category == "c++-instance-method"))
-        yield role, start, token, symbol, category != "c++-instance-method"
+        yield role, start, token, symbol, category in {"function", "c++-static-method"}
 
 
 def _go(rows):
@@ -339,7 +397,8 @@ def load_excerpt(path, stamp, sources, build):
         return Index(stamp, {}, {path: tree}, producer, {path: (language, uses)})
     # The Go footer contains the checked source digest and two method set checks.
     methods: dict = {}
-    records = _clang(rows, sources, path, methods) if producer == CLANG else _go(rows[:-3])
+    bases: list[str] = []
+    records = _clang(rows, sources, path, methods, bases) if producer == CLANG else _go(rows[:-3])
     occurrences: dict[Span, Occurrence] = {}
     definitions = {}
     types = {}
@@ -358,7 +417,7 @@ def load_excerpt(path, stamp, sources, build):
         if role in {"type", "ref"}:
             require(node.type == "type_identifier" and not symbol.startswith("("))
             if role == "type":
-                require(parent.type in {"type_spec", "type_alias"})
+                require(parent.type in {"type_spec", "type_alias", "struct_specifier"})
                 require(parent.child_by_field_name("name") == node)
                 types[symbol] = parent
                 role = "def"
@@ -407,7 +466,7 @@ def load_excerpt(path, stamp, sources, build):
     if path == "client.go":
         _go_checks(rows[-3:], sources, root, types, occurrences, methods)
     if path == "orders.cpp":
-        _cpp_override(root, methods, occurrences)
+        _cpp_checks(root, methods, bases, occurrences)
     if "meter.h" in sources:
         require(header and definitions.get(header[0]) == (header[1], True))
     for o in occurrences.values():
