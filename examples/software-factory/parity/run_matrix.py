@@ -792,6 +792,7 @@ def walks(rows, original, changed, python, web, go):
     )
     for name, incoming in (("callers", True), ("callees", False)):
         checks: dict[str, bool] = {}
+        walked = []
         for prefix, view, expected in builds:
             seeds: dict[tuple, Counter] = {seed: Counter() for seed in view.definitions}
             for edge in expected:
@@ -801,12 +802,25 @@ def walks(rows, original, changed, python, web, go):
             for seed, delta in seeds.items():
                 if not incoming:
                     checks.setdefault(prefix + seed[1], True)
-                delta.subtract(view.walk(seed, incoming=incoming))
+                if seed in view.definitions:
+                    delta.subtract(view.walk(seed, incoming=incoming))
+                    walked.append((prefix, seed))
                 # Incoming walks can share a target across dialects.
                 for edge, count in delta.items():
                     path = prefix + (edge.use if incoming else seed)[1]
                     checks[path] = checks.get(path, True) and count == 0
-        task(rows, name, exact=all(checks.values()), indirect=uncertain, **checks)
+        # Pin the frozen definition sites independently of the expected edges.
+        # A missing probe is not an empty walk. Only name files we could walk.
+        digest = hashlib.sha256(json.dumps(sorted(walked)).encode()).hexdigest()
+        complete = digest == "5a08c730665e5b08f13a47e567cf2ac7b5914b25b44571fcb4288ce6cdd6beae"
+        visible = {prefix + site[1] for prefix, site in walked}
+        task(
+            rows,
+            name,
+            exact=complete and all(checks.values()),
+            indirect=uncertain,
+            **{path: ok for path, ok in checks.items() if path in visible},
+        )
 
 
 def contract_checks(rows, web, api, schema):
