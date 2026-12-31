@@ -1144,10 +1144,8 @@ async fn serve_metrics_count_publications_without_identity_on_storage() {
 #[ignore = "real writer executable on local storage; scripts/ci"]
 #[allow(clippy::print_stderr)]
 async fn a_write_reads_the_manifest_it_builds_on_at_most_twice_on_storage() {
-    use super::write_service::{WRITE_KEY, Writer, configure, vector};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    use super::write_service::{WRITE_KEY, Writer, vector};
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
     let log = root.join("object-store.jsonl");

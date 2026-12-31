@@ -1220,11 +1220,10 @@ async fn an_oidc_subject_reads_the_configured_namespace_only() {
         1,
     );
     std::fs::write(&config, text).unwrap();
-    let members = worker_command(&config)
-        .args(["writer", "sync", "incremental", "--kind", "members"])
-        .output()
-        .unwrap();
-    assert!(members.status.success(), "{}", report(&members));
+    crate::dense_path::hosts::worker_ok(
+        &config,
+        &["writer", "sync", "incremental", "--kind", "members"],
+    );
     for args in [
         &["writer", "sync", "--directory"][..],
         &["writer", "commit"],
@@ -1286,14 +1285,7 @@ async fn a_reader_serves_the_namespace_its_path_names() {
     // `only` is declared for the first namespace alone.
     let second = deployment.sibling("two", &[&both, &elsewhere]);
     let mut reader = Reader::start_appended(&deployment.worker, &deployment.root, key_http).await;
-    let roots = |body: &Value| -> Vec<String> {
-        body["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
-            .collect()
-    };
+    let roots = |body: &Value| -> Vec<String> { crate::dense_path::hit_roots(body) };
 
     // The namespace the path names is opened on its first request, and the
     // key reads there what its readers say; the configured one still serves.

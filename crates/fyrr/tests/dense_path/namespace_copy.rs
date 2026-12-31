@@ -370,7 +370,6 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
         let _ = std::fs::remove_dir_all(format!("{}-{suffix}", storage.display()));
     }
     std::fs::remove_dir_all(storage).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Copies a namespace to destinations that share its storage, and to ones that
@@ -751,7 +750,6 @@ async fn a_copy_of_synchronized_rights_opens_closed_on_local_storage() {
     success(&to, &["reader", "check"]);
     std::fs::remove_dir_all(storage_of(&to)).ok();
     std::fs::remove_dir_all(storage_of(&commit)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A `fixed` source that the copy's configuration leaves out keeps the reader list
@@ -760,7 +758,7 @@ async fn a_copy_of_synchronized_rights_opens_closed_on_local_storage() {
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_fixed_source_left_out_of_the_copy_keeps_its_published_readers_on_local_storage() {
-    let (config, root) = setup_on(Backend::Local);
+    let (config, _root) = setup_on(Backend::Local);
     success(&config, &["writer", "namespace", "create"]);
     sync(&config);
     success(&config, &["writer", "commit"]);
@@ -813,7 +811,6 @@ async fn a_fixed_source_left_out_of_the_copy_keeps_its_published_readers_on_loca
         }
     }
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A copy is refused, with nothing written, when its configuration
@@ -903,7 +900,7 @@ async fn a_copy_is_refused_when_it_could_not_read_the_rights_again_or_a_file_cha
     std::fs::remove_dir_all(storage_of(&commit)).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
 
-    let (_, commit, root) = incremental_source::fixture_host_at(
+    let (_, commit, _root) = incremental_source::fixture_host_at(
         8,
         true,
         "dense-fixture",
@@ -929,7 +926,6 @@ async fn a_copy_is_refused_when_it_could_not_read_the_rights_again_or_a_file_cha
     refused(&copy(&commit, &to), "copy_incomplete");
     std::fs::remove_dir_all(storage_of(&to)).ok();
     std::fs::remove_dir_all(storage_of(&commit)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// `writer status` of `config` run as a worker, which discovers the
@@ -1104,7 +1100,6 @@ async fn a_copy_opens_once_its_reads_follow_and_drops_what_it_carried_on_local_s
     assert_eq!(fetch(&to, "incremental", "a").as_array().unwrap().len(), 1);
     std::fs::remove_dir_all(storage_of(&to)).unwrap();
     std::fs::remove_dir_all(storage_of(&commit)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// `fyrr` on `config` with the secrets of `keys`, as a worker, which succeeds.
@@ -1413,7 +1408,6 @@ async fn a_withheld_source_s_rows_wait_for_its_reads_over_http_on_local_storage(
     std::fs::remove_dir_all(storage_of(&forced)).unwrap();
     std::fs::remove_dir_all(storage_of(&to)).unwrap();
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The roots of `incremental` that the stdio subject of `config` finds.
@@ -1635,7 +1629,6 @@ async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_lo
     assert_eq!(found(&to), BTreeSet::from(["a".to_owned(), "b".to_owned()]));
     std::fs::remove_dir_all(storage_of(&to)).unwrap();
     std::fs::remove_dir_all(storage_of(&backup)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A copy clears its directory only by a directory read after the copy
@@ -1748,7 +1741,6 @@ async fn a_snapshot_file_built_before_the_copy_clears_no_directory_on_local_stor
     assert_eq!(directory(&to), (true, None));
     std::fs::remove_dir_all(storage_of(&to)).ok();
     std::fs::remove_dir_all(storage_of(&commit)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The identities of the inputs the serving identity of `config` holds.
@@ -1916,7 +1908,6 @@ async fn accepted_backup_rights_keep_what_reads_confirmed_and_their_date_on_loca
         std::fs::remove_dir_all(storage_of(config)).unwrap();
     }
     std::fs::remove_dir_all(storage_of(&commit)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Confirming the SCIM directory clears only `directory` (#312): a source
@@ -2087,7 +2078,6 @@ async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_stora
     assert_eq!(reads().await, 1);
     std::fs::remove_dir_all(storage_of(&to)).unwrap();
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A copy whose directory is SCIM (#312, design r2 §G4): the copy starts from
@@ -2386,5 +2376,4 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
         std::fs::remove_dir_all(storage_of(path)).unwrap();
     }
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }

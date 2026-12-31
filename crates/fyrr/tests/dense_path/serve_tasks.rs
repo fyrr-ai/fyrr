@@ -1,7 +1,7 @@
 //! `writer serve` runs one task per namespace (#892): the writes of the API to different
 //! namespaces start oldest accepted first, and a stop settles every task.
 use super::boundary::{BoundaryHook, ProxyGuard, RequestGate, proxied, proxy_at_boundary};
-use super::write_service::{WRITE_KEY, Writer, configure, vector};
+use super::write_service::{WRITE_KEY, Writer, vector};
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,7 +23,7 @@ fn of(config: &Path, name: &str) -> PathBuf {
 /// until the gate lets it; `order` has the namespaces in the order their heads are first written after `armed`.
 struct Held {
     config: PathBuf,
-    root: FixtureRoot,
+    _root: FixtureRoot,
     armed: Arc<AtomicBool>,
     order: Arc<Mutex<Vec<String>>>,
     gate: RequestGate,
@@ -33,9 +33,7 @@ struct Held {
 }
 
 async fn held(threads: usize) -> Held {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     let text = text.replace("threads=2", &format!("threads={threads}"));
     std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
@@ -80,7 +78,7 @@ async fn held(threads: usize) -> Held {
     armed.store(true, Ordering::SeqCst);
     Held {
         config,
-        root,
+        _root: root,
         armed,
         order,
         gate,
@@ -178,7 +176,5 @@ async fn serve_tasks_a_stop_settles_every_namespace_on_storage() {
         let lease = lease.unwrap_or_else(|error| panic!("{name}: {error:?}"));
         lease.release().await.unwrap();
     }
-    let root = held.root.to_path_buf();
     drop(held);
-    std::fs::remove_dir_all(root).unwrap();
 }

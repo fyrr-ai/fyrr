@@ -5,7 +5,7 @@ use futures::{StreamExt, TryStreamExt};
 #[tokio::test]
 #[ignore = "local storage publication and corrupt immutable history; scripts/ci"]
 async fn history_cycles_are_refused_on_storage() {
-    let (config, root, _) = super::mcp::fixture();
+    let (config, _root, _) = super::mcp::fixture();
     let loaded = fyrr_core::config::load(&config).unwrap().config;
     let (store, namespace) = fyrr_storage::namespace_store(&loaded).unwrap();
     let (head, template) = super::hosts::publication(&config).await;
@@ -103,7 +103,6 @@ async fn history_cycles_are_refused_on_storage() {
         head,
         "read-only history validation must not change the serving head"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -119,7 +118,7 @@ async fn history_checks_order_before_recovery_on_storage() {
 }
 
 async fn history_order_case(command: &str, ancestor_sequence: u64) {
-    let (config, root) = if command == "maintain" {
+    let (config, _root) = if command == "maintain" {
         let (config, root, _) = super::mcp::fixture();
         (config, root)
     } else {
@@ -221,7 +220,6 @@ async fn history_order_case(command: &str, ancestor_sequence: u64) {
         .unwrap();
     super::hosts::command(&config, &["writer", "commit"]);
     assert!(super::hosts::publication(&config).await.1.sequence > template.sequence);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A refused restore publishes nothing, also after an interrupted native commit:
@@ -371,5 +369,4 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
     // Every publication is older than the purge window.
     fyrr_core::clock::advance(std::time::Duration::from_secs(25 * 3600)).unwrap();
     refused(&native, &["writer", "restore", &first.publication_id]).await;
-    std::fs::remove_dir_all(root).unwrap();
 }

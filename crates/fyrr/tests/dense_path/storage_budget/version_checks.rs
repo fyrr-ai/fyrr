@@ -577,7 +577,6 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
 
     stop.store(true, Ordering::SeqCst);
     reader.stop().await;
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A published revocation binds every request that starts two version check
@@ -651,7 +650,6 @@ async fn revoke_binds_a_request_two_intervals_later_while_the_version_check_wait
     drop(client);
     drop(gate);
     drop(proxy);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A stdio reader stopped (SIGSTOP) for more than six seconds, which resumes

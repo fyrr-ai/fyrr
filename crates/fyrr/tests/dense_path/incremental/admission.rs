@@ -89,7 +89,6 @@ async fn incremental_content_is_refused_at_the_pending_bounds_on_storage() {
     publish(&commit);
     assert_eq!(source_roots(&worker, "incremental").await, ["a", "b", "c"]);
     assert!(sync("incremental", 12, 1, &["content"]), "none wait");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A frozen namespace takes no content sync, whatever the source, and still

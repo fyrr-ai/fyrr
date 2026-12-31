@@ -61,7 +61,6 @@ async fn incremental_a_commit_of_many_envelopes_stays_within_its_requests_on_sto
     }
     let (_, manifest) = publication(&worker).await;
     assert!(manifest.open_rejections.is_empty(), "none is refused");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Envelopes that wait for one commit, and the applied ones one maintenance run walks.
@@ -143,7 +142,6 @@ async fn incremental_envelope_log_reads_of_a_commit_and_a_maintenance_run_on_sto
         maintain_reads.0 <= maintain_budget.0 && maintain_reads.1 <= maintain_budget.1,
         "{maintained:?}"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The objects of the envelope log.
@@ -203,7 +201,6 @@ async fn incremental_cleanup_of_a_long_log_ends_within_its_step_on_storage() {
     // What the watermark holds stays.
     let left = envelope_count(&commit).await;
     assert!(left < logged / 10, "{left} of {logged} left");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The name of the envelope object that a request line asks for.
@@ -248,7 +245,6 @@ async fn incremental_an_envelope_deleted_after_its_listing_fails_the_commit_on_s
     );
     assert!(!output.status.success(), "{answer}");
     assert!(answer.contains("storage_unavailable"), "{answer}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// An object whose name states a taken ID is not read by the committer or by the version
@@ -329,7 +325,6 @@ async fn incremental_an_envelope_under_a_taken_name_is_passed_over_on_storage() 
         1,
         "read by the envelope cleanup alone"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// While a commit holds the lease, no other process deletes an envelope: a maintenance
@@ -372,7 +367,6 @@ async fn incremental_no_envelope_is_deleted_under_a_commits_lease_on_storage() {
     assert!(refusal.contains("committer_busy"), "{refusal}");
     let published: Vec<u64> = (1..=10).collect();
     assert_eq!(taken_sequences(&commit).await, [vec![], published]);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The object name of the envelope of `sequence` of the source `incremental`.
@@ -413,7 +407,6 @@ async fn incremental_an_envelope_deleted_before_the_drain_listing_is_not_publish
             !taken.iter().flatten().any(|sequence| *sequence == victim),
             "the deleted envelope was published: {taken:?}"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -472,7 +465,6 @@ async fn incremental_an_envelope_replaced_before_the_drain_listing_is_read_again
     // What is judged of it is what the new body says: a revision its rows do not hold,
     // which is refused, as main refuses it. The body the idle check read was published.
     assert_eq!(taken_sequences(&commit).await, [vec![], vec![1, 3]]);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// What one maintenance run reads of a log of 20 content envelopes that wait, with no
@@ -522,7 +514,6 @@ async fn incremental_a_maintenance_run_reads_waiting_envelopes_once_on_storage()
         taken_sequences(&commit).await.concat(),
         (1..=25).collect::<Vec<_>>()
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A commit lists the envelope log more than once (the idle check, then the
