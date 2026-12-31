@@ -160,7 +160,7 @@ JSON, too deep nesting, a number out of range or a member named twice, at any de
 | `patch_where` | Patches every document that matches a [filter](#changes-by-filter). Needs `admin`. |
 | `conditions` | Applies a change only if the stored document meets a [condition](#conditions). Needs `admin`. |
 | `settings` | The [settings](tuning.md#namespace) of a new namespace, or a [schema change](#changing-the-schema) of an existing one. |
-| `idempotency_key` | Makes the request [safe to repeat](#retrying-a-write). |
+| `idempotency_key` | Makes the request [safe to repeat](#retrying-a-write). Required for [large sectioned upserts](#sections-needs-v030). |
 
 An `id` may occur once in a request, over `upserts`, `patches` and `deletes` together.
 Otherwise the answer is `400 duplicate_id`.
@@ -230,6 +230,25 @@ staff can read the first page and operations can read both.
   [same limit as a single text](#rows), even if the namespace uses another
   key for the row's text.
   `"sections":null` selects the single-text form.
+- To check the [row limit](#request-limits), count the bytes of the row's
+  JSON in UTF-8 as if every section's `text` were `""`. Locations, readers and
+  vectors still count. The original request must fit the body limit.
+- If any upsert exceeds 1 MiB **including** section text, get an
+  [idempotency key](#use-an-idempotency-key) from a v0.3.0 writer **before**
+  sending the request. Use the same API key for both steps. It must have
+  `write` and `admin` for the namespace and **no** `sources` restriction at
+  both steps. A `namespace_prefix` can still limit the namespaces it serves.
+  To start a namespace, first publish a small document
+  with its readers and declare the attributes you need. Settings alone do
+  not enable keys.
+- Use only declared attributes throughout that batch. Omit `settings`,
+  `delete_where` and `patch_where`. The writer returns `413 row_too_large` for
+  a missing key, a key from a pre-v0.3.0 writer, insufficient scope for a
+  large upsert or a filter write in that batch. Keyed settings and schema changes give
+  `409 idempotency_schema_change`.
+- After JSON decoding, all section texts together must fit
+  [`writer.document_max_bytes`](reader-writer.md#document-size) (8 MiB by
+  default). The writer replaces all sections together under one document ID.
 - A `location` has a `kind`, an optional `label` and an optional unsigned 32-bit
   `index`. The [ID and metadata limits](limits.md) apply to the kind and
   label. Use distinct, stable locations. They determine record IDs. At most
@@ -364,10 +383,12 @@ refused later.
 - **A complete write can pass an upload in progress (needs v0.3.0).** It uses the schema
   available at the time. If you need a new attribute, wait for the write that adds it to
   succeed. If both requests touch the same document, the writer refuses the late upload
-  with `503 busy` when it finishes. A slow upsert cannot undo a delete that went ahead.
-- **Complete writes** to the same documents keep their order. Filters, settings, namespace
-  creation and schema changes count as touching every document in that namespace.
-  The writer can publish other writes as each is ready.
+  with `503 busy` when it finishes. Check for intervening changes before resending.
+- **Complete writes through one writer** keep their order for the same documents.
+  Filters, settings, namespace creation and schema changes touch every document
+  in that namespace.
+  A delete or a change to the readers of a document waits for an earlier complete
+  upsert of that document, including any embeddings.
 - **Waiting requests share a publication**, up to 1,000,000 rows and
   `writer.commit.group_max_bytes`.
 - **At most 8 complete requests at once.** This includes `/write-key` requests. The ninth
@@ -377,11 +398,18 @@ refused later.
   gets `503 busy` with nothing written.
 - **Set the client timeout well above 10 minutes.** Those 10 minutes start only after the
   upload, the embeddings and the earlier writes to the same documents.
-- **Two writers for one namespace** take turns. A busy one publishes for about 10 seconds
-  and then pauses for half a second. So expect to wait about 10 seconds for each process
-  ahead of you, plus any publication or maintenance in progress.
-- **Slow embeddings** of one request do not stop others. But a request that creates a
-  namespace or adds attributes is prepared alone, after the ones before it.
+- **Two writers for one namespace** take turns at publication. They can prepare
+  writes concurrently, so a request that finishes uploading first can publish last.
+  [Large sectioned upserts](#sections-needs-v030) check for intervening changes.
+  A busy one publishes for about 10 seconds and then pauses for half a second.
+  So expect to wait about 10 seconds for each process ahead of you, plus any
+  publication or maintenance in progress.
+- **Slow embeddings.** Send a delete or a change to readers by ID in a separate
+  request. It can pass an upsert waiting for embeddings once the writer knows
+  the requests touch different documents. It may still wait for a shared
+  publication or for an intervening request that touches both documents or
+  the whole namespace. A request that creates a namespace or adds attributes
+  is prepared alone, after the ones before it.
 - **Revoking a key** does not cancel a request that was already accepted.
 - **Idle namespaces cost nothing.** Without waiting writes, the committer regularly checks
   only the configured namespace.
@@ -392,7 +420,7 @@ refused later.
 | --- | --- | --- |
 | Body | 256 MiB, or `writer.commit.group_max_bytes` if that is less | `413 body_too_large` |
 | Upserts, patches and deletes together | 50,000 | `413 too_many_rows` |
-| One row | 1 MiB | `413 row_too_large` |
+| One row excluding [section text](#sections-needs-v030) | 1 MiB | `413 row_too_large` |
 | Text of a row or section | 16 KiB | `413 text_too_large` |
 | `settings` | 64 KiB | `413 settings_too_large` |
 | Records of the request | `writer.commit.group_max_bytes` | `413 request_too_large` |
@@ -409,13 +437,16 @@ counts until it fits in the separate space for preparation, also one body limit.
 If there are too many uploads or the bytes do not fit, the writer answers `503 busy`
 with `Retry-After: 1`. It also answers `busy` if [writes that go ahead](#order-and-waiting)
 in the same namespace touch more than 50,000 IDs in total while you upload. Nothing was
-written. Wait a second and send the whole request again.
+written. Wait a second and check for intervening changes before retrying.
 
 **Many documents.** `upsert_batches` in the Python client and `upsertBatches` in the
 TypeScript client split a finite list into requests, in order. The defaults are 1,000 rows
 and 8 MiB for each body, and a repeated ID starts a new request. Send each one with `write`
-and check its answer before the next. Earlier requests stay written when a later one fails,
-so keep changes that belong together in one `write`.
+and check its answer before the next. For a sectioned row over the batching helper's
+limit, use `write` directly. In both clients include the required key for
+[large rows](#sections-needs-v030) and leave room for it in the body. Earlier
+requests stay written when a later one fails, so keep changes that belong
+together in one `write`.
 
 ## Changing the schema
 
@@ -546,7 +577,7 @@ First look at what you got:
 | `200` | Yes, except what `skipped` counts | With patches or conditions, check [`skipped`](#the-answer-to-a-write). |
 | `409 idempotency_key_invalid` | **Unknown** for an earlier attempt with this key | [Compare with the stored documents](#use-an-idempotency-key) first. |
 | `400`, `401`, `403`, `404`, `405`, `408`, any other `409`, `413`, `415`, `424` | No | Fix the cause that the [code](#writer-errors) names. Only then send it again. |
-| `503 busy` | No | Wait for `Retry-After`, then send the same request again. |
+| `503 busy` | No | Wait for `Retry-After` and check for intervening changes. Keep the same key and bytes on retry. |
 | `503 newer_release_required`, `503 embedding_spend_limit_exceeded`, `503 hashing_key_mismatch` | No | Do not retry. An operator has to act. |
 | `503 outcome_unknown`, `503 unavailable`, a client timeout, a lost connection | **Unknown** | Repeat it with its idempotency key, or compare with the stored documents first. |
 
@@ -589,10 +620,11 @@ the same API key. A fresh key would start a new write.
 
 - **If the write was committed,** you get the original counts, and nothing runs again. This
   also holds after a restart, a later edit, a restore of the content or a freeze.
-- **If it was not committed,** it is applied like a first attempt. A namespace that was
-  frozen meanwhile refuses it.
+- **If it was not committed,** it is judged like a first attempt, including the
+  document check below for large rows. A namespace frozen meanwhile refuses it.
 - **Every attempt is authorized again.** The key still needs `write` for the namespace, and
-  `admin` for filters and conditions.
+  `admin` for filters and conditions. The [additional permissions for a large
+  upsert](#sections-needs-v030) apply only when there is no saved answer.
 - **Attempts at the same time** can each prepare rows and pay for embeddings. Only one is
   applied.
 - **A published write uses the key up,** also with zero matches or only skipped changes, and
@@ -600,6 +632,20 @@ the same API key. A fresh key would start a new write.
   other changes under the same key: they are refused with `409 idempotency_key_conflict`.
 - **A refused write does not use it up.** After `409 rejected` the same request can succeed
   later, for example once a filter matches fewer documents.
+
+**Large sectioned upserts (needs v0.3.0).** When the [row size requires a
+key](#sections-needs-v030) and there is no saved answer, the writer checks every
+ID at publication, including small rows, patches and deletes. If any stored document or delete marker
+changed since the writer issued the key, the **whole request** fails with
+`409 idempotency_key_invalid`, even if a condition would skip that ID. Embeddings
+may already have been paid for. A skipped patch of a missing document leaves no
+marker. Changes to other IDs do not trigger this check.
+
+Check the current content and readers before starting a new write. Never replace
+a refused key automatically. A restore brings back older document versions, and
+maintenance can remove expired [versioned deletes](#versioned-deletes-needs-v030).
+The check cannot detect changes lost that way. Reconcile pending batches before
+a restore or the end of delete retention.
 
 **Send the request soon after you get the key.** A key works while at most 16 other keyed
 writes to the namespace, by any caller, have succeeded since it was issued. The stored
@@ -678,8 +724,8 @@ that it [inferred](tuning.md#inferred-attributes).
 | `body_too_large` | `413` | The body is over its limit. | Split the request. |
 | `too_many_rows` | `413` | More than 50,000 upserts, patches and deletes. | Split the request. |
 | `request_too_large` | `413` | The records, or their readers and metadata, are too large together. | Split the request. |
-| `row_too_large` | `413` | One row is over 1 MiB. | Shorten the row. |
-| `text_too_large` | `413` | One text is over 16 KiB. | Split the text into several rows. |
+| `row_too_large` | `413` | One row exceeds 1 MiB excluding section text, or the request cannot use the [section text exception](#sections-needs-v030). | Shorten the row or follow the [large upsert requirements](#sections-needs-v030). |
+| `text_too_large` | `413` | One text is over 16 KiB. | Split the text into [sections](#sections-needs-v030). |
 | `document_too_large` | `413` | One document is over the writer's [`document_max_bytes`](reader-writer.md#writer) or `commit.group_max_bytes`. | Shorten it, or raise the setting. |
 | `settings_too_large` | `413` | `settings` is over 64 KiB. | Shorten it. |
 | `request_timeout` | `408` | The body arrived too slowly. For `PATCH` and `DELETE` it must arrive within 5 seconds. | Send smaller requests. |
@@ -697,7 +743,7 @@ that it [inferred](tuning.md#inferred-attributes).
 | `namespace_not_empty` | `409` | Objects of a deleted namespace remain under the name, or another deletion took this one over. | If another deletion runs, let it finish. Otherwise [delete it again](http-api.md#if-a-deletion-does-not-finish). |
 | `namespace_changed` | `409` | The namespace was deleted and created again meanwhile. | Check that the new one is meant, then send the request again. |
 | `rejected` | `409` | The writer refused the request when it was to be published, for example because a filter matched over 10,000 documents. | Narrow the filter or split the patches. |
-| `idempotency_key_invalid` | `409` | The key expired, or belongs to another caller or namespace. | Do not take a new key before you [check the data](#use-an-idempotency-key). |
+| `idempotency_key_invalid` | `409` | The key expired, belongs to another caller or namespace, or a document in a large batch changed since issuance. | Do not take a new key before you [check the data](#use-an-idempotency-key). |
 | `idempotency_key_conflict` | `409` | The key already committed other request bytes. | Take a fresh key for a different write. |
 | `idempotency_schema_change` | `409` | A request with a key holds `settings` or an undeclared attribute. | Change the schema first, without a key. |
 | `conditional_delete_unsupported` | `409` | The storage cannot delete safely, so nothing was deleted. | Use a [supported storage](cli.md#namespace-deletion-failures). |

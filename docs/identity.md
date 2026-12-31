@@ -159,7 +159,7 @@ Create a secret with `echo "fyrr_key_$(openssl rand -hex 32)"`.
 | Role | What the key may do |
 | --- | --- |
 | `read` | Search and fetch what its `readers` may read, over `/mcp` and the [JSON API](http-api.md) |
-| `write` | [Write documents](http-write.md). Changes by filter and conditions need `admin` too |
+| `write` | [Write documents](http-write.md). Changes by filter and conditions need `admin` too. [Large sectioned upserts](http-write.md#sections-needs-v030) need `admin` and no `sources` restriction |
 | `list` | See the [report of a namespace](http-api.md#namespace-report) and the [list of namespaces](http-api.md#listing-namespaces), limited to its `namespace_prefix` |
 | `admin` | What `list` may do. Also [freeze](http-api.md#freezing-a-namespace) and [delete](http-api.md#deleting-a-namespace) a namespace. With `read` too: search [diagnostics](http-search.md#executed-search-path) and the [recall](http-search.md#recall) of the vector index |
 

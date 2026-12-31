@@ -323,6 +323,20 @@ impl PublishedKeys {
         roles: &[ApiKeyRole],
         namespace: Option<&str>,
     ) -> Result<ApiKeyGrant> {
+        self.check_with_scope(config, headers, roles, namespace)
+            .await
+            .map(|(grant, _)| grant)
+    }
+
+    /// As [`Self::check`], also returning whether this grant has admin
+    /// access to the whole namespace, from the same published keys.
+    pub async fn check_with_scope(
+        &self,
+        config: &Config,
+        headers: &axum::http::HeaderMap,
+        roles: &[ApiKeyRole],
+        namespace: Option<&str>,
+    ) -> Result<(ApiKeyGrant, bool)> {
         let token = bearer(headers).ok_or(Unauthorized)?;
         let hash = api_key_hash(config, token)?;
         let arrived = tokio::time::Instant::now();
@@ -377,7 +391,8 @@ impl PublishedKeys {
         };
         let grant = check_api_key(&keys, &hash, roles, namespace)?;
         // Writes address _api. Freeze and delete act on a whole namespace.
-        if let Some(sources) = keys.sources(&hash)
+        let sources = keys.sources(&hash);
+        if let Some(sources) = sources
             && (roles.contains(&ApiKeyRole::Admin)
                 || !sources
                     .iter()
@@ -385,7 +400,8 @@ impl PublishedKeys {
         {
             return Err(Forbidden);
         }
-        Ok(grant.clone())
+        let namespace_admin = sources.is_none() && grant.roles.contains(&ApiKeyRole::Admin);
+        Ok((grant.clone(), namespace_admin))
     }
 }
 #[derive(Clone)]

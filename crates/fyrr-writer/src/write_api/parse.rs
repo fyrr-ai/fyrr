@@ -49,11 +49,104 @@ impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for RowsSeed<'_, T> {
     }
 }
 
+/// Above the ordinary row limit, only the contents of section text strings
+/// get more room. Measure them on the blocking parser thread, without a tree
+/// or a list of sections. Keep errors until the row's turn, after retry lookup.
+pub(super) struct RawUpsert {
+    raw: Box<RawValue>,
+    large: Option<Result<TextSize, ApiError>>,
+}
+impl<'de> Deserialize<'de> for RawUpsert {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(d)?;
+        let large = (raw.get().len() > ROW_MAX_BYTES).then(|| TextSize::measure(&raw));
+        Ok(Self { raw, large })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct TextSize {
+    encoded: usize,
+    decoded: usize,
+    vectors: bool,
+    too_long: bool,
+}
+impl TextSize {
+    fn measure(raw: &RawValue) -> Result<Self, ApiError> {
+        #[derive(Deserialize)]
+        struct Document {
+            #[serde(deserialize_with = "measure_sections")]
+            sections: TextSize,
+        }
+        let Object(row) = serde_json::from_str::<Object<Document>>(raw.get())
+            .map_err(|_| ApiError::ROW_TOO_LARGE)?;
+        let size = row.sections;
+        if raw.get().len() - size.encoded > ROW_MAX_BYTES {
+            return Err(ApiError::ROW_TOO_LARGE);
+        }
+        if size.too_long {
+            return Err(ApiError::TEXT_TOO_LARGE);
+        }
+        Ok(size)
+    }
+}
+
+fn measure_sections<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TextSize, D::Error> {
+    #[derive(Deserialize)]
+    struct Passage<'a> {
+        #[serde(borrow)]
+        text: &'a RawValue,
+        vector: Option<serde::de::IgnoredAny>,
+    }
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = TextSize;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("sections")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut size = TextSize::default();
+            // Even the shortest section costs an object and its leading
+            // '[' or ','. Stop scanning dense arrays once no row could fit.
+            let mut left = ROW_MAX_BYTES / r#",{"text":""}"#.len();
+            while let Some(Object(passage)) = seq.next_element::<Object<Passage>>()? {
+                if left == 0 {
+                    return Err(serde::de::Error::custom("too many sections"));
+                }
+                left -= 1;
+                let text = passage.text.get();
+                if !text.starts_with('"') {
+                    return Err(serde::de::Error::custom("expected section text"));
+                }
+                // A JSON escape takes at most six bytes per decoded byte.
+                // Never allocate a whole oversized string to reject it.
+                let encoded = text.len() - 2;
+                let decoded = if encoded <= 6 * crate::chunk::MAX_BYTES && text.contains('\\') {
+                    serde_json::from_str::<String>(text)
+                        .map_err(serde::de::Error::custom)?
+                        .len()
+                } else {
+                    encoded
+                };
+                size.too_long |= decoded > crate::chunk::MAX_BYTES;
+                size.encoded += encoded;
+                size.decoded += decoded;
+                size.vectors |= passage.vector.is_some();
+            }
+            Ok(size)
+        }
+    }
+    d.deserialize_seq(Visitor)
+}
+
 pub(super) struct Payload {
     pub(super) idempotency_key: Option<String>,
     /// Settings of a new namespace, laid over the process defaults.
     pub(super) settings: Option<Box<RawValue>>,
-    pub(super) upserts: Rows<Box<RawValue>>,
+    pub(super) upserts: Rows<RawUpsert>,
     pub(super) deletes: Rows<String>,
     /// Rows that write some attributes of a document that exists.
     pub(super) patches: Rows<Box<RawValue>>,
@@ -75,6 +168,10 @@ pub(super) struct Payload {
 }
 
 impl Payload {
+    pub(super) fn has_large_upsert(&self) -> bool {
+        self.upserts.0.iter().any(|row| row.large.is_some())
+    }
+
     /// Before keyword-only namespaces, a first write could supply vectors
     /// without declaring a profile. Its first row selects the default profile
     /// and all rows must then carry valid vectors of that width.
@@ -91,7 +188,10 @@ impl Payload {
         let Some(row) = self.upserts.0.first() else {
             return Ok(false);
         };
-        let row = read::<FirstRow>(row)?;
+        if let Some(size) = row.large {
+            return Ok(size?.vectors);
+        }
+        let row = read::<FirstRow>(&row.raw)?;
         Ok(row.vector.is_some() || row.sections.iter().flatten().any(|s| s.vector.is_some()))
     }
 }
@@ -347,15 +447,11 @@ fn read<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Result<T, ApiError> {
     serde_json::from_str(raw.get()).map_err(|_| ApiError::BODY_INVALID)
 }
 
-/// A row as `S::Value`, deserialized with `seed`. It is read only when it is
-/// of a size a row can be.
+/// A row whose size has already been checked, deserialized with `seed`.
 fn read_seed<'a, S: serde::de::DeserializeSeed<'a>>(
     raw: &'a RawValue,
     seed: S,
 ) -> Result<S::Value, ApiError> {
-    if raw.get().len() > ROW_MAX_BYTES {
-        return Err(ApiError::ROW_TOO_LARGE);
-    }
     let mut de = serde_json::Deserializer::from_str(raw.get());
     let value = seed
         .deserialize(&mut de)
@@ -740,6 +836,9 @@ impl Row {
         config: &Config,
         text_key: &str,
     ) -> Result<(String, Self), ApiError> {
+        if raw.get().len() > ROW_MAX_BYTES {
+            return Err(ApiError::ROW_TOO_LARGE);
+        }
         Self::keyed_with_named(raw, config, text_key, &[])
     }
     fn keyed_with_named(
@@ -975,7 +1074,15 @@ pub(super) fn checked(
         .is_some_and(|api| api.open);
     let mut sectioned = false;
     let (mut supplied, mut missing) = (false, false);
-    for raw in std::mem::take(&mut body.upserts.0) {
+    for RawUpsert { raw, large } in std::mem::take(&mut body.upserts.0) {
+        if let Some(size) = large {
+            if !accepts_sections {
+                return Err(ApiError::ROW_TOO_LARGE);
+            }
+            if size?.decoded as u64 > config.writer.document_max_bytes.as_u64() {
+                return Err(ApiError::DOCUMENT_TOO_LARGE);
+            }
+        }
         let (id, row) = Row::keyed_with_named(raw, config, text_key, &vector_specs)?;
         unique(&id)?;
         let readers = row.readers?.unwrap_or_default();
@@ -1174,10 +1281,20 @@ pub(super) fn inferred_attributes(
             || name == text_key
             || settings.namespace.vectors.contains_key(name)
     };
-    let upserts = body.upserts.0.iter().map(|row| (row, true));
-    let patches = body.patches.0.iter().map(|row| (row, false));
+    let upserts = body
+        .upserts
+        .0
+        .iter()
+        .filter(|row| !matches!(row.large, Some(Err(_))))
+        .map(|row| (&row.raw, true));
+    let patches = body
+        .patches
+        .0
+        .iter()
+        .filter(|row| row.get().len() <= ROW_MAX_BYTES)
+        .map(|row| (row, false));
     for (raw, upsert) in upserts.chain(patches) {
-        let Ok(row) = read::<BTreeMap<String, &RawValue>>(raw) else {
+        let Ok(row) = serde_json::from_str::<BTreeMap<String, &RawValue>>(raw.get()) else {
             continue;
         };
         for (name, raw) in row {

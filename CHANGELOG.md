@@ -38,6 +38,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [`fyrr context`](docs/cli.md#fyrr-context) gives a worker up to 8 KiB of cited evidence from a shared reader (needs v0.3.0).
 - [`fyrr search`](docs/cli.md#fyrr-search), in short `fyrr s`, searches from the command line. Without a query it [searches as you type](docs/cli.md#search-as-you-type) and shows the time of each search (needs v0.3.0).
 - [HTTP upserts with sections](docs/http-write.md#sections-needs-v030) let you search individual passages, restrict their readers and fetch them as one document (needs v0.3.0).
+- Administrators with `write` and `admin` and no `sources` restriction can write [sectioned HTTP documents](docs/http-write.md#sections-needs-v030) over 1 MiB with a pre-issued idempotency key and an existing schema. The writer refuses the whole batch if a document in it changed since key issuance (needs v0.3.0).
 - [HTTP upserts](docs/http-write.md#document-metadata-needs-v030) can supply a source URI, source type, author, project and update time for lookup and filtering (needs v0.3.0).
 - [Search connector and HTTP documents together](docs/tuning.md#namespacewrite_api) in one namespace, with separate access rules for each source (needs v0.3.0).
 - [Private notes](docs/configuration.md#private-notes) let you save, replace and remove text over opt-in writer MCP or from a local file with `fyrr writer note` (needs v0.3.0).

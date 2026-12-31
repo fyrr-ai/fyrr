@@ -1,6 +1,7 @@
 //! A key records the number of keyed writes committed at issuance.
 //! Absence proves non-application while every later receipt is retained.
 use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use fyrr_core::limits::{Json as Form, digest, digest_json};
 use fyrr_core::publication::{WRITE_WINDOW, WriteReceipt};
 
@@ -16,15 +17,32 @@ fn token(head: &ServingHead, subject: &str, at: u64, nonce: &str) -> String {
     format!("{at}.{nonce}.{binding}")
 }
 
-pub(super) async fn issue(config: &Config, subject: &str) -> Result<Response, ApiError> {
+pub(super) async fn issue(
+    config: &Config,
+    subject: &str,
+    namespace_admin: bool,
+) -> Result<Response, ApiError> {
     let (existing, _) = resolve_namespace(config, None).await?;
-    let (head, policy) = existing
-        .filter(|(h, _)| h.content.is_some())
+    let (head, policy) = existing.ok_or(WriterError::NamespaceNotPublished)?;
+    let content = head
+        .content
+        .as_ref()
         .ok_or(WriterError::NamespaceNotPublished)?;
     if policy.read_only {
         return Err(WriterError::NamespaceReadOnly.into());
     }
-    let idempotency_key = token(&head, subject, generation(&head), &execute::new_id()?);
+    let nonce = if namespace_admin {
+        // Keep the 36-byte nonce and its 128 random bits. Older writers
+        // can still validate this opaque key for ordinary writes.
+        let mut bytes = [0; 24];
+        bytes[..8].copy_from_slice(&content.sequence.to_be_bytes());
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes[8..])
+            .map_err(|_| WriterError::RuntimeUnavailable)?;
+        format!("pub-{}", URL_SAFE_NO_PAD.encode(bytes))
+    } else {
+        execute::new_id()?
+    };
+    let idempotency_key = token(&head, subject, generation(&head), &nonce);
     Ok(Json(fyrr_core::http_api::WriteKey { idempotency_key }).into_response())
 }
 
@@ -32,6 +50,8 @@ pub(crate) struct Retry {
     pub(crate) key: String,
     payload: String,
     at: u64,
+    /// Only large requests compare document state with this publication.
+    pub(crate) issued: Option<u64>,
 }
 
 impl Retry {
@@ -43,6 +63,7 @@ impl Retry {
         subject: &str,
         key: &str,
         payload: String,
+        large: bool,
     ) -> Result<Self, ApiError> {
         let mut parts = key.split('.');
         let at = parts
@@ -53,7 +74,20 @@ impl Retry {
         if nonce.len() != 36 || token(head, subject, at, nonce) != key {
             return Err(ApiError::KEY_INVALID);
         }
+        let issued = if large && let Some(encoded) = nonce.strip_prefix("pub-") {
+            let bytes = URL_SAFE_NO_PAD
+                .decode(encoded)
+                .map_err(|_| ApiError::KEY_INVALID)?;
+            let sequence = u64::from_be_bytes(*bytes.first_chunk().ok_or(ApiError::KEY_INVALID)?);
+            if sequence == 0 || head.content.as_ref().is_none_or(|p| sequence > p.sequence) {
+                return Err(ApiError::KEY_INVALID);
+            }
+            Some(sequence)
+        } else {
+            None
+        };
         Ok(Self {
+            issued,
             key: digest(key.as_bytes()),
             payload,
             at,

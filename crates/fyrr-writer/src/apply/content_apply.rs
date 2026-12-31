@@ -367,6 +367,18 @@ pub(crate) async fn content(
             (&*previous, readers)
         }
     };
+    // Check the whole request before any conditional skips or mutations.
+    // The state includes delete markers and earlier steps of this group.
+    if let Some(&issued) = written.issued.get(&envelope.envelope_id)
+        && documents.iter().any(|d| {
+            previous
+                .get(&d.root_id)
+                .is_some_and(|s| s.publication_sequence > issued)
+        })
+    {
+        written.stale.insert(envelope.envelope_id.clone());
+        return Ok((Vec::new(), Vec::new(), false));
+    }
     // A request with filters has already tested each condition before merging changes.
     let met = if payload.filter_writes.is_none() {
         conditions_met(

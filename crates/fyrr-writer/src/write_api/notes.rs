@@ -79,7 +79,7 @@ async fn apply(
     };
     // These are also checked against the served policy, including for deletes.
     body["settings"] = json!({"write_api":{"open":false,"text_attribute":"text"},"attributes":{"added_by":"string","client":"string"}});
-    submit(api, config, Body::from(body.to_string()), grant).await?;
+    submit(api, config, Body::from(body.to_string()), grant, false).await?;
     Ok(result)
 }
 

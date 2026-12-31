@@ -26,6 +26,10 @@ pub(crate) fn api_content(envelope: &PreparedEnvelope) -> bool {
 /// What the content of a publication wrote.
 #[derive(Debug, Default)]
 pub(crate) struct Written {
+    /// Publication at key issuance, by large API request.
+    pub issued: BTreeMap<String, u64>,
+    /// Requests that touched a document changed since key issuance.
+    pub stale: BTreeSet<String>,
     /// The rows that each document, by source and root, was last replaced with.
     pub rows: BTreeMap<(String, String), u32>,
     /// The documents, by source and root, whose last applied content change in

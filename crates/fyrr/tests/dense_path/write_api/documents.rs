@@ -1500,7 +1500,13 @@ async fn identity_write_api_mixed_inputs_on_storage() {
         success(&config, &["writer", "namespace", "create"]);
         if !open {
             // Recover an API-only version before the first connector sync.
-            std::fs::write(&service, &api).unwrap();
+            // Compare publication IDs across refusals and retries without an
+            // index merge publishing a generation of its own.
+            std::fs::write(
+                &service,
+                format!("{api}\n[writer.serve]\nmaintenance=false\n"),
+            )
+            .unwrap();
             let writer = Writer::start(&service, &root, address).await;
             // Without a configured provider, the first section selects
             // the default dimension, just like a single row's vector.
@@ -1512,6 +1518,120 @@ async fn identity_write_api_mixed_inputs_on_storage() {
                 writer.post(ADMIN_KEY, "pages", &pages).await,
                 (200, json!({"upserted":1,"deleted":0}))
             );
+
+            // One document larger than a row, with the last passage visible
+            // only to a reader of both that passage and the document.
+            let prose = "Čaj a káva.\n".repeat(1150);
+            let pages = |count| {
+                (0..count)
+                    .map(|index| json!({"text":prose,"location":{"kind":"page","index":index}}))
+                    .collect::<Vec<_>>()
+            };
+            let mut sections = pages(66);
+            sections.push(section("afterword", json!(["usr:x", "grp:other"])));
+            let mut book = json!({"id":"a","edition":1,"readers":["usr:x"],"sections":sections});
+            assert_eq!(
+                writer
+                    .post(ADMIN_KEY, "books", &json!({"upserts":[book]}))
+                    .await,
+                (413, json!({"error":"row_too_large"}))
+            );
+            let seed = json!({"settings":{"attributes":{"edition":"int"}},
+                "upserts":[{"id":"a","text":"first","readers":["usr:x"]}]});
+            assert_eq!(writer.post(ADMIN_KEY, "books", &seed).await.0, 200);
+            let key = async || super::lost_answers::write_key_for(&writer, "books").await;
+            assert_eq!(
+                writer
+                    .post(
+                        ADMIN_KEY,
+                        "books",
+                        &json!({"idempotency_key":key().await,"upserts":[book]})
+                    )
+                    .await,
+                (200, json!({"upserted":1,"deleted":0}))
+            );
+            let books = root.join("books.toml");
+            std::fs::write(
+                &books,
+                api.replace_exactly("name = \"dense-fixture\"", "name = \"books\"", 1),
+            )
+            .unwrap();
+            let post = async |request: Value| {
+                let (status, answer) = writer.post(ADMIN_KEY, "books", &request).await;
+                assert_eq!(status, 200, "{answer}");
+                answer
+            };
+            let revision = async |edition| {
+                let rows = stored(&books, &format!("edition = {edition}")).await;
+                assert_eq!(rows.num_rows(), sections.len());
+                let revisions = rows
+                    .column_by_name("source_revision")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<arrow_array::StringArray>()
+                    .unwrap();
+                let first = revisions.value(0);
+                assert!(revisions.iter().all(|value| value == Some(first)));
+                first.to_owned()
+            };
+            let first = revision(1).await;
+            let reader = Reader::start_http(&books, &root).await;
+            let read = async |key, path: &str, mut request: Value| {
+                request["consistency"] = json!("strong");
+                let (status, answer) = reader
+                    .post(secret(key), &format!("books/{path}"), &request)
+                    .await;
+                assert_eq!(status, 200, "{answer}");
+                answer
+            };
+            let by_id = json!({"source_id":"_api","root_id":"a"});
+            let query = json!({"query":"afterword"});
+            let found = read(READ_KEY, "query", query.clone()).await;
+            assert_eq!(found["hits"][0]["root_id"], "a");
+            assert_eq!(read(RECALL_KEY, "query", query).await["hits"], json!([]));
+            assert_eq!(
+                read(RECALL_KEY, "fetch", by_id.clone()).await["documents"],
+                json!([])
+            );
+
+            let before = hosts::publication(&books).await.1.publication_id;
+            let mut invalid = book.clone();
+            invalid["id"] = json!("b");
+            invalid["sections"][0]["text"] = json!("x".repeat(16385));
+            for (bad, code) in [
+                (invalid, "text_too_large"),
+                (
+                    json!({"id":"b","sections":[{"text":"x","vector":vec![0;524288]}]}),
+                    "row_too_large",
+                ),
+                (json!({"id":"b","text":"x".repeat(1<<20)}), "row_too_large"),
+                (
+                    json!({"id":"b","sections":[{"text":"x","location":{"kind":"page","label":"z".repeat(1<<20)}}]}),
+                    "row_too_large",
+                ),
+                (
+                    json!({"id":"b","sections":pages(522)}),
+                    "document_too_large",
+                ),
+            ] {
+                let request = json!({"idempotency_key":key().await,"upserts":[{"id":"a","text":"replacement"},bad]});
+                assert_eq!(
+                    writer.post(ADMIN_KEY, "books", &request).await,
+                    (413, json!({"error":code}))
+                );
+                assert_eq!(hosts::publication(&books).await.1.publication_id, before);
+            }
+            book["edition"] = json!(2);
+            let retry = json!({"upserts":[book],"idempotency_key":key().await});
+            assert_eq!(post(retry.clone()).await["upserted"], 1);
+            let updated = hosts::publication(&books).await.1.publication_id;
+            assert_ne!(first, revision(2).await);
+            assert_eq!(post(retry).await["upserted"], 1);
+            assert_eq!(hosts::publication(&books).await.1.publication_id, updated);
+            assert_eq!(post(json!({"deletes":["a"]})).await["deleted"], 1);
+            assert_eq!(read(READ_KEY, "fetch", by_id).await["documents"], json!([]));
+            drop(reader);
+
             for text in ["first", "next"] {
                 let request = json!({"upserts":[{"id":"seed","text":text,"readers":["usr:x"]}]});
                 assert_eq!(

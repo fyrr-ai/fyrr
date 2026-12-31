@@ -340,6 +340,7 @@ pub(super) async fn execute(
 ) -> Result<WriteResponse, ApiError> {
     let super::Admitted {
         key,
+        namespace_admin,
         schema,
         batches,
         room,
@@ -348,6 +349,10 @@ pub(super) async fn execute(
         spent,
         turn,
     } = held;
+    let large = body.has_large_upsert();
+    if large && key.is_none() {
+        return Err(ApiError::ROW_TOO_LARGE);
+    }
     if key.is_some() && body.settings.is_some() {
         return Err(ApiError::KEY_SCHEMA);
     }
@@ -374,11 +379,16 @@ pub(super) async fn execute(
             .as_ref()
             .filter(|(h, _)| h.content.is_some())
             .ok_or(ApiError::KEY_INVALID)?;
-        let retry = Retry::bind(head, &subject, &key, payload)?;
+        let retry = Retry::bind(head, &subject, &key, payload, large && namespace_admin)?;
         if let Some(receipt) = retry.lookup(head)? {
             drop((turn, shared_turn, room, body));
             durable(config).await?;
             return Ok(receipt);
+        }
+        // An existing receipt needs only the usual write permission.
+        // A new large write also needs namespace admin on this attempt.
+        if large && !namespace_admin {
+            return Err(ApiError::ROW_TOO_LARGE);
         }
         Some(retry)
     } else {
@@ -403,6 +413,15 @@ pub(super) async fn execute(
     };
     if changes_schema && retry.is_some() {
         return Err(ApiError::KEY_SCHEMA);
+    }
+    // A legacy key can replay a receipt but has no publication to
+    // compare. Filters would also touch documents outside the request.
+    if large
+        && (retry.as_ref().is_none_or(|r| r.issued.is_none())
+            || body.delete_where.is_some()
+            || body.patch_where.is_some())
+    {
+        return Err(ApiError::ROW_TOO_LARGE);
     }
     let (shared, alone) = if changes_schema {
         drop(shared_turn);
