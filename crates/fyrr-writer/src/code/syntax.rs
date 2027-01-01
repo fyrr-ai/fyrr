@@ -5,6 +5,14 @@ use tree_sitter::{Language, Node, ParseOptions, Parser};
 
 const PARSE_BYTES: usize = 256 * 1024;
 
+/// Why a file has no complete list of declarations. Never a writer error code.
+pub(super) enum Reason {
+    IncompleteParse,
+    ParseLimit,
+    SymbolLimit,
+    UnsupportedGrammar,
+}
+
 fn kind(node: Node<'_>) -> Option<&'static str> {
     Some(match node.kind() {
         "class_definition" | "class_declaration" | "abstract_class_declaration" => "class",
@@ -30,18 +38,15 @@ fn kind(node: Node<'_>) -> Option<&'static str> {
     })
 }
 
-pub(super) fn definitions(
-    source: &str,
-    language: Language,
-) -> Result<Vec<(usize, Value)>, &'static str> {
+pub(super) fn definitions(source: &str, language: Language) -> Result<Vec<(usize, Value)>, Reason> {
     if source.len() > PARSE_BYTES {
-        return Err("parse_limit");
+        return Err(Reason::ParseLimit);
     }
     let deadline = Instant::now() + Duration::from_millis(250);
     let mut parser = Parser::new();
     parser
         .set_language(&language)
-        .map_err(|_| "unsupported_grammar")?;
+        .map_err(|_| Reason::UnsupportedGrammar)?;
     let mut progress = |_: &tree_sitter::ParseState| {
         if Instant::now() >= deadline {
             ControlFlow::Break(())
@@ -56,9 +61,9 @@ pub(super) fn definitions(
             None,
             Some(options),
         )
-        .ok_or("parse_limit")?;
+        .ok_or(Reason::ParseLimit)?;
     if tree.root_node().has_error() {
-        return Err("incomplete_parse");
+        return Err(Reason::IncompleteParse);
     }
 
     // Visit each node once in source order. The stock tags can emit the same
@@ -69,12 +74,12 @@ pub(super) fn definitions(
     let mut declarations = Vec::new();
     'walk: loop {
         if Instant::now() >= deadline {
-            return Err("parse_limit");
+            return Err(Reason::ParseLimit);
         }
         let node = cursor.node();
         if let Some(kind) = kind(node) {
             if declarations.len() == 512 {
-                return Err("parse_limit");
+                return Err(Reason::ParseLimit);
             }
             declarations.push((node, kind));
         }
@@ -91,21 +96,21 @@ pub(super) fn definitions(
     let mut scopes: Vec<(usize, String, &str)> = Vec::new();
     for (node, mut kind) in declarations {
         if Instant::now() >= deadline {
-            return Err("parse_limit");
+            return Err(Reason::ParseLimit);
         }
         let start = node.start_byte();
         while scopes.last().is_some_and(|scope| scope.0 <= start) {
             scopes.pop();
         }
         let field = if kind == "impl" { "type" } else { "name" };
-        let name = node.child_by_field_name(field).ok_or("symbol_limit")?;
+        let name = node.child_by_field_name(field).ok_or(Reason::SymbolLimit)?;
         let local = &source[name.byte_range()];
         let stop = node
             .child_by_field_name("body")
             .map_or(node.end_byte(), |body| body.start_byte());
         let signature = &source[start..stop];
         if local.len() > 256 || signature.len() > 768 || scopes.len() >= 16 {
-            return Err("symbol_limit");
+            return Err(Reason::SymbolLimit);
         }
         if kind == "function"
             && matches!(

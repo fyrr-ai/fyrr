@@ -502,6 +502,7 @@ async fn context_definition_uses_one_complete_file() {
     for bad in [
         json!({"file_uri":uri,"definition":" "}),
         json!({"file_uri":uri,"definition":".5"}),
+        json!({"file_uri":uri,"definition":"A..5"}),
         json!({"file_uri":uri,"definition":"Cup."}),
         json!({"file_uri":"https://github.com/team/project/blob/main/x.rs","definition":"Cup"}),
     ] {
@@ -566,8 +567,8 @@ async fn context_definition_uses_one_complete_file() {
     );
     // A dot inside a name is not a scope separator.
     let dotted = uri_of("dots.ts");
-    let source = "class A { 1.5() {} [Symbol.iterator]() {} }\nclass B { 5() {} }\n";
-    let blob = "308f911c3df250b3a1e705c7cc3814b6ff2c6402";
+    let source = "class A { .5() {} 1.5() {} [Symbol.iterator]() {} }\nclass B { 5() {} }\n";
+    let blob = "4fb3e1a62d4e2edb703acccadcd6bc39796c7269";
     let reply = file(
         &dotted,
         "dots.ts",

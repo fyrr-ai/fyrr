@@ -11,7 +11,20 @@ use fyrr_core::limits::{
 use fyrr_core::mcp::{FetchOutput, FetchedDocument, MCP_CONTRACT_VERSION};
 use fyrr_reader::cli::context::Lookup;
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
+use serde::Serialize;
 use serde_json::{Value, json};
+
+/// The `status` of a lookup item. Never a writer error code.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Ok,
+    Ambiguous,
+    Incomplete,
+    NotFoundInFile,
+    StaleCursor,
+    Unavailable,
+}
 
 struct File {
     uri: String,
@@ -97,10 +110,10 @@ pub fn definition(uri: &str, name: String) -> Option<Lookup> {
 }
 
 impl File {
-    fn find(&self, output: &FetchOutput, name: &str) -> Result<Value, &'static str> {
+    fn find(&self, output: &FetchOutput, name: &str) -> Result<Value, Status> {
         let meta = &output.metadata;
         if meta.stale_version || output.document_changed {
-            return Err("stale_cursor");
+            return Err(Status::StaleCursor);
         }
         if meta.schema_version != MCP_CONTRACT_VERSION
             || meta.publication_id.is_empty()
@@ -109,21 +122,21 @@ impl File {
             || output.next_cursor.is_some()
             || output.window.is_some()
         {
-            return Err("incomplete");
+            return Err(Status::Incomplete);
         }
         let doc = match output.documents.as_slice() {
-            [] => return Err("unavailable"),
+            [] => return Err(Status::Unavailable),
             [doc] => doc,
-            _ => return Err("ambiguous"),
+            _ => return Err(Status::Ambiguous),
         };
-        let text = self.text(doc).ok_or("incomplete")?;
+        let text = self.text(doc).ok_or(Status::Incomplete)?;
         let grammar = match self.language {
             "rust" => tree_sitter_rust::LANGUAGE,
             "python" => tree_sitter_python::LANGUAGE,
             "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
             _ => tree_sitter_typescript::LANGUAGE_TSX,
         };
-        let symbols = syntax::definitions(&text, grammar.into()).map_err(|_| "incomplete")?;
+        let symbols = syntax::definitions(&text, grammar.into()).map_err(|_| Status::Incomplete)?;
         let mut matches: Vec<_> = symbols
             .into_iter()
             .map(|(_, symbol)| symbol)
@@ -140,17 +153,17 @@ impl File {
             })
             .collect();
         let mut item = match matches.len() {
-            0 => return Err("not_found_in_file"),
+            0 => return Err(Status::NotFoundInFile),
             1 => {
                 let mut symbol = matches.remove(0);
-                symbol["status"] = "ok".into();
+                symbol["status"] = json!(Status::Ok);
                 symbol
             }
             _ => {
                 let candidates: Vec<_> = matches.iter().map(|s| json!({
                     "kind":s["kind"],"qualified_name":s["qualified_name"],"source_span":s["source_span"]
                 })).collect();
-                json!({"status":"ambiguous","candidates":candidates})
+                json!({"status":Status::Ambiguous,"candidates":candidates})
             }
         };
         item["evidence"] = "syntax".into();
