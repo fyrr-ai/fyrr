@@ -112,13 +112,14 @@ pub(crate) async fn check_git_snapshot(
 /// Called only by the initialized project for its private worktree index.
 /// The caller must finish and authorize the entire scan before calling, even
 /// for an empty tree. Only this function derives deletes and predecessors.
-/// Returns the published cursor.
+/// Returns the served cursor and whether this call published it. A tree that
+/// is already served is confirmed without a write.
 pub(crate) async fn sync_git_snapshot(
     loaded: &LoadedConfig,
     renderers: Renderers,
     oid: &str,
     mut documents: Vec<DocumentChange>,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let (config, source) = tree_config(loaded).await?;
     let token = renderers.revision(oid);
     if documents.iter().any(|d| {
@@ -145,7 +146,7 @@ pub(crate) async fn sync_git_snapshot(
     let end = format!("{token}:{}", digest_json(&documents, Json::Compact));
     let (head, done) = served(&config, renderers, oid, &end).await?;
     if done {
-        return Ok(end);
+        return Ok((end, false));
     }
 
     let (config, source) = (&config, &source);
@@ -162,10 +163,10 @@ pub(crate) async fn sync_git_snapshot(
                 credentials: &Default::default(),
                 revision_orders: false,
             };
-            preparation
+            let published = preparation
                 .git_tree(&writer, renderers, &token, documents, end.clone())
                 .await?;
-            Ok(end)
+            Ok((end, published))
         })
         .await
     })
@@ -241,6 +242,7 @@ async fn publish(
 }
 
 impl Preparation<'_> {
+    /// Returns whether it published the tree, not just confirmed its cursor.
     async fn git_tree(
         &self,
         writer: &LeaseGuard,
@@ -248,7 +250,7 @@ impl Preparation<'_> {
         revision: &str,
         documents: Vec<DocumentChange>,
         end: String,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let config = self.config;
         let head = writer.head().await?;
         let pending = self.scan(&mut CommandCache::default(), &head).await?;
@@ -284,7 +286,8 @@ impl Preparation<'_> {
                 return Err(WriterError::ChangedRowsInvalid);
             }
             if pending.confirmed_waits && published(config, &head, &state).await? {
-                return self.lease.write(state).await;
+                self.lease.write(state).await?;
+                return Ok(false);
             }
         }
         let mut batch = ConnectorBatch {
@@ -342,7 +345,8 @@ impl Preparation<'_> {
         state.updated_at = fyrr_core::clock::now();
         if changes.is_empty() {
             state.cursor = Some(batch.cursor.end);
-            return self.lease.write(state).await;
+            self.lease.write(state).await?;
+            return Ok(false);
         }
         let changes: Vec<_> = changes
             .into_iter()
@@ -384,7 +388,8 @@ impl Preparation<'_> {
             },
         )
         .await?;
-        publish(config, renderers, writer, &state, count).await
+        publish(config, renderers, writer, &state, count).await?;
+        Ok(true)
     }
 }
 
@@ -437,7 +442,7 @@ mod tests {
         assert!(head().await.content.is_none());
         assert!(cursor().await.last.is_some());
         std::fs::remove_file(manifests).unwrap();
-        sync(&a, first.clone()).await.unwrap();
+        assert!(sync(&a, first.clone()).await.unwrap().1);
         let before = head().await;
         let confirmed = cursor().await;
         let digest = digest_json(&first, Json::Compact);
@@ -457,9 +462,8 @@ mod tests {
             );
         }
         assert_eq!(before.content.as_ref().unwrap().sequence, 1);
-        sync(&a, first.iter().rev().cloned().collect())
-            .await
-            .unwrap();
+        let replay = sync(&a, first.iter().rev().cloned().collect()).await;
+        assert!(!replay.unwrap().1);
         assert_eq!(head().await, before);
         assert_eq!(cursor().await, confirmed);
 
@@ -692,6 +696,26 @@ mod tests {
         sync(new, &a, &[upgraded("old.rs", &a)]).await.unwrap();
         check(&a, 2).await;
         sync(new, &b, &tree).await.unwrap();
+        check(&b, 4).await;
+
+        // Exclusive maintenance starts only from the publication that was verified.
+        let verified = head().await;
+        let maintain = async |id: &str| {
+            Box::pin(crate::maintenance::maintain_exclusive(
+                &linked.config,
+                id.into(),
+            ))
+            .await
+        };
+        let replaced = &done.content.as_ref().unwrap().publication_id;
+        assert_eq!(
+            maintain(replaced).await,
+            Err(WriterError::PublicationUnavailable)
+        );
+        assert_eq!(head().await.content, verified.content);
+        let current = &verified.content.as_ref().unwrap().publication_id;
+        let removed = maintain(current).await.unwrap();
+        assert!(removed["deleted_files"].as_u64() > Some(0));
         check(&b, 4).await;
     }
 }

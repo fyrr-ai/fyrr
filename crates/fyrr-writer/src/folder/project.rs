@@ -14,6 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod index;
+mod reclaim;
 mod snapshot;
 
 use index::Index;

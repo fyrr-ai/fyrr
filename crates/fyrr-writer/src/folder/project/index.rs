@@ -7,15 +7,19 @@ use fyrr_core::config::{LoadedConfig, Severity};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::http_api::QueryRequest;
 use fyrr_core::mcp::{Comparison, Filter, Op};
+use fyrr_core::units::ConfigDuration;
 use fyrr_reader::cli::SearchArgs;
 use fyrr_reader::search::PreparedReader;
 use std::fs::File;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
 
 pub(super) struct Index {
-    project: Project,
-    loaded: LoadedConfig,
+    pub(super) project: Project,
+    pub(super) loaded: LoadedConfig,
     directory: File,
+    /// The index root as it was when the lock was taken.
+    storage: File,
 }
 
 impl Index {
@@ -26,11 +30,7 @@ impl Index {
         if project.revision.is_none() || project.state.to_str().is_none() {
             return Err(WriterError::SourceInvalid);
         }
-        let directory = File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&project.state)
-            .map_err(|_| WriterError::StorageUnavailable)?;
+        let directory = open_directory(&project.state)?;
         directory
             .lock()
             .map_err(|_| WriterError::StorageUnavailable)?;
@@ -39,11 +39,15 @@ impl Index {
         let excludes: Vec<_> = EXCLUDES.split_ascii_whitespace().collect();
         let (_, key, text) = prepare(&root, &project.state, &excludes)
             .map_err(|_| WriterError::StorageUnavailable)?;
+        let storage = open_directory(&project.state.join("index"))?;
         directory
             .sync_all()
             .map_err(|_| WriterError::StorageUnavailable)?;
-        let loaded =
+        let mut loaded =
             fyrr_core::config::parse(&text).map_err(|_| WriterError::ConfigurationInvalid)?;
+        // Git can rebuild any copy, and no other process reads one while the
+        // lock is held. Keep old copies little longer than the fixed grace.
+        loaded.config.writer.purge_window = ConfigDuration::from_secs(61 * 60);
         if loaded
             .validate()
             .iter()
@@ -58,6 +62,7 @@ impl Index {
             project,
             loaded,
             directory,
+            storage,
         })
     }
 
@@ -65,12 +70,21 @@ impl Index {
         verify(&self.project, &self.directory)
     }
 
+    /// Also require the same index root, never a link or a replacement.
+    pub(super) fn verify_storage(&self) -> Result<()> {
+        self.verify()?;
+        if !holds(&self.storage, &self.project.state.join("index"))? {
+            return Err(WriterError::StorageUnavailable);
+        }
+        Ok(())
+    }
+
     /// The scanner owns the only call to sync_git_snapshot. Never turn
     /// inspection failure into an empty scan, or fall back to the last index.
     pub(super) async fn refresh(&self) -> Result<snapshot::Snapshot> {
         self.verify()?;
         crate::commit::create(&self.loaded.config).await?;
-        let tree = Box::pin(snapshot::refresh(&self.project, &self.loaded)).await?;
+        let tree = Box::pin(snapshot::refresh(self)).await?;
         self.verify()?;
         Ok(tree)
     }
@@ -132,16 +146,28 @@ impl Index {
     }
 }
 
-fn verify(expected: &Project, directory: &File) -> Result<()> {
-    let current = super::open().map_err(|_| WriterError::AuthorizationUnavailable)?;
+fn open_directory(path: &Path) -> Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| WriterError::StorageUnavailable)
+}
+
+/// Whether `path` itself, not the target of a link, is still `directory`.
+fn holds(directory: &File, path: &Path) -> Result<bool> {
     let held = directory
         .metadata()
         .map_err(|_| WriterError::StorageUnavailable)?;
-    let live = current
-        .state
+    let live = path
         .symlink_metadata()
         .map_err(|_| WriterError::StorageUnavailable)?;
-    if &current != expected || (live.dev(), live.ino()) != (held.dev(), held.ino()) {
+    Ok((live.dev(), live.ino()) == (held.dev(), held.ino()))
+}
+
+fn verify(expected: &Project, directory: &File) -> Result<()> {
+    let current = super::open().map_err(|_| WriterError::AuthorizationUnavailable)?;
+    if !holds(directory, &current.state)? || &current != expected {
         return Err(WriterError::AuthorizationUnavailable);
     }
     Ok(())

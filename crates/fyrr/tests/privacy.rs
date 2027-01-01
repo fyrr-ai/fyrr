@@ -45,6 +45,8 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         .find(|path| path.is_file())
         .unwrap();
     symlink(git, bin.join("git")).unwrap();
+    let clock = sandbox.output().join("clock");
+    fs::write(&clock, "0").unwrap();
     let run_git = |path: &Path, args: &[&str]| {
         let output = Command::new(bin.join("git"))
             .env_clear()
@@ -63,6 +65,7 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
             .env("HOME", &home)
             .env("PATH", &bin)
             .env("FYRR_MCP_KEY", &secret)
+            .env("FYRR_TEST_CLOCK_FILE", &clock)
             .current_dir(path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -302,14 +305,64 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     assert_eq!(search(&repo, "platby.rs"), published);
     run_git(&repo, &["checkout", "-q", "--detach"]);
     assert_eq!(search(&repo, "platby.rs"), published);
+    let data = state.join("index/namespaces/folder/dataset.lance/data");
+    // Any replaced file gets another inode or modification time.
+    let stored = || {
+        let mut files = std::collections::BTreeSet::new();
+        let mut directories = vec![state.join("index")];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(directory).unwrap().map(Result::unwrap) {
+                let meta = entry.metadata().unwrap();
+                if meta.is_dir() {
+                    directories.push(entry.path());
+                } else {
+                    files.insert((entry.path(), meta.ino(), meta.mtime(), meta.mtime_nsec()));
+                }
+            }
+        }
+        files
+    };
+    let mut first = stored();
+    first.retain(|(path, ..)| path.starts_with(&data));
+    assert!(!first.is_empty());
     commit(&repo);
     let next = search(&repo, "platby.rs");
     assert_ne!(next, published);
     run_git(&repo, &["checkout", "-qb", "nová"]);
     assert_eq!(search(&repo, "platby.rs"), next);
+
+    // A copy replaced over an hour ago goes with the next new commit, never
+    // with a search of the same one. A link in the index keeps every copy.
+    fs::write(&clock, "7200000").unwrap();
+    let before = stored();
+    assert_eq!(search(&repo, "platby.rs"), next);
+    // Without its receipt the same commit is scanned in full, still read-only.
+    let receipt = state.join("snapshot.json");
+    let linux = cfg!(target_os = "linux");
+    assert_eq!(fs::remove_file(&receipt).is_ok(), linux);
+    assert_eq!(search(&repo, "platby.rs"), next);
+    assert_eq!(receipt.is_file(), linux);
+    assert_eq!(stored(), before);
+    let link = data.join("link");
+    symlink(&bin, &link).unwrap();
     run_git(&repo, &["mv", "platby.rs", "novy.rs"]);
     commit(&repo);
     assert_ne!(search(&repo, "novy.rs"), next);
+    assert!(first.is_subset(&stored()));
+    fs::remove_file(link).unwrap();
+    commit(&repo);
+    let current = search(&repo, "novy.rs");
+    assert!(first.is_disjoint(&stored()));
+    // Nor does the file that a commit staged its rows in stay behind.
+    let versions = fs::read_dir(data.with_file_name("_versions")).unwrap();
+    let versions: Vec<_> = versions
+        .flat_map(|entry| fs::read(entry.unwrap().path()).unwrap())
+        .collect();
+    for entry in fs::read_dir(&data).unwrap() {
+        let name = entry.unwrap().file_name().into_encoded_bytes();
+        assert!(versions.windows(name.len()).any(|bytes| bytes == name));
+    }
+    assert_eq!(search(&repo, "novy.rs"), current);
     run_git(&repo, &["rm", "-q", "novy.rs", "čaj.mts"]);
     commit(&repo);
     let empty = command(&repo).args(query).output().unwrap();

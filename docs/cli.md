@@ -596,6 +596,20 @@ Each record retains its original branch or detached state. The search checks
 the current worktree and HEAD separately. A new commit updates citations even
 if the file contents did not change.
 
+Each new commit adds a copy of the worktree's index. After an index is an
+hour old, the first search or `fyrr init` at a new commit removes copies
+that were replaced over an hour ago, at most about once an hour. It first
+checks the new copy. It leaves Git, your files, private findings and the
+indexes of other worktrees alone. A search of the same commit never starts
+it, so old copies stay until you search a new one.
+
+That one command takes longer, more so for a large index, and other
+searches in the worktree wait for it. If the cleanup stops early, the command
+prints a warning and some old copies may remain. The new copy is checked
+again before the search answers. If you interrupt a command while it updates
+the index, searches in this worktree can fail with `committer_busy` for up
+to a minute.
+
 An explicit `--config`, `FYRR_CONFIG`, an existing `fyrr.toml` in the
 current directory, or any of `FYRR_READER`, `FYRR_NAMESPACE` and
 `FYRR_API_KEY` keeps the configured behavior, even if the configuration

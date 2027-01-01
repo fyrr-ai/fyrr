@@ -2,13 +2,14 @@
 mod git;
 #[cfg(test)]
 mod tests;
-use super::{Project, RENDERERS};
+use super::{Index, Project, RENDERERS, reclaim};
 use crate::prepare::{self, ContentChange, Judged};
 use crate::{Result, WriterError};
 use fyrr_core::config::{Config, LoadedConfig, PermissionsMode, SourceConfig};
 use fyrr_core::connector::{ChangeOp, DocumentChange, DocumentMetadata, SyncKind};
 use fyrr_core::limits::{Json, digest_json, record_revision, try_json_len};
 use fyrr_core::mcp::SearchHit;
+use fyrr_core::publication::ContentManifest;
 use reqwest::Url;
 use rustix::fs::{Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
@@ -531,7 +532,8 @@ impl Snapshot {
 }
 
 /// The caller holds the project lock and has created the private namespace.
-pub(super) async fn refresh(project: &Project, loaded: &LoadedConfig) -> Result<Snapshot> {
+pub(super) async fn refresh(index: &Index) -> Result<Snapshot> {
+    let (project, loaded) = (&index.project, &index.loaded);
     let current = reopen(project)?;
     check_config(&current, &loaded.config)?;
     let config = loaded.config.clone();
@@ -544,12 +546,11 @@ pub(super) async fn refresh(project: &Project, loaded: &LoadedConfig) -> Result<
     // A receipt can only confirm. Anything else is decided by a full scan.
     if let Some(receipt) = &receipt
         && inputs.as_ref() == Some(&receipt.inputs)
-        && let Ok((snapshot, _)) =
-            Box::pin(publish(project, loaded, origin.clone(), Some(receipt))).await
+        && let Ok((snapshot, _)) = Box::pin(publish(index, origin.clone(), Some(receipt))).await
     {
         return Ok(snapshot);
     }
-    let (snapshot, mut next) = Box::pin(publish(project, loaded, origin, None)).await?;
+    let (snapshot, mut next) = Box::pin(publish(index, origin, None)).await?;
     if let Some(inputs) = inputs {
         next.inputs = inputs;
         if receipt.as_ref() != Some(&next) {
@@ -562,12 +563,13 @@ pub(super) async fn refresh(project: &Project, loaded: &LoadedConfig) -> Result<
 
 /// Scan the whole commit and confirm that exactly this tree is served. With a
 /// receipt, confirm its publication instead of rendering and publishing.
+#[allow(clippy::print_stderr)]
 async fn publish(
-    project: &Project,
-    loaded: &LoadedConfig,
+    index: &Index,
     origin: Origin,
     receipt: Option<&Receipt>,
 ) -> Result<(Snapshot, Receipt)> {
+    let (project, loaded) = (&index.project, &index.loaded);
     let (current, config) = (reopen(project)?, loaded.config.clone());
     let render = receipt.is_none();
     let (snapshot, documents) =
@@ -590,16 +592,49 @@ async fn publish(
     // The sync owner binds this exact document set to the OID, finishes
     // reconciliation and confirms the commit before returning success.
     let scanned = documents.iter().map(|d| d.sections.len() as u64).sum();
-    let (cursor, rows) = if let Some(receipt) = receipt {
+    let (cursor, rows, published) = if let Some(receipt) = receipt {
         crate::python::check_git_snapshot(loaded, RENDERERS, &snapshot.revision, &receipt.cursor)
             .await?;
-        (receipt.cursor.clone(), receipt.rows)
+        (receipt.cursor.clone(), receipt.rows, false)
     } else {
-        let end =
+        let (end, published) =
             crate::python::sync_git_snapshot(loaded, RENDERERS, &snapshot.revision, documents)
                 .await?;
-        (end, scanned)
+        (end, scanned, published)
     };
+    let confirmed = receipt.map(|receipt| receipt.publication_id.as_str());
+    let mut manifest = served(loaded, &snapshot.revision, rows, confirmed).await?;
+    // Only a new publication replaces a copy. A scan of an unchanged commit,
+    // such as after losing the receipt, must not write to storage.
+    if published && reclaim::due(&loaded.config, &manifest) {
+        if let Err(error) = reclaim::run(index, manifest.publication_id).await {
+            eprintln!(
+                "warning: cleanup of old copies of this worktree's index did not finish: {error}"
+            );
+        }
+        // Maintenance can publish the same rows again. Check what it left,
+        // also after a failure, before anything is read from it.
+        crate::python::check_git_snapshot(loaded, RENDERERS, &snapshot.revision, &cursor).await?;
+        manifest = served(loaded, &snapshot.revision, rows, None).await?;
+    }
+    reopen(project)?;
+    let receipt = Receipt {
+        inputs: String::new(),
+        cursor,
+        publication_id: manifest.publication_id,
+        rows,
+    };
+    Ok((snapshot, receipt))
+}
+
+/// The served manifest, if it holds exactly the `rows` of this commit. With
+/// `confirmed`, it must also be that publication.
+async fn served(
+    loaded: &LoadedConfig,
+    revision: &str,
+    rows: u64,
+    confirmed: Option<&str>,
+) -> Result<ContentManifest> {
     let (store, root) = fyrr_storage::namespace_store(&loaded.config)?;
     let head = fyrr_storage::head_in(store.as_ref(), &root)
         .await?
@@ -609,7 +644,7 @@ async fn publish(
     let manifest = crate::commit::previous_manifest(store.as_ref(), &root, &head)
         .await?
         .ok_or(unavailable)?;
-    if receipt.is_some_and(|receipt| receipt.publication_id != pointer.publication_id)
+    if confirmed.is_some_and(|id| id != pointer.publication_id)
         || head.namespace != loaded.config.namespace.name
         || head.recovering
         || manifest.namespace != head.namespace
@@ -635,21 +670,11 @@ async fn publish(
             "source_id = {}",
             fyrr_storage::sql(&crate::apply::state_source("folder"))
         );
-        if dataset
-            .count_rows(Some(content_rows(&snapshot.revision)))
-            .await? as u64
-            != rows
+        if dataset.count_rows(Some(content_rows(revision))).await? as u64 != rows
             || dataset.count_rows(Some(markers)).await? as u64 != manifest.stats.rows - rows
         {
             return Err(unavailable);
         }
     }
-    reopen(project)?;
-    let receipt = Receipt {
-        inputs: String::new(),
-        cursor,
-        publication_id: pointer.publication_id.clone(),
-        rows,
-    };
-    Ok((snapshot, receipt))
+    Ok(manifest)
 }
