@@ -836,7 +836,8 @@ async fn context_definition_uses_one_complete_file() {
         assert_eq!(follow("poslední", &pages), refused, "{n} {field}");
     }
     // Real pages of a file around the parser's 256 KiB limit, cut inside characters.
-    // The map lists every record or only the first one.
+    // The map lists every record or only the first one. Then page four ends with a
+    // whole record below the limit, and only page five shows that the file is longer.
     let exact = "6544ce16e98b30be0ca83755cc6c4221a2df29f0";
     let over = "70cd25b789f323ff043e48815e350ff75c31e006";
     let long = "b12dcadad6f3c55bf89a9888b3d8b75ade275ace";
@@ -844,9 +845,9 @@ async fn context_definition_uses_one_complete_file() {
         (262_144, true, exact, 5, "ok"),
         (262_144, false, exact, 5, "ok"),
         (262_145, true, over, 1, "incomplete"),
-        (262_145, false, over, 4, "incomplete"),
+        (262_145, false, over, 5, "incomplete"),
         (326_028, true, long, 1, "incomplete"),
-        (326_028, false, long, 4, "incomplete"),
+        (326_028, false, long, 5, "incomplete"),
     ] {
         let end = "\nimpl Cup { fn brew() {} }";
         let fill = size - 2 - end.len();
