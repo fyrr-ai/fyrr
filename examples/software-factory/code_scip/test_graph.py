@@ -386,11 +386,12 @@ def test_python_import_values():
         (("writes.py", (102, 114)), service),
         (("writes.py", (135, 151)), service),
         (("writes.py", (172, 187)), service),
-        # Only the class mangles __w. The default writes changed at module
-        # scope, while the lambda body writes its own local stable.
-        (("writes.py", (329, 332)), service),
-        (("writes.py", (334, 339)), alternate),
-        (("writes.py", (350, 356)), service),
+        # __w and _K__w collide in K, but stay distinct at module scope.
+        (("writes.py", (239, 251)), service),
+        (("writes.py", (386, 389)), service),
+        (("writes.py", (391, 396)), alternate),
+        # The default writes changed at module scope, the lambda writes a local.
+        (("writes.py", (407, 413)), service),
     }
     assert all(e.kind == "reference" for e in graph.edges)
 

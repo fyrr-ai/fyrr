@@ -8,6 +8,9 @@ from service import retry as stable
 
 class K:
     value = __w
+    from service import retry as __w
+
+    shadow = _K__w
 
 
 def update(x=(changed := 1)):  # noqa: F811

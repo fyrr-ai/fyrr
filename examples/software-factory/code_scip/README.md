@@ -132,7 +132,9 @@ Competing writes in one scope can invalidate even a same-file reference.
 In [writes.py](fixtures/values/writes.py), `:=` in a parameter default
 rebinds `changed` in the enclosing scope. The lambda body writes its own
 `stable`. Inside a class, the graph withholds imported values and calls
-when Python can mangle the name, as with `__w` in `K`.
+when Python can mangle the name. In `K`, binding `__w` also makes an
+explicit use of `_K__w` uncertain. The two module-level imports remain
+distinct.
 
 If the Python parser reports an error, the graph keeps syntax coverage
 and can still check explicit import clauses. It withholds later imported

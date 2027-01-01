@@ -150,13 +150,32 @@ def _private_name(node):
     return text and text.startswith(b"__") and not text.endswith(b"__")
 
 
+def _mangled_name(node, prefixes):
+    # A private binding in K also shadows an explicit _K__name. Cache the
+    # innermost class prefix along shared paths through nested functions.
+    scope = node.parent
+    path = []
+    while scope not in prefixes:
+        if scope.type == "block" and scope.parent.type == "class_definition":
+            name = scope.parent.child_by_field_name("name")
+            prefix = name.text.lstrip(b"_") if name and name.text else b""
+            prefixes[scope] = b"_" + prefix if prefix else b""
+            break
+        path.append(scope)
+        scope = scope.parent
+    prefix = prefixes[scope]
+    for parent in path:
+        prefixes[parent] = prefix
+    return prefix + node.text
+
+
 def _bindings(root, path, tree):
     suffix = path.suffix
     if suffix not in _BINDINGS:
         return set(), {}, {}, {}
     captures = QueryCursor(_BINDINGS[suffix]).captures(root)
     imports = {}
-    named = set()
+    named = {}
     escaped = {n.text for n in captures.get("escape", [])}
     value_imports: dict[bytes | None, dict] = {}
     wildcards = sorted(n.start_byte for n in captures.get("wildcard", []))
@@ -187,7 +206,7 @@ def _bindings(root, path, tree):
             # same local name must not change this clause's source module.
             tree._import_clauses[name.byte_range] = origin
             local = name.child_by_field_name("alias") or name
-            named.add(local.byte_range)
+            named[local.byte_range] = local.text
             imports[local.text] = origin
             # A local name may come from different modules in the same scope.
             # Keep the actual clause so the compiler identities can be compared.
@@ -233,6 +252,18 @@ def _bindings(root, path, tree):
             "subscript_expression",
         ):
             pending.extend(node.named_children)
+    if suffix == ".py":
+        prefixes = {root: b""}
+        for text, nodes in bound.items():
+            if not _private_name(nodes[0]):
+                continue
+            for node in nodes:
+                # Only record collisions with spellings already in the file.
+                alias = _mangled_name(node, prefixes)
+                if alias != text and alias in bound:
+                    bound[alias].append(node)
+                    if node.parent.type in ("global_statement", "nonlocal_statement"):
+                        escaped.add(alias)
     rebound = {text for text, sites in bound.items() if len(sites) > 1}
     if suffix != ".py":
         return rebound, {}, {}, {}
@@ -246,7 +277,9 @@ def _bindings(root, path, tree):
         elif text in rebound or wildcards:
             writes = defaultdict(list)
             for node in nodes:
-                if node.byte_range not in named:
+                # A mangled alias competes with the explicit spelling but
+                # cannot prove a reference to it.
+                if named.get(node.byte_range) != text:
                     writes[_body(node, root)].append(node.byte_range)
             for body, spans in writes.items():
                 scopes = value_imports.get(text)
