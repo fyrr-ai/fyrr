@@ -334,6 +334,17 @@ def test_python_import_values():
     service = site(graph, "service/retry().")
     alternate = site(graph, "alternate/retry().")
     assert {(e.use[1:], e.target) for e in graph.edges} == {
+        # Lambda defaults see the class, bodies see the module. The fallback
+        # default and both occurrences of the captured retry stay uncertain.
+        (("bindings.py", (20, 25)), service),
+        (("bindings.py", (46, 59)), service),
+        (("bindings.py", (102, 115)), alternate),
+        (("bindings.py", (141, 145)), alternate),  # Direct.pick default
+        (("bindings.py", (155, 159)), service),
+        (("bindings.py", (264, 277)), service),
+        (("bindings.py", (332, 345)), alternate),
+        (("bindings.py", (385, 389)), service),
+        (("bindings.py", (474, 478)), service),  # unrelated work in the case
         (("client.py", (74, 89)), service),
         (("client.py", (120, 133)), service),
         (("client.py", (180, 193)), alternate),

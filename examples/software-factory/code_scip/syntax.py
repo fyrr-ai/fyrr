@@ -91,6 +91,10 @@ _PY_BINDINGS = """
 (import_from_statement) @from
 (wildcard_import) @wildcard
 (case_clause (case_pattern) @bind)
+((assignment left: (subscript value: (identifier) @subject)
+             type: (type (constrained_type . (type (_ (identifier) @keyword (_) @pattern)))))
+ (#eq? @subject "match")
+ (#eq? @keyword "case"))
 (type_alias_statement left: (type [(identifier) @bind (generic_type . (identifier) @bind)]))
 (assignment left: (_) @bind)
 (augmented_assignment left: (_) @bind)
@@ -189,6 +193,16 @@ def _bindings(root, path, tree):
             if statement.parent == body:
                 sites.append((name.byte_range, next_star))
     pending = captures.get("bind", [])
+    # At EOF the Python grammar can parse "match [1]: case [*x]: ..."
+    # as a subscript annotation. Only the pattern can introduce captures,
+    # including a name spelled "case". Descend through its type wrappers.
+    patterns = captures.get("pattern", [])
+    while patterns:
+        node = patterns.pop()
+        if node.type == "identifier":
+            pending.append(node)
+        else:
+            patterns.extend(node.named_children)
     bound: dict[bytes, list] = defaultdict(list)
     while pending:
         node = pending.pop()
@@ -262,9 +276,10 @@ def _import_values(node, children, imports, active, tree):
     # instead of climbing back to the module for every identifier.
     while node.start_byte < active[-1][0].start_byte:
         active.pop()
-    if node.type == "lambda" or (
-        node.type == "block" and node.parent.type in ("function_definition", "class_definition")
-    ):
+    if node.type == "lambda":
+        # Defaults are evaluated in the enclosing scope.
+        active.append((node, node.child_by_field_name("parameters")))
+    elif node.type == "block" and node.parent.type in ("function_definition", "class_definition"):
         active.append((node, None))
     elif node.type in (
         "list_comprehension",

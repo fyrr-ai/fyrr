@@ -113,7 +113,10 @@ and a matching SCIP symbol at an unconditional import. A conditional
 import alone cannot prove a later use, even if the branch always runs.
 In [scopes.py](fixtures/values/scopes.py), `step` can take the builtin
 `anext`. In a class body, only the first iterable of a comprehension or
-generator expression sees the class bindings.
+generator expression sees the class bindings. In
+[bindings.py](fixtures/values/bindings.py), the lambda default in
+`Direct.pick` sees the class import, while its body sees the module
+import. The final `case` captures `retry` and leaves `work` unchanged.
 
 In [client.py](fixtures/values/client.py),
 both imports of `work` resolve, but `handler = work` has no exact target.
@@ -125,6 +128,9 @@ quoted annotations and other cross-file attributes.
 Competing writes in one scope can invalidate even a same-file reference.
 The graph treats names declared `global` or `nonlocal` conservatively
 throughout the file. It does not simulate control flow or dynamic writes.
+Conditional definitions in the same file and package attributes replaced
+by submodules can still give incorrect targets.
+
 In [stars.py](fixtures/values/stars.py), `before` and `after` both take
 `alternate.retry`. Before a later `import *`, only direct assignments at
 module level can establish such a use. A generator or loop can see a
@@ -138,7 +144,7 @@ use `@sourcegraph/scip-python` 0.6.8 with an empty environment file
 --project-version 1 --environment env.json --output py.scip`. Normalize
 the SCIP metadata's project root to `file:///workspace` before hashing.
 For [values.scip](fixtures/values/values.scip), repeat in a separate empty
-directory with the eight [value fixtures](fixtures/values) and change the
+directory with the nine [value fixtures](fixtures/values) and change the
 output name to `values.scip`.
 
 The [parity replay](../parity/MATRIX.md) also checks Clang and Go compiler
