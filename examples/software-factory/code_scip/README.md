@@ -400,9 +400,14 @@ Java and Kotlin compile to identical static calls. Scala invokes private
 methods. JVM descriptors, Mono IL signatures and Swift 6.1.2 function
 references distinguish integer and double overloads. Interface and
 protocol dispatch stay uncertain. PHP OPcache identifies a direct
-function call. Lua loads a captured local closure into the call register.
-Neither method lookup proves a target. Both Ruby VM sends are dynamic,
-including the implicit receiver.
+function call. The method lookup stays uncertain. Both Ruby VM sends
+are dynamic, including the implicit receiver.
+
+Lua's `GETUPVAL` reads a captured variable. The excerpt omits writes to
+that variable, so the loader also checks the source. It accepts an empty
+local `retry` followed by a local `run` whose only statements are the two
+calls. The parameter cannot shadow `retry`. Rebinding invalidates the
+excerpt. The method lookup through `SELF` remains uncertain.
 
 These excerpts lack complete token spans. Only use them with the pinned
 sources and manifest. The loader pairs instructions with Tree-sitter
