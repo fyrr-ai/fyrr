@@ -1,8 +1,9 @@
-"""One private Outline collection with a read-only member."""
+"""Discover private collections and give Alice read access to just one."""
 
 import os
 import secrets
 import subprocess
+import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -30,7 +31,7 @@ const {sequelize} = require("./build/server/storage/database");
     const owner = await user("owner", "admin");
     const reader = await user("alice", "member");
     const key = await ApiKey.create({name: "index", userId: owner.id});
-    console.log(reader.id, key.value);
+    console.log(owner.id, reader.id, key.value);
     process.exit(0);
 })().catch(error => { console.error(error.name); process.exit(1); });
 """
@@ -89,7 +90,7 @@ def fixture(work: Path, marker: str):
             "until wget -qO- http://127.0.0.1:3000/_health | grep -q OK; do sleep 1; done",
         )
         output = docker("exec", app, "node", "--no-warnings", "-e", BOOTSTRAP)
-        user, key = output.splitlines()[-1].split()
+        owner, user, key = output.splitlines()[-1].split()
         session = cleanup.enter_context(requests.Session())
         session.trust_env = False
         session.headers["Authorization"] = f"Bearer {key}"
@@ -101,19 +102,65 @@ def fixture(work: Path, marker: str):
             response.raise_for_status()
             return response.json()
 
-        collection = api("collections.create", name="Private", permission=None)["data"]["id"]
-        api(
-            "documents.create", collectionId=collection, title="Handbook", text=marker, publish=True
-        )
+        def publish(name, title):
+            collection = api("collections.create", name=name, permission=None)["data"]["id"]
+            api("documents.create", collectionId=collection, title=title, text=marker, publish=True)
+            return collection, title
+
+        shared = publish("Private", "Handbook")
+        private = publish("Staff", "Restricted")
+        excluded = publish("Archive", "Archived")
+
+        def wait_published(*projects):
+            collections = api("collections.list", limit=100)["data"]
+            eligible = {
+                c["id"] for c in collections if c["ownerId"] is None and c["permission"] is None
+            }
+            if not {project for project, _ in projects} <= eligible:
+                raise AssertionError("expected private non-personal collections")
+
+            # Outline can list a collection before its document appears in the workspace.
+            deadline = time.monotonic() + 30
+            while True:
+                docs = api(
+                    "documents.list",
+                    statusFilter=["published"],
+                    sort="createdAt",
+                    direction="ASC",
+                    limit=100,
+                )["data"]
+                published = {
+                    (doc["collectionId"], doc["title"]): doc["id"]
+                    for doc in docs
+                    if marker in doc["text"]
+                }
+                missing = set(projects) - published.keys()
+                if not missing:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Outline did not publish {sorted(missing)}")
+                time.sleep(1)
+
+            # A document invisible to the owner would not test exclude.
+            readers = api("documents.users", id=published[excluded])["data"]
+            if owner not in {reader["id"] for reader in readers}:
+                raise AssertionError("expected a readable excluded document")
+
+        def add_collection():
+            added = publish("News", "Update")
+            wait_published(shared, private, excluded, added)
+            return added
 
         def restore():
-            api("collections.add_user", id=collection, userId=user, permission="read")
+            api("collections.add_user", id=shared[0], userId=user, permission="read")
 
         def revoke():
-            api("collections.remove_user", id=collection, userId=user)
+            api("collections.remove_user", id=shared[0], userId=user)
 
         restore()
+        wait_published(shared, private, excluded)
         settings = {"api_endpoint": url, "api_key": {"env": "FYRR_OUTLINE_API_KEY"}}
-        scope = {"collection_id": collection}
+        scope = {"collections": ["*"], "exclude": [excluded[0]]}
         env = {"FYRR_OUTLINE_API_KEY": key}
-        yield settings, scope, env, f"usr:outline:{host}:{user}", revoke, restore
+        control = (f"usr:outline:{host}:{owner}", shared, private, add_collection)
+        yield settings, scope, env, f"usr:outline:{host}:{user}", revoke, restore, control
