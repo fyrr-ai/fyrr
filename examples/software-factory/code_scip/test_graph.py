@@ -644,6 +644,25 @@ class Codec:
     def later(): return [compile for _ in (1,)]
     def missing(): return max
 def compile(): pass
+
+class Shelf:
+    Edge = int
+    Edge: object
+    class Edge[Edge](tuple[Edge]): saved = Edge
+    Item: object
+    class Item[Item](tuple[Item]): saved = Item
+    Tag = int
+    del Tag
+    class Tag[Tag](tuple[Tag]): saved = Tag
+    Key = int
+    class Key[Key](tuple[Key]): pass
+
+def collect():
+    class Batch:
+        def sorted(): pass
+        values = [sorted for _ in (1,)]
+collect()
+def sorted(): pass
 """
     }
     index = load(A, local, parse, artifact=manifest("local", local))
@@ -684,6 +703,16 @@ def compile(): pass
         # The first iterable sees the class. The method reads the module.
         ((2884, 2891), site(graph, "local/Codec#compile().")),
         ((2920, 2927), site(graph, "local/compile().")),
+        # Edge still has a value in Shelf. Item and Tag do not.
+        ((3082, 3086), site(graph, "local/Shelf#Edge#")),
+        ((3131, 3135), site(graph, "local/Shelf#Item#")),
+        ((3147, 3151), site(graph, "local/Shelf#Item#")),
+        ((3203, 3206), site(graph, "local/Shelf#Tag#")),
+        ((3218, 3221), site(graph, "local/Shelf#Tag#")),
+        # No capture, so the base reads the parameter directly.
+        ((3261, 3264), site(graph, "local/Shelf#Key#")),
+        # The comprehension runs inside collect before the module defines sorted.
+        ((3373, 3380), site(graph, "local/collect().")),
     }
     # SCIP omits the bound. Like Alias, it can read the later class binding.
     assert index.syntax["local.py"]._local_values[1165, 1170] is None

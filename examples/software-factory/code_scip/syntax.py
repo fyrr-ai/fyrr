@@ -188,7 +188,24 @@ def _mangled_name(node, prefixes):
     return prefix + node.text
 
 
-def _bindings(root, path, tree, prefixes):
+def _class_write(node, owner):
+    # An annotation alone leaves any earlier value in place. Only a
+    # delete directly in the class suite proves absence.
+    while node.parent.type in (
+        "tuple_pattern",
+        "tuple",
+        "list",
+        "parenthesized_expression",
+        "expression_list",
+    ):
+        node = node.parent
+    statement = node.parent
+    if statement.type == "assignment" and not statement.child_by_field_name("right"):
+        return None
+    return not (statement.type == "delete_statement" and statement.parent == owner)
+
+
+def _bindings(root, path, tree, prefixes, competing):
     suffix = path.suffix
     if suffix not in _BINDINGS:
         return set(), {}, {}, {}, {}
@@ -253,6 +270,7 @@ def _bindings(root, path, tree, prefixes):
     # Keep the conservative spelling collisions used by imports and calls
     # separate from the exact names used to check same-file values.
     aliases = {root: b""}
+    members: dict[tuple[Node, bytes], list[tuple[int, Node | bool]]] = {}
     # Type parameters bind only the name before a bound or constraint.
     for formal in captures.get("formal", []):
         params = formal.parent
@@ -268,6 +286,17 @@ def _bindings(root, path, tree, prefixes):
             bases = cls.child_by_field_name("superclasses")
             if bases:
                 prefixes[bases] = header
+                owner = _body(cls, root)
+                if _class_body(owner):
+                    parent = cls.parent
+                    if parent and parent.type == "decorated_definition":
+                        parent = parent.parent
+                    if parent == owner:
+                        key = header.get(formal.text, formal.text)
+                        members.setdefault((owner, key), []).append((cls.start_byte, formal))
+                    else:
+                        # A class inside a loop can see a previous iteration's writes.
+                        competing[formal] = []
         pending.append(formal)
         local_checks.add(formal.text)
     # Treat every name in the folded pattern as a possible write.
@@ -338,6 +367,10 @@ def _bindings(root, path, tree, prefixes):
                     targets = local_values.setdefault(key, {}) if check_local else candidates
                     uncertain = is_import or body in targets or text in escaped
                     targets[body] = None if uncertain else node
+                    if members and (body, key) in members:
+                        write = _class_write(node, body)
+                        if write is not None:
+                            members[body, key].append((node.start_byte, write))
                 if not is_import:
                     writes[body].append(node)
             if any(_class_body(body) for body in candidates):
@@ -358,6 +391,15 @@ def _bindings(root, path, tree, prefixes):
             body = _body(node, root)
             if _class_body(body):
                 local_values[text] = {body: None if node.byte_range in named else node}
+    # Check only the names used as nested class parameters. Inspect each
+    # base before the class name itself is written to the enclosing class.
+    for sites in members.values():
+        present = False
+        for _, event in sorted(sites, key=lambda site: site[0]):
+            if isinstance(event, bool):
+                present = event
+            elif present:
+                competing[event] = []
     if wildcards:
         return None, {}, value_imports, {}, local_values
     plain = {
@@ -404,7 +446,7 @@ def _scopes(name, active):
         # Annotation scopes can see an enclosing class. Nested functions,
         # classes and comprehensions cannot.
         if not (nested and _class_body(scope)):
-            yield scope
+            yield scope, nested
         if scope.type not in _GENERIC_DECLARATIONS and scope.type != "type":
             nested = True
 
@@ -463,11 +505,11 @@ def _parenthesized_annotation(binding):
     )
 
 
-def _local_target(name, scopes, active, class_scope):
+def _local_target(name, scopes, active, class_scope, competing, captured):
     root = active[0][0]
     method_body = False
     lazy = False
-    for scope in _scopes(name, active):
+    for scope, nested in _scopes(name, active):
         if scope.type in ("type", "type_alias_statement"):
             # Python 3.14 can evaluate annotations after the class body.
             lazy = True
@@ -481,6 +523,14 @@ def _local_target(name, scopes, active, class_scope):
         if scope not in scopes:
             continue
         binding = scopes[scope]
+        if binding in competing:
+            # A captured type parameter can read an enclosing class member
+            # in a base. A shadowing parameter declaration is not a capture.
+            if nested:
+                if scopes.get(_body(name, root)) != name:
+                    captured.add(binding)
+            elif scope.child_with_descendant(name) == scope.child_by_field_name("superclasses"):
+                competing[binding].append(name.byte_range)
         if binding and _class_body(scope):
             if _parenthesized_annotation(binding):
                 continue
@@ -494,7 +544,9 @@ def _local_target(name, scopes, active, class_scope):
     return None
 
 
-def _value_uses(node, children, values, active, tree, in_class, local, prefixes):
+def _value_uses(
+    node, children, values, active, tree, in_class, local, prefixes, competing, captured
+):
     # The walk visits siblings right to left. Keep the enclosing scopes
     # instead of climbing back to the module for every identifier.
     while node.start_byte < active[-1][0].start_byte:
@@ -528,12 +580,12 @@ def _value_uses(node, children, values, active, tree, in_class, local, prefixes)
         if text in local:
             key = _mangled_name(name, prefixes) if _private_name(name) else text
             tree._local_values[name.byte_range] = _local_target(
-                name, local.get(key, {}), active, in_class
+                name, local.get(key, {}), active, in_class, competing, captured
             )
         if text not in values or (in_class and _private_name(name)):
             continue
         scopes = values[text]
-        for scope in _scopes(name, active):
+        for scope, _ in _scopes(name, active):
             if scope in scopes:
                 clause = _value_clause(scopes[scope], name.byte_range, node, active[0][0])
                 if clause is not None:
@@ -680,10 +732,14 @@ def syntax(path, root):
     tags = QueryCursor(_TAGS[grammar]).captures(root) if grammar in _TAGS else {}
     result = Syntax({}, {})
     prefixes = {root: b""}
-    rebound, imports, value_imports, plain, local = _bindings(root, path, result, prefixes)
+    competing: dict[Node, list[Span]] = {}
+    rebound, imports, value_imports, plain, local = _bindings(
+        root, path, result, prefixes, competing
+    )
     stable = not root.has_error and rebound is not None
     imported_calls = {}
     active = [(root, None)]
+    captured: set[Node] = set()
     tagged_definitions = {
         # C and C++ tag the declarator inside a function definition.
         (
@@ -715,7 +771,18 @@ def syntax(path, root):
         for child in children:
             pending.append((child, in_class))
         if value_imports or local:
-            _value_uses(node, children, value_imports, active, result, in_class, local, prefixes)
+            _value_uses(
+                node,
+                children,
+                value_imports,
+                active,
+                result,
+                in_class,
+                local,
+                prefixes,
+                competing,
+                captured,
+            )
         if plain and node.type == "attribute":
             obj = node.child_by_field_name("object")
             attr = node.child_by_field_name("attribute")
@@ -767,6 +834,11 @@ def syntax(path, root):
                 imported_calls[target.byte_range] = imports[target.text]
             if node.byte_range in expressions:
                 tagged.add(target.byte_range)
+    # Captures can occur on either side of a base in the tree walk.
+    for formal in captured:
+        for span in competing[formal]:
+            result._local_values[span] = None
+
     # C, C++ and the pinned TypeScript wheels have no call query.
     result.tagged_definitions = tagged_definitions
     if grammar in _TAGS and grammar not in (_TS, _TSX, _C, _CPP):
