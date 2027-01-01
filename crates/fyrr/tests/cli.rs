@@ -467,6 +467,222 @@ async fn check_cli_proxy(
 const HANDOFF_ID: &str = "0123456789abcdef0123456789abcdef";
 const FINDING: &str = r#"{"text":"Čaj 📦","reason":"timeout","evidence_refs":["košík"]}"#;
 
+#[cfg(feature = "writer")]
+#[test]
+fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::io::Seek;
+    use std::process::Command;
+
+    let sandbox = common::Sandbox::new("handoff-local");
+    let repo = sandbox.output().join("cwd");
+    let home = sandbox.output().join("home");
+    let source = repo.join("src/čaj 1");
+    fs::create_dir(repo.join("src")).unwrap();
+    fs::write(&source, "evidence").unwrap();
+    fs::write(repo.join("košík"), "test").unwrap();
+    let finding = FINDING.replace(r#""košík""#, r#""košík","src/čaj 1""#);
+    let command = |dir: &Path| {
+        let mut cmd = Command::new(common::binary());
+        cmd.env_clear()
+            .env("HOME", &home)
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .current_dir(dir);
+        cmd
+    };
+    let run_at = |dir: &Path, args: &[&str], body: &str, code: i32| {
+        let mut input = fs::File::open(sandbox.input("finding.json", body)).unwrap();
+        let out = command(&dir.join("src"))
+            .args(args)
+            .stdin(input.try_clone().unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{:?}", text(&out));
+        if code == EXIT_CONFIG {
+            assert_eq!(
+                input.stream_position().unwrap(),
+                0,
+                "consumed stdin before setup"
+            );
+        }
+        let (reply, other) = if code == 0 {
+            (out.stdout, out.stderr)
+        } else {
+            (out.stderr, out.stdout)
+        };
+        assert!(other.is_empty());
+        serde_json::from_slice::<Value>(&reply).unwrap()
+    };
+    let run = |args: &[&str], body: &str, code: i32| run_at(&repo, args, body, code);
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .env_clear()
+                .env("HOME", &home)
+                .current_dir(&repo)
+                .args(["-c", "user.name=fixture", "-c", "user.email=fixture"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "evidence"]);
+    git(&["worktree", "add", "-q", "--detach", "../linked"]);
+    git(&["clone", "-q", "--no-hardlinks", ".", "../clone"]);
+    let linked = sandbox.output().join("linked");
+    let clone = sandbox.output().join("clone");
+    let id = HANDOFF_ID;
+    let save = ["remember", "--id", id];
+    assert_eq!(
+        run(&save, &finding, EXIT_CONFIG)["error"],
+        "configuration_invalid"
+    );
+    for dir in [&linked, &clone] {
+        assert!(command(dir).arg("init").output().unwrap().status.success());
+    }
+    assert_eq!(run(&["recall", "bad"], "", 2)["error"], "invalid_input");
+    let saved = json!({"id":id,"version":1,"status":"saved"});
+    assert_eq!(run_at(&linked, &save, &finding, 0), saved);
+    let recall = ["recall", id];
+    let denied = json!({"error":"withheld"});
+    assert_eq!(run_at(&clone, &recall, "", 1), denied);
+    // Only the detached worktree ran init in this repository.
+    assert_eq!(run(&recall, "", 0)["text"], "Čaj 📦");
+    fs::write(&source, "different in this checkout").unwrap();
+    assert_eq!(run(&recall, "", 1), denied);
+    assert_eq!(run_at(&linked, &recall, "", 0)["text"], "Čaj 📦");
+    fs::write(&source, "evidence").unwrap();
+    // Pause the permission check after startup. The linked worktree must
+    // be able to withdraw before Git returns, and the reader must see it.
+    let paused_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert_eq!(
+        run(&["remember", "--id", paused_id], &finding, 0)["version"],
+        1
+    );
+    let gate = sandbox.input(
+        "git",
+        r#"#!/bin/sh
+if [ "$3 $4" = "worktree list" ]; then
+    if [ -f "$HOME/first" ]; then
+        : > "$HOME/paused"
+        i=0
+        while [ ! -f "$HOME/release" ]; do
+            i=$((i + 1))
+            [ "$i" -lt 1000 ] || exit 1
+            sleep 0.02
+        done
+    fi
+    : > "$HOME/first"
+fi
+PATH=${PATH#*:} exec git "$@"
+"#,
+    );
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let paths =
+        std::iter::once(gate.parent().unwrap().to_owned()).chain(std::env::split_paths(&path));
+    let paused = command(&repo)
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .args(["recall", paused_id])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    common::wait_until(
+        "second Git check",
+        Duration::from_secs(10),
+        Duration::from_millis(10),
+        || {
+            home.join("paused")
+                .exists()
+                .then_some(())
+                .ok_or("still running")
+        },
+    );
+    let withdrawn = command(&linked)
+        .args(["remember", "--id", paused_id, "--withdraw", "1"])
+        .output()
+        .unwrap();
+    fs::write(home.join("release"), "").unwrap();
+    let out = paused.wait_with_output().unwrap();
+    assert!(withdrawn.status.success(), "{:?}", text(&withdrawn));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+        denied
+    );
+    git(&["worktree", "remove", "../linked"]);
+    assert_eq!(run(&recall, "", 0)["text"], "Čaj 📦");
+    assert_eq!(run(&save, &finding, 0), saved);
+    let database = sandbox
+        .written_files()
+        .into_iter()
+        .find(|p| p.ends_with("memory.sqlite"))
+        .unwrap();
+    // Missing repository state cannot authorize reads. Even explicit setup
+    // must not publish old memory under an unfinished registration.
+    let active = database.parent().unwrap().parent().unwrap();
+    let pending = active.with_extension("pending");
+    fs::rename(active, &pending).unwrap();
+    assert_eq!(
+        run(&recall, "", EXIT_CONFIG)["error"],
+        "configuration_invalid"
+    );
+    assert_eq!(
+        command(&repo).arg("init").output().unwrap().status.code(),
+        Some(EXIT_CONFIG)
+    );
+    assert!(!active.exists());
+    fs::rename(pending, active).unwrap();
+    let original = fs::read(&database).unwrap();
+    let edit = ["remember", "--id", id, "--replace", "1"];
+    let body = r#"{"text":"oprava","reason":"retry"}"#;
+    assert_eq!(run(&edit, body, 0)["version"], 2);
+    assert_eq!(run(&edit, body, 0)["version"], 2);
+    assert_eq!(run(&save, &finding, 1)["error"], "stale_edit");
+    assert_eq!(run(&recall, "", 0)["text"], "oprava");
+    let corrected = fs::read(&database).unwrap();
+    fs::write(&database, original).unwrap();
+    assert_eq!(run(&recall, "", 1), denied);
+    assert_eq!(run(&save, &finding, 1), denied);
+    fs::write(&database, &corrected).unwrap();
+    assert_eq!(run(&recall, "", 0)["text"], "oprava");
+    fs::write(&source, "changed").unwrap();
+    assert_eq!(run(&recall, "", 1), denied);
+    fs::remove_file(&source).unwrap();
+    assert_eq!(run(&["remember", "--id", id, "--inspect"], "", 1), denied);
+    let withdraw = ["remember", "--id", id, "--withdraw", "2"];
+    assert_eq!(run(&withdraw, "", 0)["status"], "withdrawn");
+    fs::write(&source, "evidence").unwrap();
+    fs::write(&database, corrected).unwrap();
+    assert_eq!(run(&recall, "", 1), denied);
+    assert_eq!(run(&withdraw, "", 0)["status"], "withdrawn");
+    assert_eq!(run(&save, &finding, 1), denied);
+
+    // Matching evidence in a replacement clone cannot authorize the
+    // previous clone's findings, even before anyone reruns init.
+    assert_eq!(run_at(&clone, &save, &finding, 0), saved);
+    fs::remove_dir_all(&clone).unwrap();
+    git(&["clone", "-q", "--no-hardlinks", ".", "../clone"]);
+    assert_eq!(
+        run_at(&clone, &recall, "", EXIT_CONFIG)["error"],
+        "configuration_invalid"
+    );
+    assert_eq!(
+        command(&clone).arg("init").output().unwrap().status.code(),
+        Some(EXIT_CONFIG)
+    );
+    assert_eq!(run(&recall, "", 1), denied);
+}
+
 #[tokio::test]
 async fn handoff_proxy_routing() {
     let sandbox = common::Sandbox::new("handoff-proxy");

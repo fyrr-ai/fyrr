@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 pub mod project;
 
-const EXCLUDES: &str = ".git node_modules .venv target .env* *.env .ssh .gnupg \
+pub(crate) const EXCLUDES: &str = ".git node_modules .venv target .env* *.env .ssh .gnupg \
     id_rsa* id_dsa* id_ecdsa* id_ed25519* *.pem *.key *.p12 *.pfx *.ppk *.p8 *.der *.asc";
 
 /// Publish only a complete file. The directory lock serializes setup, not serving.

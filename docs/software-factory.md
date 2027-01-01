@@ -10,14 +10,39 @@ editing the gateway. [Connect your AI client](connect.md) or
 
 **Development CLI (needs v0.3.0).** Both the full and reader-only builds
 can [search and reopen citations](cli.md#fyrr-context) through a configured
-HTTP reader. Both also provide `remember`, `send` and `recall` as clients
-of a [custom runner](#connect-a-runner). Neither build includes that service.
+HTTP reader. The full build also supports [private findings](#save-a-private-finding)
+in initialized Git worktrees. Both builds require a [custom runner](#connect-a-runner)
+for delivery to another person.
 
 **Checkout examples.** The payment exercise uses Python to keep a failed
 check outside the sandbox. The [client launchers](#start-a-coding-client-with-history),
-task memory, learning and delivery examples require your own runner.
+shared task memory, learning and delivery examples require your own runner.
 The [installed tasks](../examples/software-factory/parity/MATRIX.md#installed-tasks)
 remain untested with Claude Code, Codex and Gemini CLI.
+
+## Save a private finding
+
+Use the full development binary with Git and a local commit. Leave
+`FYRR_HANDOFF` and `FYRR_HANDOFF_KEY` unset. Run [`fyrr init`](cli.md#fyrr-init)
+once in a new repository. This also covers existing readable linked worktrees
+with verified commits. Run it in any worktree added later. Setup leaves
+learning off and does not index files, start a service or register clients.
+
+Try this in a worktree with a readable `README.md` at its root.
+
+```bash
+fyrr init
+printf '%s\n' '{"text":"Check the setup steps","reason":"New checkout","evidence_refs":["README.md"]}' | fyrr remember
+```
+
+Copy the printed `id` value without quotes. In any initialized worktree of
+the same repository under your OS account, run `fyrr recall ID` with that
+value in place of `ID`. A separate clone has its own findings.
+
+The [private finding](cli.md#private-findings-in-git) expires 24 hours after
+creation. Removing the original linked worktree leaves the finding intact.
+If any cited file is missing, unreadable or changed in the receiving
+worktree, recall returns `withheld` for the whole finding.
 
 ## Try the payment ticket locally
 
@@ -513,12 +538,12 @@ job. On every recall, check the original and current audience, repository
 access and every cited source. If the incident grant lapses, withhold the
 whole finding, including its title, count and hints.
 
-Before using the [worker commands](cli.md#fyrr-remember) in either
-development build, [provide a runner callback](../examples/software-factory/handoff/README.md#connect-the-runner).
-The commands post to `FYRR_HANDOFF`, using the worker's
-`FYRR_HANDOFF_KEY` as a bearer token. They open neither `fyrr.toml` nor
-local storage. Without the callback URL and key they return
-`configuration_invalid`. The four reader MCP tools stay read-only.
+For this team workflow, [provide a runner callback](../examples/software-factory/handoff/README.md#connect-the-runner).
+Both builds post to `FYRR_HANDOFF` using the worker's `FYRR_HANDOFF_KEY`
+as a bearer token. Setting either variable selects [remote handoff](cli.md#remote-handoff).
+An incomplete setup returns `configuration_invalid` without falling back
+to local findings. The reader-only build always needs the runner for
+`remember`, `send` and `recall`. The four reader MCP tools stay read-only.
 
 To save “Retry with the original key” privately, run `fyrr remember` with
 one JSON object on stdin. Include `text`, `reason` and `evidence_refs`

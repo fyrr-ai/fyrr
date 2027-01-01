@@ -51,6 +51,7 @@ mod keys;
 pub mod lease;
 mod maintenance;
 mod membership;
+pub mod memory;
 pub mod prepare;
 mod providers;
 mod python;

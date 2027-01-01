@@ -150,6 +150,9 @@ fn main() -> ExitCode {
     };
     match &cli.command {
         Command::Context(args) => fyrr_reader::cli::context::run(args),
+        #[cfg(feature = "writer")]
+        Command::Handoff(command) => command.run_with_local(fyrr_writer::memory::open_local),
+        #[cfg(not(feature = "writer"))]
         Command::Handoff(command) => command.run(),
         Command::Search(args) => {
             apply_reader_environment();

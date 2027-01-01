@@ -90,8 +90,9 @@ local commits. They share repository state under
 restore removed directories. For an older setup or a worktree added later,
 run `fyrr init` in that worktree.
 
-Removing a linked worktree leaves the shared directory intact. A separate
-clone at a new path gets its own repository state.
+Removing a linked worktree leaves your [private findings](#fyrr-remember)
+in the shared directory. A separate clone at a new path gets its own
+repository state.
 
 Keep the state directory (by default `~/.local/state`) outside the worktrees.
 Setup refuses your home directory and its parents as worktree roots. If
@@ -301,10 +302,9 @@ pinned Git blob.
 
 ## `fyrr remember`
 
-**Needs v0.3.0.** Both builds can save a private task note, [send a finding](#fyrr-send)
-or [recall it](#fyrr-recall) through a [trusted runner](../examples/software-factory/handoff/README.md).
-The runner binds each worker to a job, its allowed readers and its deadline.
-These commands never open local storage. The four reader MCP tools stay read-only.
+**Needs v0.3.0.** The full binary saves private findings locally after
+[`fyrr init`](#fyrr-init). Both builds can use a [trusted runner](../examples/software-factory/handoff/README.md)
+for task notes and [delivery](#fyrr-send). The four reader MCP tools stay read-only.
 
 | Command | Effect |
 | --- | --- |
@@ -313,21 +313,64 @@ These commands never open local storage. The four reader MCP tools stay read-onl
 | `remember --id ID --replace VERSION` | Replace text and reason from stdin, keeping the audience and sources. |
 | `remember --id ID --withdraw VERSION` | Stop further pickup without reading stdin. |
 
+### Private findings in Git
+
+Use the full binary in a repository with a local commit. Leave both
+`FYRR_HANDOFF` and `FYRR_HANDOFF_KEY` unset. Run the following in a
+worktree with a readable `README.md` at its root. When prompted, paste
+the printed `id` value without quotes and press Enter.
+
+```sh
+fyrr init
+printf '%s\n' '{"text":"Check the setup steps","reason":"New checkout","evidence_refs":["README.md"]}' | fyrr remember
+printf 'Finding ID? '
+IFS= read -r id
+fyrr recall "$id"
+fyrr remember --id "$id" --inspect
+printf '%s\n' '{"text":"Review the prerequisites","reason":"Setup changed"}' | fyrr remember --id "$id" --replace 1
+fyrr remember --id "$id" --withdraw 2
+```
+
+List 1 to 16 regular files relative to the worktree root, up to 8 MiB
+in total. Use `/` between components. Links, excluded names such as
+`.env` and `.git`, parent paths and external references are refused.
+Every read checks the files in the receiving worktree. A missing,
+unreadable or changed file withholds the entire finding. Restoring the
+same bytes at the same path can make it readable again.
+
+The private SQLite database stores the note, cited paths, content hashes,
+originating worktree, branch or detached state and commit. It belongs to
+your OS account. Keep secrets out of the input. The stored record must
+fit in 16 KiB. It expires 24 hours after creation, including across edits
+and retries. Expiry is enforced on access. Withdrawal clears the record
+and keeps its ID retired.
+
+To restore a local backup, stop all clients and replace only
+`memory.sqlite` in the same private repository directory. Leave the live
+`memory.guard` in place. It records ownership, versions, deadlines,
+checksums and retired IDs. A backup can recover only records matching
+that current state. Missing corrections stay unavailable. Restoring both
+files or rolling back the whole machine can undo withdrawals.
+
+### Remote handoff
+
+Setting either variable selects remote use even if the value is empty.
 The runner sets `FYRR_HANDOFF` to its callback URL and supplies `FYRR_HANDOFF_KEY`
 as a per-worker bearer token of visible ASCII characters without spaces. Use HTTPS
 or HTTP on a numeric loopback address. Omit credentials, query and fragment.
 Loopback HTTP bypasses proxies. HTTPS respects [proxy settings](network.md).
 The CLI sends one POST with a 15-second timeout and follows no redirects.
 
+### Input, retries and exit codes
+
+The CLI checks local setup or remote configuration before validating IDs
+or reading stdin. Missing configuration gives exit code 78.
+
 For a new note or send, pass one UTF-8 JSON object on stdin, at most 16 KiB
 including escapes. Use nonblank text and reason and list every source in
 `evidence_refs`. For a replacement, omit `evidence_refs`. Extra fields are refused.
 
-```sh
-printf '%s\n' '{"text":"Čaj 📦","reason":"timeout","evidence_refs":["incident:7"]}' | fyrr remember
-```
-
-The runner generates an ID unless you supply one. To retry safely after losing a
+A new finding gets an ID unless you supply one. To retry safely after losing a
 reply, generate and save a random ID of 32 lowercase hexadecimal digits before
 the first request. Repeat the same command with the same ID and input. For edits
 and withdrawals use the current positive version from `--inspect`.
@@ -339,10 +382,10 @@ Check the returned `id`, `version` and `status`. A note is `saved`, a delivery i
 
 | Exit | Result |
 | --- | --- |
-| 0 | HTTP 200 with a JSON object of at most 32 KiB and no `error` field, on stdout. |
-| 1 | `withheld` for unknown or denied references, `stale_edit` for a version conflict, or `unavailable` for a runner failure. Transport failures, redirects, malformed or oversized replies and unrecognized errors give `runner_unavailable`. |
+| 0 | A JSON object on stdout. Remote success requires HTTP 200 with a JSON object of at most 32 KiB. |
+| 1 | `withheld` for unknown, expired or denied references, `stale_edit` for a version conflict, or `unavailable` for a storage or runner failure. Transport failures, redirects, malformed or oversized replies and unrecognized errors give `runner_unavailable`. |
 | 2 | `invalid_input` for invalid input or `invalid_request` for a rejected request. Command syntax errors print usage. |
-| 78 | `configuration_invalid` for a missing or invalid endpoint or token. No connection is made. |
+| 78 | `configuration_invalid` for an uninitialized or invalid local project, or a missing or invalid remote endpoint or token. No connection is made. |
 
 Errors other than usage print only a code such as `{"error":"withheld"}` on
 stderr. The same error codes apply to HTTP 200, 4xx and 5xx runner errors.
@@ -353,7 +396,8 @@ stderr. The same error codes apply to HTTP 200, 4xx and 5xx runner errors.
 | --- | --- |
 | `send RECIPIENT [--conclusion] [--id ID]` | Send one finding to an allowed agent or the current `reviewer`. |
 
-Use the [same environment, stdin and retry rules as remember](#fyrr-remember).
+Sending requires a [remote handoff](#remote-handoff). Use the
+[same input and retry rules as remember](#input-retries-and-exit-codes).
 Give a single name of at most 128 bytes in UTF-8 without whitespace or control
 characters. Only the opaque ID goes to the inbox. With `--conclusion`, pickup
 requires an independent pass. Reviewers always need that pass.
@@ -364,7 +408,9 @@ requires an independent pass. Reviewers always need that pass.
 | --- | --- |
 | `recall ID` | Read the current text and reason under live grants without stdin. |
 
-Use the [same runner and exit codes as remember](#fyrr-remember). The runner
+Use the [same local or remote setup and exit codes as remember](#fyrr-remember).
+Locally, run the command in any initialized worktree of the same repository
+under your OS account. For remote requests, the runner
 checks assignment, revision, branch, lifetime and access to every source again.
 A new assignee does not inherit the previous worker's findings.
 

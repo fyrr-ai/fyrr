@@ -1,4 +1,4 @@
-//! Worker commands for the trusted runner. Only the runner knows the job and grants.
+//! Private findings in a local project or through a trusted runner.
 use super::fail;
 use fyrr_core::{config::secure_url, exit};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ const MAX_INPUT: u64 = 16 * 1024;
 pub enum Command {
     /// Save a private task note from stdin JSON, or manage an existing finding.
     ///
-    /// Set FYRR_HANDOFF and FYRR_HANDOFF_KEY in the worker environment.
+    /// Use the full binary after init or set FYRR_HANDOFF and FYRR_HANDOFF_KEY.
     Remember {
         /// Stable reference for retries or an existing finding.
         #[arg(long)]
@@ -42,23 +42,29 @@ pub enum Command {
         #[arg(long)]
         id: Option<String>,
     },
-    /// Read a finding through the runner under current grants.
+    /// Read a finding under current access rules.
+    ///
+    /// Use the full binary after init or set FYRR_HANDOFF and FYRR_HANDOFF_KEY.
     Recall { id: String },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Finding {
-    text: String,
-    reason: String,
-    evidence_refs: Vec<String>,
+pub struct Finding {
+    pub text: String,
+    pub reason: String,
+    pub evidence_refs: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Edit {
-    text: String,
-    reason: String,
+pub struct Edit {
+    pub text: String,
+    pub reason: String,
+}
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl Command {
@@ -67,9 +73,7 @@ impl Command {
             Self::Remember { id, .. } | Self::Send { id, .. } => id.as_deref(),
             Self::Recall { id } => Some(id.as_str()),
         };
-        if let Some(id) = id
-            && (id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        {
+        if id.is_some_and(|id| !valid_id(id)) {
             return None;
         }
         let mut body = Value::Null;
@@ -120,6 +124,29 @@ impl Command {
         Some(json!({"id": id, "argv": argv, "body": body}))
     }
 
+    #[cfg(feature = "writer-support")]
+    pub fn run_with_local<F: FnOnce(Value) -> Value>(
+        &self,
+        open: impl FnOnce() -> Option<F>,
+    ) -> ExitCode {
+        // Even a partial, empty or non-UTF-8 remote configuration is explicit.
+        if std::env::var_os("FYRR_HANDOFF").is_some()
+            || std::env::var_os("FYRR_HANDOFF_KEY").is_some()
+            || matches!(self, Self::Send { .. })
+        {
+            return self.run();
+        }
+        // Match the remote path: reject missing setup before checking an ID
+        // or waiting for the caller to finish writing to stdin.
+        let Some(local) = open() else {
+            return fail(exit::CONFIG, "configuration_invalid");
+        };
+        let Some(request) = self.request() else {
+            return fail(exit::USAGE, "invalid_input");
+        };
+        Self::show(local(request))
+    }
+
     pub fn run(&self) -> ExitCode {
         let key = std::env::var("FYRR_HANDOFF_KEY").unwrap_or_default();
         let Some(url) = secure_url(&std::env::var("FYRR_HANDOFF").unwrap_or_default())
@@ -138,6 +165,10 @@ impl Command {
         let Some(reply) = reply else {
             return fail(exit::FAILURE, "runner_unavailable");
         };
+        Self::show(reply)
+    }
+
+    fn show(reply: Value) -> ExitCode {
         // Never echo arbitrary runner diagnostics or error details.
         if let Some(error) = reply.get("error") {
             return match error.as_str() {
