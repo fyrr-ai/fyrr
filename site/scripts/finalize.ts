@@ -54,7 +54,7 @@ await writeFile('dist/llms.txt', [
   '',
   '> fyrr gives software factories the history behind a ticket. Before changing payment retries, a worker can search indexed reviews under its own permissions.',
   '',
-  'fyrr is open source (Apache-2.0). It indexes documents, chats, tickets and code in a folder or an S3 bucket. The HTTP reader checks access before ranking. Its read-only MCP tools in v0.2.1 are search, fetch, list_filters and aggregate. The development CLI requires a custom runner for task memory and delivery. Recovery and handoff between installed clients remain untested.',
+  'fyrr is open source (Apache-2.0). It indexes documents, chats, tickets and code in a folder or an S3 bucket. The HTTP reader checks access before ranking. Its read-only MCP tools in v0.2.1 are search, fetch, list_filters and aggregate. The full development build supports private local findings after you run fyrr init once for a repository and its existing linked worktrees. Both builds require a custom runner for delivery. Recovery and handoff between installed clients remain untested.',
   '',
   '## Overview',
   '',

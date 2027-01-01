@@ -13,6 +13,21 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+/// The current worktree and its private, user-owned state directory.
+#[derive(Debug)]
+pub struct Project {
+    pub root: PathBuf,
+    /// State private to this worktree.
+    pub state: PathBuf,
+    /// Repository state shared with other verified worktrees.
+    pub shared: PathBuf,
+    pub worktree_id: String,
+    /// Full symbolic ref, or None for a detached HEAD.
+    pub branch: Option<String>,
+    /// Full object ID, or None for an unborn branch.
+    pub revision: Option<String>,
+}
+
 fn git(home: &Path, cwd: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
     // Inherited GIT_DIR, GIT_WORK_TREE and configuration overrides must not
     // select another project's state. Never forward Git diagnostics to a client.
@@ -146,7 +161,7 @@ fn worktree(home: &Path, cwd: &Path) -> io::Result<(Identity, Identity)> {
 
 // Read only this worktree's HEAD as UTF-8. Git may also list paths and
 // lock reasons containing arbitrary bytes in unrelated worktrees.
-fn head(home: &Path, root: &Identity, list: &[u8]) -> io::Result<bool> {
+fn head(home: &Path, root: &Identity, list: &[u8]) -> io::Result<(Option<String>, Option<String>)> {
     let mut fields = list.split(|b| *b == 0);
     fields
         .find(|line| line.strip_prefix(b"worktree ") == Some(root.path.as_os_str().as_bytes()))
@@ -160,25 +175,29 @@ fn head(home: &Path, root: &Identity, list: &[u8]) -> io::Result<bool> {
     if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(ErrorKind::InvalidData.into());
     }
-    let attached = match fields.next().flatten() {
-        Some("detached") => false,
-        Some(line) if line.starts_with("branch refs/heads/") => true,
+    let branch = match fields.next().flatten() {
+        Some("detached") => None,
+        Some(line) if line.starts_with("branch refs/heads/") => {
+            Some(line["branch ".len()..].to_owned())
+        }
         _ => return Err(ErrorKind::InvalidData.into()),
     };
-    if attached && oid.bytes().all(|c| c == b'0') {
-        return Ok(false);
-    }
-    // A ref alone does not prove that this clone has the commit.
-    let commit = git(
-        home,
-        &root.path,
-        &["rev-parse", "--verify", "HEAD^{commit}"],
-    )
-    .map_err(|_| io::Error::other("check that the HEAD commit is available locally"))?;
-    if commit.strip_suffix(b"\n") != Some(oid.as_bytes()) {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    Ok(true)
+    let revision = if oid.bytes().all(|c| c == b'0') && branch.is_some() {
+        None
+    } else {
+        // A ref alone does not prove that this clone has the commit.
+        let commit = git(
+            home,
+            &root.path,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+        )
+        .map_err(|_| io::Error::other("check that the HEAD commit is available locally"))?;
+        if commit.strip_suffix(b"\n") != Some(oid.as_bytes()) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Some(oid.to_owned())
+    };
+    Ok((branch, revision))
 }
 
 fn registered(home: &Path, cwd: &Path, base: &Path) -> io::Result<Vec<u8>> {
@@ -249,7 +268,7 @@ fn lock_directory(path: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
-fn bind(binding: &Path, source: &Identity, id: &str, create: bool) -> io::Result<()> {
+fn bind(binding: &Path, source: &Identity, id: &str, create: bool) -> io::Result<PathBuf> {
     directory(binding, create)?;
     let lock = lock_directory(binding)?;
     source.verify()?;
@@ -270,7 +289,7 @@ fn bind(binding: &Path, source: &Identity, id: &str, create: bool) -> io::Result
         lock.sync_all()?;
     }
     source.verify()?;
-    Ok(())
+    Ok(state)
 }
 
 // Under the setup lock, publish both levels together. An interrupted mkdir
@@ -344,7 +363,8 @@ fn register_linked(
         let Ok((root, other)) = worktree(home, path) else {
             continue;
         };
-        if root != peer || other != *common || !matches!(head(home, &peer, list), Ok(true)) {
+        if root != peer || other != *common || !matches!(head(home, &peer, list), Ok((_, Some(_))))
+        {
             continue;
         }
         let id = tree_id(&common.key, &peer);
@@ -355,7 +375,7 @@ fn register_linked(
     Ok(())
 }
 
-fn setup() -> io::Result<()> {
+fn resolve(create: bool) -> io::Result<Project> {
     let home = env::home_dir()
         .ok_or(ErrorKind::InvalidInput)?
         .canonicalize()?;
@@ -369,24 +389,29 @@ fn setup() -> io::Result<()> {
         )
     })?;
     let base = state_base(&home);
-    head(&home, &root, &registered(&home, &cwd, &base)?)?;
-    private_directory(&base)?;
+    if create {
+        head(&home, &root, &registered(&home, &cwd, &base)?)?;
+    }
+    directory(&base, create)?;
     let base = base.canonicalize()?;
     let repository = &common.key;
     let worktree_id = tree_id(repository, &root);
     let repositories = base.join("repositories");
     let projects = base.join("projects");
-    private_directory(&repositories)?;
-    private_directory(&projects)?;
+    directory(&repositories, create)?;
+    directory(&projects, create)?;
     let active = slot(&repositories, &common.path);
     let pending = active.with_extension("pending");
     let id = repository.trim_start_matches("sha256:");
-    let lock = lock_directory(&repositories)?;
-    if worktree(&home, &cwd)? != (root.clone(), common.clone()) {
+    // Serialize explicit registrations. Reads require both published bindings
+    // and never wait for the registration of an unrelated repository.
+    let setup = create.then(|| lock_directory(&repositories)).transpose()?;
+    if create && worktree(&home, &cwd)? != (root.clone(), common.clone()) {
         return Err(changed());
     }
-    let publish = !active.try_exists()?;
-    if publish {
+    let publish = if let Some(lock) = &setup
+        && !active.try_exists()?
+    {
         let list = registered(&home, &cwd, &base)?;
         head(&home, &root, &list)?;
         // Existing worktree bindings without a matching pending setup
@@ -419,29 +444,45 @@ fn setup() -> io::Result<()> {
         bind(&pending, &common, id, true)?;
         lock.sync_all()?;
         register_linked(&home, &projects, &common, &root, &list)?;
+        Some(lock)
     } else {
         bind(&active, &common, id, false)?;
+        None
+    };
+    if create {
+        reserve(&projects, &root, &worktree_id)?;
     }
-    reserve(&projects, &root, &worktree_id)?;
-    bind(&slot(&projects, &root.path), &root, &worktree_id, false)?;
+    let state = bind(&slot(&projects, &root.path), &root, &worktree_id, false)?;
     // Either binding lock can block. Recheck Git's links after waiting.
     if env::current_dir()? != cwd || worktree(&home, &cwd)? != (root.clone(), common.clone()) {
         return Err(changed());
     }
     let list = registered(&home, &cwd, &base)?;
-    head(&home, &root, &list)?;
-    if publish {
+    let (branch, revision) = head(&home, &root, &list)?;
+    if let Some(lock) = publish {
         fs::rename(&pending, &active)?;
         lock.sync_all()?;
     }
-    Ok(())
+    Ok(Project {
+        root: root.path,
+        state,
+        shared: active.join(id),
+        worktree_id,
+        branch,
+        revision,
+    })
+}
+
+/// Revalidate the binding without initializing a missing project.
+pub fn open() -> io::Result<Project> {
+    resolve(false)
 }
 
 /// Prepare local state without starting a writer or changing client settings.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 pub fn init() -> ExitCode {
-    match setup() {
-        Ok(()) => {
+    match resolve(true) {
+        Ok(_) => {
             println!(
                 "Private repository and worktree state is ready. Learning is off. Setup does not index files or connect clients."
             );

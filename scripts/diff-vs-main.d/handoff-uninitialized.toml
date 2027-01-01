@@ -1,0 +1,27 @@
+# Both binaries must reject an unconfigured command before reading stdin
+# or validating a worker request. No step should open a store or connect.
+storage = ["local"]
+snapshot = false
+
+[fixture]
+documents = 1
+sources = false
+
+[[step]]
+want = 78
+
+[step.matrix]
+routes = [{ name = "full" }, { name = "reader", bin = "reader" }]
+cases = [
+    { name = "recall", run = ["recall", "0123456789abcdef0123456789abcdef"] },
+    { name = "invalid ID", run = ["recall", "bad"] },
+    { name = "remember", run = ["remember"] },
+    { name = "invalid save ID", run = ["remember", "--id", "bad"] },
+    { name = "inspect", run = ["remember", "--id", "0123456789abcdef0123456789abcdef", "--inspect"] },
+    { name = "replace", run = ["remember", "--id", "0123456789abcdef0123456789abcdef", "--replace", "1"] },
+    { name = "withdraw", run = ["remember", "--id", "0123456789abcdef0123456789abcdef", "--withdraw", "1"] },
+    { name = "send", run = ["send", "ann"] },
+    { name = "explicit partial remote handoff", run = ["recall", "0123456789abcdef0123456789abcdef"], env = { FYRR_HANDOFF = "https://example.invalid" } },
+    { name = "empty remote endpoint", run = ["remember"], env = { FYRR_HANDOFF = "" } },
+    { name = "empty remote key", run = ["remember"], env = { FYRR_HANDOFF_KEY = "" } },
+]
