@@ -134,6 +134,12 @@ sibling = "diff-second"       # a `sibling` host: the commit host's configuratio
                               # namespace on the same storage
 unsynced = true               # `fixed` and `unconfigured` hosts: the commit host's configuration
                               # with the `incremental` source made `fixed`, and without it
+git = { "a.py" = "pass" }     # a `git` host: a repository at `git/` with one commit of these files.
+                              # Its steps run there without `--config`, with home and temporary
+                              # directories and an environment of their own, on local storage only.
+                              # Their requests to the worktree's index are named below its root; no
+                              # event sees them, and `state.*` does not show that index. Edit its
+                              # files with `files`
 
 [[expect]]                    # a difference this scenario allows
 match = '^writer maintain \| request GET ok envelopes/'
@@ -144,7 +150,7 @@ required = true               # and needs: the run fails without it (so main aga
 
 [[step]]
 name = "writer maintain"
-host = "commit"               # worker (default: has the source files), commit, or copy
+host = "commit"               # worker (default: has the source files), commit, copy, or git
 run = ["writer", "maintain"]  # the CLI, with `$VAR`s; `bin = "reader"` for the reader-only build
 connector = "base"            # the base checkout's connectors (Python) on both sides: an
                               # upgrade, with state the base wrote before the head runs
