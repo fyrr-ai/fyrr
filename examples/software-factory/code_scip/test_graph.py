@@ -349,6 +349,17 @@ def test_python_import_values():
         (("proofs.py", (73, 87)), service),
         (("proofs.py", (112, 127)), service),
         (("proofs.py", (152, 165)), service),
+        # A skipped import can leave the builtin anext or the outer retry.
+        (("scopes.py", (22, 35)), alternate),
+        (("scopes.py", (56, 61)), service),
+        (("scopes.py", (82, 95)), service),
+        (("scopes.py", (172, 186)), service),
+        (("scopes.py", (211, 216)), service),  # default
+        (("scopes.py", (294, 299)), alternate),
+        (("scopes.py", (347, 360)), alternate),
+        # Only the first iterable shares the class body's binding.
+        (("scopes.py", (375, 379)), alternate),  # direct
+        (("scopes.py", (405, 409)), alternate),  # first
         (("stars.py", (22, 27)), alternate),
         (("stars.py", (38, 43)), alternate),  # before the wildcard
         # Neither retry nor direct has a proven source until the named imports.

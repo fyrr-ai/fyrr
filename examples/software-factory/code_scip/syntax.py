@@ -184,8 +184,9 @@ def _bindings(root, path, tree):
             bindings = value_imports.setdefault(local.text, {}).setdefault(body, {})
             imported = name.child_by_field_name("name") or name
             sites = bindings.setdefault((module_name, imported.text), [])
-            # Only an unconditional import can restore a binding after a wildcard.
-            if not pos or statement.parent == root:
+            # A conditional import competes with other bindings but may never
+            # run, leaving a builtin or an enclosing name in place.
+            if statement.parent == body:
                 sites.append((name.byte_range, next_star))
     pending = captures.get("bind", [])
     bound: dict[bytes, list] = defaultdict(list)
@@ -259,12 +260,21 @@ def _value_clause(bindings, use, node, root):
 def _import_values(node, children, imports, active, tree):
     # The walk visits siblings right to left. Keep the enclosing scopes
     # instead of climbing back to the module for every identifier.
-    while node.start_byte < active[-1].start_byte:
+    while node.start_byte < active[-1][0].start_byte:
         active.pop()
     if node.type == "lambda" or (
         node.type == "block" and node.parent.type in ("function_definition", "class_definition")
     ):
-        active.append(node)
+        active.append((node, None))
+    elif node.type in (
+        "list_comprehension",
+        "set_comprehension",
+        "dictionary_comprehension",
+        "generator_expression",
+    ):
+        # Only the first iterable is evaluated in the enclosing scope.
+        first = next((c for c in children if c.type == "for_in_clause"), None)
+        active.append((node, first and first.child_by_field_name("right")))
     if node.type in ("dotted_name", "aliased_import"):
         return
     for name in children:
@@ -275,13 +285,17 @@ def _import_values(node, children, imports, active, tree):
         if node.type == "keyword_argument" and node.child_by_field_name("name") == name:
             continue
         scopes = imports[name.text]
-        for scope in reversed(active):
-            if scope not in scopes:
+        nested = False
+        for scope, outer in reversed(active):
+            if outer and outer.start_byte <= name.start_byte < outer.end_byte:
                 continue
-            # A method closes over the outer function or module, not the class body.
-            if scope != active[-1] and scope.parent and scope.parent.type == "class_definition":
+            # Nested scopes do not close over a class body.
+            if scope not in scopes or (
+                nested and scope.parent and scope.parent.type == "class_definition"
+            ):
+                nested = True
                 continue
-            clause = _value_clause(scopes[scope], name.byte_range, node, active[0])
+            clause = _value_clause(scopes[scope], name.byte_range, node, active[0][0])
             if clause is not None:
                 tree._import_values[name.byte_range] = clause
             break
@@ -390,7 +404,7 @@ def syntax(path, root):
     rebound, imports, value_imports, plain = _bindings(root, path, result)
     stable = not root.has_error and rebound is not None
     imported_calls = {}
-    active = [root]
+    active = [(root, None)]
     tagged_definitions = {
         # C and C++ tag the declarator inside a function definition.
         (

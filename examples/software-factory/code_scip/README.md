@@ -109,7 +109,13 @@ gets a reference. The fallback import from `alternate` and imports through
 this conditional re-export have no confirmed target.
 
 For a cross-file Python value, a bare name needs one source in scope
-and a matching SCIP symbol at the import. In [client.py](fixtures/values/client.py),
+and a matching SCIP symbol at an unconditional import. A conditional
+import alone cannot prove a later use, even if the branch always runs.
+In [scopes.py](fixtures/values/scopes.py), `step` can take the builtin
+`anext`. In a class body, only the first iterable of a comprehension or
+generator expression sees the class bindings.
+
+In [client.py](fixtures/values/client.py),
 both imports of `work` resolve, but `handler = work` has no exact target.
 The parameter `work` in `pick` still resolves. For `alternate.retry`, the
 receiver must come from a single plain module import and its SCIP symbol
@@ -132,7 +138,7 @@ use `@sourcegraph/scip-python` 0.6.8 with an empty environment file
 --project-version 1 --environment env.json --output py.scip`. Normalize
 the SCIP metadata's project root to `file:///workspace` before hashing.
 For [values.scip](fixtures/values/values.scip), repeat in a separate empty
-directory with the seven [value fixtures](fixtures/values) and change the
+directory with the eight [value fixtures](fixtures/values) and change the
 output name to `values.scip`.
 
 The [parity replay](../parity/MATRIX.md) also checks Clang and Go compiler
