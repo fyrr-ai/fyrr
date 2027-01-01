@@ -482,6 +482,53 @@ class K:
     start = generic.rindex(b"_K__w")
     assert tree and set(tree._import_values) == {(start, start + 5)}
 
+    # SCIP points through private bindings to the outer function and
+    # mistakes T for pick. The default still sees the module's T.
+    local = {
+        "local.py": b"""def _K__w(): pass
+
+class K:
+    initial = _K__w
+    def __w(): pass
+    selected = _K__w
+    def inner(__w): return _K__w
+    def outer(self): return _K__w
+    def capture[_K__w](x=_K__w): pass
+
+def T(): pass
+def pick[T](x: T = T) -> T: return T
+def keep[U](x): return x, T
+
+def __w(): pass
+class _K:
+    other = __w
+    def capture[_K__w](x=_K__w): pass
+
+def enclosing[T]():
+    def nested[T](x=T): pass
+
+def closure():
+    def T(): pass
+    def nested[T](x=T): pass
+
+def annotation[U](x: (lambda v=U: v)): pass
+"""
+    }
+    graph = view(load(A, local, parse, artifact=manifest("local", local)))
+    outer = site(graph, "local/_K__w().")
+    module_t = site(graph, "local/T().")
+    assert {(e.use[2], e.target) for e in graph.edges} == {
+        ((42, 47), outer),  # before the class binding
+        ((150, 155), outer),  # method body
+        ((228, 229), module_t),  # default
+        ((269, 270), site(graph, "local/keep().(x)")),
+        ((272, 273), module_t),
+        # K.capture sees the private method. Only _K.capture sees the module.
+        ((342, 347), outer),
+        # enclosing has a type parameter. closure has a real local function.
+        ((459, 460), site(graph, "local/closure().T().")),
+    }
+
 
 def test_matrix():
     indexes = matrix()

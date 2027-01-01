@@ -173,6 +173,22 @@ while the element reads the comprehension's private loop variable.
 Type parameters of generic functions, classes and type aliases can
 also shadow an import within the declaration.
 
+For same-file values, the graph checks the reported target against the
+nearest binding of a type parameter or a name with a private spelling
+collision. In the `local.py` example in [test_graph.py](test_graph.py),
+`K.selected` reads the private method and `K.inner` reads a parameter.
+The graph drops the conflicting links to the module function. It keeps
+the links from `K.initial` and `K.outer`. Conversely, `_K.other` reads
+`_K__w`, so the link to the module's `__w` is uncertain.
+
+A function default sees the enclosing scope. In `pick[T](x: T = T)`, the
+default reads the module's `T`. The annotation and body use the type
+parameter, which SCIP reports as the function itself. The default in
+`K.capture` reads the private method. In `enclosing`, the nested default
+reads the outer type parameter. Both conflicting links stay unconfirmed.
+The lambda in `annotation` is part of the annotation, so its default
+still sees the type parameter `U`.
+
 If the Python parser reports an error, the graph keeps syntax coverage
 and can still check explicit import clauses. It withholds later imported
 values and references to definitions in that file. For example, the
@@ -197,7 +213,9 @@ use `@sourcegraph/scip-python` 0.6.8 with an empty environment file
 the SCIP metadata's project root to `file:///workspace` before hashing.
 For [values.scip](fixtures/values/values.scip), repeat in a separate empty
 directory with the eleven [value fixtures](fixtures/values) and change the
-output name to `values.scip`.
+output name to `values.scip`. For [local.scip](fixtures/local.scip), repeat
+with just the bytes of `local.py` from `test_python_import_values` in
+[test_graph.py](test_graph.py) and use `--output local.scip`.
 
 The [parity replay](../parity/MATRIX.md) also checks Clang and Go compiler
 excerpts. To reproduce them from the repository root on x86-64 Linux, use

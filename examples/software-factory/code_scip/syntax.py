@@ -200,6 +200,8 @@ def _bindings(root, path, tree):
     imports = {}
     named = {}
     escaped = {n.text for n in captures.get("escape", [])}
+    # Name -> scope -> import sites, one local binding node or None for
+    # competing local bindings. Only spans survive the syntax pass.
     value_imports: dict[bytes | None, dict] = {}
     wildcards = sorted(n.start_byte for n in captures.get("wildcard", []))
     for statement in sorted(captures.get("from", []), key=lambda n: n.start_byte):
@@ -246,11 +248,13 @@ def _bindings(root, path, tree):
         tree._recovered_from = 0
         return None, {}, {}, {}
     pending = captures.get("bind", [])
+    local_checks = set()
     # Type parameters bind only the name before a bound or constraint.
     for formal in captures.get("formal", []):
-        while formal.type in ("type", "constrained_type"):
-            formal = formal.named_child(0)
+        while formal.type in ("type", "constrained_type", "splat_type"):
+            formal = next(child for child in formal.named_children if not child.is_extra)
         pending.append(formal)
+        local_checks.add(formal.text)
     # Treat every name in the folded pattern as a possible write.
     while patterns:
         node = patterns.pop()
@@ -282,11 +286,13 @@ def _bindings(root, path, tree):
         for text, nodes in bound.items():
             if not _private_name(nodes[0]):
                 continue
+            local_checks.add(text)
             for node in nodes:
                 # Only record collisions with spellings already in the file.
                 alias = _mangled_name(node, prefixes)
                 if alias != text and alias in bound:
                     bound[alias].append(node)
+                    local_checks.add(alias)
                     if node.parent.type in ("global_statement", "nonlocal_statement"):
                         escaped.add(alias)
     rebound = {text for text, sites in bound.items() if len(sites) > 1}
@@ -296,27 +302,36 @@ def _bindings(root, path, tree):
     # All writes in a scope compete with the imported name. Global and
     # nonlocal writes can escape their scope, so withhold that name file-wide.
     for text, nodes in bound.items():
+        check_local = text in local_checks
         if text in escaped:
             value_imports.pop(text, None)
             tree._unstable.update(n.byte_range for n in nodes)
-        elif text in rebound or wildcards:
+            if not check_local:
+                continue
+        if check_local:
+            value_imports.setdefault(text, {})
+        if text in rebound or wildcards or check_local:
             writes = defaultdict(list)
             for node in nodes:
                 # A mangled alias competes with the explicit spelling but
                 # cannot prove a reference to it.
                 if named.get(node.byte_range) != text:
-                    writes[_body(node, root)].append(node.byte_range)
-            for body, spans in writes.items():
+                    writes[_body(node, root)].append(node)
+            for body, sites in writes.items():
                 scopes = value_imports.get(text)
                 if (
-                    len(spans) > 1
+                    len(sites) > 1
                     or (scopes and body in scopes)
-                    or (body == root and wildcards and spans[0][0] < wildcards[-1])
+                    or (body == root and wildcards and sites[0].start_byte < wildcards[-1])
                 ):
-                    tree._unstable.update(spans)
+                    tree._unstable.update(n.byte_range for n in sites)
                 if scopes is not None:
-                    # A shadowing parameter also stops lookup in outer scopes.
-                    scopes[body] = {}
+                    # A write stops lookup. For private collisions and type
+                    # parameters, also check the same-file target against it.
+                    if check_local:
+                        scopes[body] = sites[0] if len(sites) == 1 else None
+                    else:
+                        scopes[body] = {}
     if wildcards:
         return None, {}, value_imports, {}
     plain = {
@@ -344,7 +359,14 @@ def _value_clause(bindings, use, node, root):
     return clause
 
 
-def _import_values(node, children, imports, active, tree, in_class):
+def _in_default(name, function):
+    # A lambda inside an annotation can have defaults of its own.
+    parameter = function.child_by_field_name("parameters").child_with_descendant(name)
+    default = parameter and parameter.child_by_field_name("value")
+    return default is not None and default.start_byte <= name.start_byte < default.end_byte
+
+
+def _value_uses(node, children, values, active, tree, in_class):
     # The walk visits siblings right to left. Keep the enclosing scopes
     # instead of climbing back to the module for every identifier.
     while node.start_byte < active[-1][0].start_byte:
@@ -366,15 +388,14 @@ def _import_values(node, children, imports, active, tree, in_class):
     if kind in ("dotted_name", "aliased_import"):
         return
     for name in children:
-        if name.type != "identifier" or name.text not in imports:
-            continue
-        if in_class and _private_name(name):
+        if name.type != "identifier" or name.text not in values:
             continue
         if kind == "attribute" and node.child_by_field_name("attribute") == name:
             continue
         if kind == "keyword_argument" and node.child_by_field_name("name") == name:
             continue
-        scopes = imports[name.text]
+        scopes = values[name.text]
+        local_only = in_class and _private_name(name)
         nested = False
         for scope, outer in reversed(active):
             if outer and outer.start_byte <= name.start_byte < outer.end_byte:
@@ -387,9 +408,34 @@ def _import_values(node, children, imports, active, tree, in_class):
                 if scope.type not in _GENERIC_DECLARATIONS:
                     nested = True
                 continue
-            clause = _value_clause(scopes[scope], name.byte_range, node, active[0][0])
-            if clause is not None:
-                tree._import_values[name.byte_range] = clause
+            bindings = scopes[scope]
+            if isinstance(bindings, dict):
+                if not local_only:
+                    clause = _value_clause(bindings, name.byte_range, node, active[0][0])
+                    if clause is not None:
+                        tree._import_values[name.byte_range] = clause
+            elif scope.type == "function_definition" and _in_default(name, scope):
+                # Skip only this function's type parameters. An enclosing
+                # binding can still contradict the reported local target.
+                local_only = True
+                continue
+            elif (
+                bindings
+                and scope.parent
+                and scope.parent.type == "class_definition"
+                and name.start_byte < bindings.parent.end_byte
+            ):
+                # A class assignment or def takes effect after its right-hand
+                # side or defaults. Do not infer an import from this ordering.
+                local_only = True
+                continue
+            elif (
+                scope == active[0][0] and in_class and _private_name(name) and in_class.lstrip(b"_")
+            ):
+                # A mangled read cannot name the unmangled module binding.
+                tree._local_values[name.byte_range] = None
+            else:
+                tree._local_values[name.byte_range] = bindings and bindings.byte_range
             break
 
 
@@ -560,12 +606,13 @@ def syntax(path, root):
         node, in_class = pending.pop()
         # Python mangles private names even inside nested method bodies.
         if grammar == _PYTHON and node.type == "block" and node.parent.type == "class_definition":
-            in_class = True
+            name = node.parent.child_by_field_name("name")
+            in_class = name and name.text
         children = node.named_children
         for child in children:
             pending.append((child, in_class))
         if value_imports:
-            _import_values(node, children, value_imports, active, result, in_class)
+            _value_uses(node, children, value_imports, active, result, in_class)
         if plain and node.type == "attribute":
             obj = node.child_by_field_name("object")
             attr = node.child_by_field_name("attribute")
