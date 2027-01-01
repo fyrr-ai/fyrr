@@ -181,7 +181,7 @@ The graph drops the conflicting links to the module function. It keeps
 the links from `K.initial` and `K.outer`. Conversely, `_K.other` reads
 `_K__w`, so the link to the module's `__w` is uncertain.
 
-Python uses the innermost class to mangle both bindings and reads.
+Python normally uses the innermost class to mangle private names.
 In `J.make`, `same` reads the parameter, but `inner` reads its own
 `_J__w`. A class that binds a name later looks in the module before
 the binding takes effect, skipping enclosing functions. In `order`,
@@ -189,6 +189,17 @@ the loop iterable reads the module function and the body sees the loop
 target. The graph withholds the link in `else` because the loop might
 run zero times. Type aliases and type parameter bounds can run after
 the class is complete, so source order alone cannot prove their targets.
+
+The graph checks even a single class binding. In `Single`, the annotation
+`len: object` leaves the builtin in place. In `Record`, Python stores
+`Status` before evaluating its annotation. The graph withholds uncertain
+links inside assignment targets and annotations, and to names written
+by `:=` in a class statement that might skip the write.
+
+A generic class header mangles only its own private type parameters.
+In `Outer`, the base of `Plain` sees the private method. The base of
+`Generic[T]` reads the module's `__w` instead. The graph keeps a link
+only when the compiler reports the matching target.
 
 A function default sees the enclosing scope. In `pick[T](x: T = T)`, the
 default reads the module's `T`. The annotation and body use the type

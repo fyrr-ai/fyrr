@@ -81,7 +81,7 @@ _TAGS = {
 # Count bindings across the file, conservatively including nested scopes.
 _PY_BINDINGS = """
 (function_definition name: (identifier) @bind)
-(class_definition name: (identifier) @bind)
+(class_definition name: (identifier) @bind) @class
 (aliased_import alias: (identifier) @bind)
 (import_statement name: (dotted_name . (identifier) @bind))
 (module (import_statement name: (dotted_name . (identifier) @plain .)))
@@ -183,6 +183,8 @@ def _mangled_name(node, prefixes):
     prefix = prefixes[scope]
     for parent in path:
         prefixes[parent] = prefix
+    if isinstance(prefix, dict):
+        return prefix.get(node.text, node.text)
     return prefix + node.text
 
 
@@ -248,10 +250,24 @@ def _bindings(root, path, tree, prefixes):
         return None, {}, {}, {}, {}
     pending = captures.get("bind", [])
     local_checks = set()
+    # Keep the conservative spelling collisions used by imports and calls
+    # separate from the exact names used to check same-file values.
+    aliases = {root: b""}
     # Type parameters bind only the name before a bound or constraint.
     for formal in captures.get("formal", []):
+        params = formal.parent
         while formal.type in ("type", "constrained_type", "splat_type"):
             formal = next(child for child in formal.named_children if not child.is_extra)
+        cls = params and params.parent
+        if cls and cls.type == "class_definition":
+            # A generic class header only mangles its own private type
+            # parameters. Other names in bases and bounds keep their spelling.
+            header = prefixes.setdefault(params, {})
+            if _private_name(formal):
+                header[formal.text] = _mangled_name(formal, aliases)
+            bases = cls.child_by_field_name("superclasses")
+            if bases:
+                prefixes[bases] = header
         pending.append(formal)
         local_checks.add(formal.text)
     # Treat every name in the folded pattern as a possible write.
@@ -287,7 +303,7 @@ def _bindings(root, path, tree, prefixes):
             local_checks.add(text)
             for node in nodes:
                 # Only record collisions with spellings already in the file.
-                alias = _mangled_name(node, prefixes)
+                alias = _mangled_name(node, aliases)
                 if alias != text and alias in bound:
                     bound[alias].append(node)
                     local_checks.add(alias)
@@ -336,6 +352,12 @@ def _bindings(root, path, tree, prefixes):
                     tree._unstable.update(n.byte_range for n in sites)
                 if scopes is not None:
                     scopes[body] = {}
+        elif "class" in captures:
+            # Even a sole class binding can leave a builtin in place.
+            (node,) = nodes
+            body = _body(node, root)
+            if _class_body(body):
+                local_values[text] = {body: None if node.byte_range in named else node}
     if wildcards:
         return None, {}, value_imports, {}, local_values
     plain = {
@@ -396,19 +418,31 @@ def _class_target(scope, binding, name, module, lazy):
         return earlier
     if statement.type == "expression_statement":
         statement = statement.named_child(0)
-    if statement.type == "for_statement":
-        # Only the body proves that the loop assigned its target.
-        body = statement.child_by_field_name("body")
-        if name.start_byte < body.start_byte:
-            return earlier
-        if binding.start_byte < body.start_byte and name.start_byte < body.end_byte:
-            return binding.byte_range
+    if statement.type == "decorated_definition":
+        statement = statement.child_by_field_name("definition")
+    # Prove the write belongs to this statement. A nested assignment
+    # expression can run partway through it, conditionally, or not at all.
+    if binding.parent.type == "named_expression":
         return None
-    if statement.type == "assignment":
-        if not statement.child_by_field_name("right"):
+    if statement.type in ("assignment", "for_statement"):
+        left = statement.child_by_field_name("left")
+        right = statement.child_by_field_name("right")
+        if not (left.start_byte <= binding.start_byte < left.end_byte):
+            return None
+        if not right:
             return earlier
-    elif statement.type not in _GENERIC_DECLARATIONS and statement.type != "decorated_definition":
-        # Other statements can write conditionally.
+        # The RHS runs before the targets, but a later target can already
+        # see an earlier store. An annotation runs after the assignment.
+        if right.start_byte <= name.start_byte < right.end_byte:
+            return earlier if right.type != "assignment" else None
+        if statement.type == "for_statement":
+            body = statement.child_by_field_name("body")
+            return (
+                binding.byte_range if body.start_byte <= name.start_byte < body.end_byte else None
+            )
+        if name.start_byte < statement.end_byte:
+            return None
+    elif statement.type not in _GENERIC_DECLARATIONS:
         return None
     return earlier if name.start_byte < statement.end_byte else binding.byte_range
 

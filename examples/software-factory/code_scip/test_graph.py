@@ -558,6 +558,45 @@ class Ordered:
     def later(): pass
     for T in (): pass
     else: absent = T
+
+class Single:
+    len: object
+    missing = len
+    abs = 1
+    plain = abs
+    for sum in (1,): current = sum
+
+def unpack():
+    class K:
+        d = {}
+        __w, d[_K__w] = 1, 2
+
+def annotated():
+    class K:
+        x: (__w := 1)
+        value = _K__w
+
+def default():
+    class K:
+        def g(x=(__w := 1), y=_K__w): pass
+
+class Outer:
+    def __w(): pass
+    class Plain(tuple[__w]): pass
+    class Generic[T](tuple[__w]): pass
+    def m(self, __w):
+        class Nested[U](tuple[__w]): pass
+
+DEBUG = False
+class Status: pass
+def chosen(): pass
+class Record:
+    Status: (int if DEBUG else Status) = int
+    picked = DEBUG and (chosen := 1)
+    used = chosen
+
+class Container:
+    class Inner[T](tuple[__w]): pass
 """
     }
     index = load(A, local, parse, artifact=manifest("local", local))
@@ -577,6 +616,14 @@ class Ordered:
         # Only same() sees the parameter. The loop iterable precedes the write.
         ((710, 713), site(graph, "local/J#make().(__w)")),
         ((1014, 1019), outer),
+        ((1399, 1402), site(graph, "local/Single#abs.")),
+        ((1434, 1437), site(graph, "local/Single#sum.")),
+        ((1494, 1495), site(graph, "local/unpack().K#d.")),
+        # Only the non-generic base sees the private method of Outer.
+        ((1713, 1716), site(graph, "local/Outer#__w().")),
+        ((1915, 1920), site(graph, "local/DEBUG.")),
+        ((1953, 1958), site(graph, "local/DEBUG.")),
+        ((2038, 2041), site(graph, "local/__w().")),
     }
     # SCIP omits the bound. Like Alias, it can read the later class binding.
     assert index.syntax["local.py"]._local_values[1165, 1170] is None
