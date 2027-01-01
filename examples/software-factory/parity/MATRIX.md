@@ -177,9 +177,14 @@ three windows have no structural labels. Null means unmeasured.
   `svc.run(order)` to remain uncertain despite its static `Service.run`
   symbol. These rows cover single inheritance in this fixture.
   SCIP fixtures also cover module and parameter references. Both readers
-  return the source bytes used for scoring. The resolved rows include all exact edges,
-  even at unexpected sites. Check the project, target file, byte spans and
-  kind, including the renamed import in both Rust builds. Every unconfirmed
+  return the source bytes used for scoring. Each file must reopen at the
+  publication pin as one complete record matching the expected bytes.
+  A refusal or mismatch sets `source_verified` to false and blocks release.
+  The replay marks `a.ts/read` as failed for the palette fixture and
+  `scip_ingest` for other reference fixtures. Checks that could not run
+  stay untested. The resolved rows include all exact edges, even at
+  unexpected sites. Check the project, target file, byte spans and kind,
+  including the renamed import in both Rust builds. Every unconfirmed
   invocation must stay uncertain. Precision and recall give correct over
   returned and expected exact edges respectively. `unknown` counts missing
   labels. No other dialect inherits a score.

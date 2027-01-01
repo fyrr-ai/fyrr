@@ -914,12 +914,21 @@ def test_replay_faults(monkeypatch, fault):
                     dict(source_id="_api", root_id="file:" + path, consistency="strong"),
                 )
         page = fetch(repo, user, code, version, path)
+        if path == "paint.ts":
+            # Withdraw Ben between the two files at the same content revision.
+            repo.access(code, version.grant + 1, ["usr:ann"], minimum=1)
         if path == "č/a.unknown":
             page["documents"][0]["records"][0]["text"] = "Needle"
         if path == "č/a.go":
             page["documents"].clear()
         if path == "č/a.txt":
             page["metadata"]["stale_version"] = True
+        return page
+
+    def extra_record(repo, user, code, version, path):
+        page = fetch(repo, user, code, version, path)
+        if repo.directory.name == "fork" and path == "lib.rs":
+            page["documents"][0]["records"].append({"text": "unverified-payload"})
         return page
 
     def accept_subset(repo, writer, event, revision, expected, files, **kwargs):
@@ -948,7 +957,8 @@ def test_replay_faults(monkeypatch, fault):
     # Accepting a subset advances the checkpoint and would mask a lost write on restart.
     if fault == "subset":
         monkeypatch.setattr(source, "publish", accept_subset)
-        checks = (("index_status", "unrendered"),)
+        monkeypatch.setattr(source, "fetch", extra_record)
+        checks = (("index_status", "unrendered"), ("scip_ingest", "source_verified"))
     elif fault == "search-refetch-restart":
         monkeypatch.setattr(source, "__init__", forget_write)
         monkeypatch.setattr(source, "fetch", wrong_move)
@@ -960,7 +970,16 @@ def test_replay_faults(monkeypatch, fault):
 
     report = matrix.run(Path(os.environ["FYRR_BINARY"]))
     clean = {key: {"status": "passed"} for key in report["rows"]}
+    if fault == "subset":
+        assert "unverified-payload" not in repr(report)
+        assert report["rows"]["fyrr/a.rs/use"]["status"] == "untested"
+        assert report["rows"]["fyrr/a.ts/read"]["status"] == "untested"
     if fault == "search-refetch-restart":
+        key = "fyrr/a.ts/read"
+        row = report["rows"][key]
+        assert row["status"] == "failed" and row["metrics"]["source_verified"] is False
+        assert matrix.release(clean | {key: row}) == "blocked"
+        assert report["rows"]["fyrr/shared/scip_ingest"]["status"] == "passed"
         for path in ("a.unknown", "a.go", "a.proto", "a.md", "a.json", "a.txt"):
             key = f"fyrr/{path}/freshness"
             assert report["rows"][key]["status"] == "failed", path
