@@ -466,6 +466,34 @@ If none fits, the reader returns a window containing the name. Ingest whole
 lines to preserve physical source lines. Use the record ID, revision and
 excerpt offsets with `fetch` to read the same passage.
 
+To find a declaration in indexed GitHub files when you know only its exact
+simple name, send this body to
+[`POST /v1/namespaces/{namespace}/query`](http-api.md#a-first-write-and-a-first-search).
+
+```json
+{"query":"within","retrieval":"lexical","query_match":"identifier","limit":3,"text_hits":3,"excerpt_chars":320}
+```
+
+For example, three hits could show these lines.
+
+| End of `source_uri` | `excerpt.text` | What it is |
+| --- | --- | --- |
+| `prepare/bounds.rs` | `pub(crate) fn within(bound: u64, max: u64, taken: u64) -> u64 {` | Declaration |
+| `src/models.ts` | `/** Match any term (default), all terms, or a whole case-sensitive identifier within all-term candidates. */` | Comment |
+| `src/prepare.rs` | `assert!(taken + within(bound, 256 * 1024, taken) <= 256 * 1024);` | Call |
+
+The reader does not label the lines. Choose the intended file yourself. Other
+files, or other lines of these files, can declare the same name. Set `FILE_URI`
+to the exact `source_uri` and use the full build to
+[look up the declaration](cli.md#find-a-declaration-in-one-indexed-github-file).
+
+```sh
+jq -nc --arg uri "$FILE_URI" '{file_uri:$uri,definition:"within"}' | fyrr context read
+```
+
+The search sends the name to the reader over HTTP. This read sends the file
+URI and matches the name locally.
+
 ### All words
 
 ```json

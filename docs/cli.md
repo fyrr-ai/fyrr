@@ -305,7 +305,10 @@ pinned Git blob.
 **Full build only, needs v0.3.0.** Pass the exact GitHub blob URI from
 a search hit and a case-sensitive simple or dot-qualified name. Check that
 the URI points to the intended file. Other files can declare the same name.
-For example,
+If you know only the simple name,
+[search for it first](http-search.md#one-code-identifier).
+
+This example looks up `Cup.brew` in the file at `FILE_URI`.
 
 ```sh
 jq -nc --arg uri "$FILE_URI" '{file_uri:$uri,definition:"Cup.brew"}' | fyrr context read
