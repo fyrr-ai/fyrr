@@ -407,18 +407,23 @@ Spaces and Unicode letters work. Avoid the following path forms.
 | --- | --- |
 | Absolute path, or an empty, `.` or `..` component | `/src/a.rs`, `src//a.rs`, `./README.md`, `../a.rs` |
 | Colon, backslash or control character, even if the file name contains it | `docs/10:30.md`, `src/a.rs:12`, `src\a.rs`, a tab |
-| File or directory name that [`fyrr mcp`](#fyrr-mcp) excludes by default | `.git/config`, `.env.local`, `target/a.txt` |
+| File or directory name matching a [default exclusion pattern](#fyrr-mcp) | `.git/config`, `.env.local`, `TARGET/a.txt` |
 | Directory, symbolic link, path through one, or file with several hard links | `src` |
 
-If any entry is refused or cannot be read, `remember` saves nothing, exits
-with code 1 and prints only `{"error":"withheld"}` on stderr. It does not
-name the entry. An empty list, a blank entry or a NUL character gives
-`invalid_request` with code 2.
+Private citations ignore case only for ASCII letters when matching
+exclusion patterns. The path itself must still match the file on disk.
+
+An empty list, a blank entry or a NUL character gives `invalid_request`
+with exit code 2 before path checks. For a new finding with otherwise
+valid input, one refused or unreadable entry prevents the whole save.
+`remember` exits with code 1 and prints only `{"error":"withheld"}` on
+stderr without naming the entry.
 
 Local findings cannot cite team sources. An HTTPS URL or a source ID such
-as `incident:7` contains a colon and gives `withheld`. A local save treats an
-[`evidence_ref`](#read-the-evidence) from `fyrr context` as a literal file
-path. Even if that file exists, the finding cites only the local file.
+as `incident:7` contains a colon, so it cannot be a citation path.
+A local save treats an [`evidence_ref`](#read-the-evidence) from
+`fyrr context` as a literal file path. Even if that file exists, the
+finding cites only the local file.
 fyrr never contacts the team reader for a local save. For team evidence,
 use a [remote handoff](#remote-handoff) with a runner that accepts the
 references and checks access to every source.
