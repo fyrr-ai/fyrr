@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 744 | 0 | 2,347 | 357 | 2 |
-| With held-out files | 753 | 0 | 2,338 | 357 | 2 |
+| Offline | 745 | 0 | 2,346 | 357 | 2 |
+| With held-out files | 754 | 0 | 2,337 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -213,6 +213,14 @@ three windows have no structural labels. Null means unmeasured.
   The scores count edges across both builds, including uncertain calls
   and the shared re-export in each row. TypeScript checks 18 edges and
   each other dialect checks 10. Only these named fixtures earn credit.
+- The `a.ts/inherit` row reuses both builds of [app.ts](../code_scip/fixtures/matrix/app.ts).
+  Check that `Child` extends `Base` and that `Base` implements `Service`.
+  Match six visible declarations, six references with their owners, two
+  uncertain calls and two static SCIP symbols per build by UTF-8 byte range.
+  In `start`, the receiver `child` has type `Child` and `child.retry` names
+  the `Base.retry` group. The interface call `svc.retry` names `Service.retry`.
+  Neither call selects a runtime target. Overload selection and overrides
+  remain untested.
 - For `callers` and `callees`, walk every definition in both directions,
   including those with no expected calls. Compare the caller, call token
   and target by file and UTF-8 byte range for each direct result. Report

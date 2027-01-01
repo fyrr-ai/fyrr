@@ -639,7 +639,74 @@ WEB_CALLERS = {
 }
 
 
-def web_imports(rows, web, sources, read, parse):
+def ts_inheritance(web, client, rebound, rebound_index):
+    file = PROJECT, "app.ts"
+    prefix = "scip-typescript npm client 1.0.0 `app.ts`/"
+    base, child, start = (130, 134), (274, 279), (312, 317)
+    declarations = {
+        (*file, span): graph.Occurrence(span, prefix + name, True, scope, span == start)
+        for span, name, scope in (
+            ((52, 59), "Service#", (42, 123)),
+            (base, "Base#", (124, 267)),
+            (child, "Child#", (268, 295)),
+            (start, "start().", (296, 432)),
+            ((318, 321), "start().(svc)", None),
+            ((332, 337), "start().(child)", None),
+        )
+    }
+    # The class headers own implements and extends. start owns both types and receivers.
+    owners = {(146, 153): base, (288, 292): child}
+    edges = [
+        graph.Edge((*file, owners.get(use, start)), (*file, use), (PROJECT, *target), "reference")
+        for use, target in USES["a.ts"].items()
+        if target != BINDING
+    ]
+    # Each overload group shares a static symbol. Neither call has an exact target.
+    methods = [
+        graph.Occurrence((374, 379), prefix + "Service#retry().", False, None, False),
+        graph.Occurrence((392, 397), prefix + "Base#retry().", False, None, False),
+    ]
+    edges.extend(
+        graph.Edge((*file, start), (*file, o.span), None, "possible_invocation") for o in methods
+    )
+    sites = {e.use for e in edges}
+    classes = {(*file, base), (*file, child)}
+    symbols = {d.symbol for d in declarations.values()}
+    groups = {m.symbol for m in methods}
+    tokens = {m.span for m in methods}
+    expected: list[tuple[str, object]] = []
+    observed: list[tuple[str, object]] = []
+    for revision, view, index in (("ts", web, client), ("ts-rebound", rebound, rebound_index)):
+        expected.extend((revision, fact) for fact in [*declarations.items(), *edges, *methods])
+        coverage = view.coverage.get(file)
+        if (
+            coverage is None
+            or not coverage.source_matches
+            or coverage.compiler != "matched"
+            or coverage.revision != revision
+            or index.stamp != graph.Stamp(revision, "debug", "lock")
+        ):
+            continue
+        observed.extend(
+            (revision, (site, value))
+            for site, value in view.definitions.items()
+            if site in declarations or value.symbol in symbols
+        )
+        observed.extend(
+            (revision, edge)
+            for edge in view.edges
+            if edge.use in sites or edge.target in declarations or edge.caller in classes
+        )
+        _, occurrences = index.documents.get("app.ts", (None, []))
+        observed.extend(
+            (revision, o)
+            for o in occurrences
+            if o.span in tokens or (not o.definition and o.symbol in groups)
+        )
+    return check(2238, "Miss the inherited method or confirm dynamic dispatch", expected, observed)
+
+
+def web_references(rows, web, client, sources, read, parse):
     matrix = SCIP / "matrix"
     pins = json.loads((matrix / "ts-rebound.json").read_bytes())
     raw = (matrix / "ts-rebound.scip").read_bytes()
@@ -648,6 +715,7 @@ def web_imports(rows, web, sources, read, parse):
     fetched = read(sources | {"public.ts": edited})
     index = graph.load(stamp, fetched, parse, artifact=(stamp, pins, pins["ts-rebound.scip"], raw))
     rebound = graph.View({PROJECT: index}, {PROJECT: stamp}, lambda _, path: path in fetched)
+    rows["fyrr/a.ts/inherit"] = ts_inheritance(web, client, rebound, index)
     mutable = "scip-typescript npm client 1.0.0 `rebound.js`/retry()."
 
     for key, owners in WEB_CALLERS.items():
@@ -914,7 +982,7 @@ def references(rows, files, read):
     rust, index, manifest, _ = build("a", (".rs",))
     python, api, _, _ = build("py", (".py",))
     web, client, _, sources = build("ts", (".ts", ".tsx", ".js", ".jsx"))
-    web_imports(rows, web, sources, read, parse)
+    web_references(rows, web, client, sources, read, parse)
     schema = read({"openapi.json": (matrix / "openapi.json").read_bytes()})
     contract_checks(rows, client, api, schema["openapi.json"])
     views = {"a.rs": rust, "a.py": python, "a.ts": web, "a.tsx": web, "a.js": web, "a.jsx": web}
