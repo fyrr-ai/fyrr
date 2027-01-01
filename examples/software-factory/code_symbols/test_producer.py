@@ -6,6 +6,7 @@ import runpy
 import subprocess
 from contextlib import contextmanager
 from dataclasses import replace
+from itertools import groupby
 from pathlib import Path
 
 from labelled_sources import LONG, NAMES, File, corpus, symbol
@@ -489,7 +490,7 @@ def fixtures():
 
 
 @contextmanager
-def github(work, world, plugin=None):
+def github(work, world, plugin=None, reader_binary=None):
     source = f"""
 [[sources]]
 id='github'
@@ -521,10 +522,11 @@ prose=false
     def writer(*args):
         subprocess.run([*base, "writer", *args], env=env, check=True, stdout=subprocess.DEVNULL)
 
-    def sync(plugin=None):
+    def sync(plugin=None, *, permissions_only=False):
         if plugin:
             env["PYTHONPATH"] = str(plugin)
-        writer("sync", "github", "--kind", "permissions", "--kind", "members", "--kind", "content")
+        extra = [] if permissions_only else ["--kind", "members", "--kind", "content"]
+        writer("sync", "github", "--kind", "permissions", *extra)
         writer("commit")
 
     def context(binary, user="ANN", **request):
@@ -544,7 +546,8 @@ prose=false
 
     writer("namespace", "create")
     sync(plugin)
-    with ev["serve"](base, env, "reader", addr) as server:
+    reader = [reader_binary, *base[1:]] if reader_binary else base
+    with ev["serve"](reader, env, "reader", addr) as server:
 
         def fetch(path, repo=1, user="ANN"):
             root = FileRef(repo, "main", path, "", "", None).root
@@ -645,6 +648,38 @@ def read(context, binary, **request):
     raise AssertionError("too many pages")
 
 
+def check_file_pages(context, binary, doc, data):
+    def records(parts):
+        for key, group in groupby(parts, lambda p: (p["record_id"], p["revision"])):
+            yield key, b"".join(p["text"].encode() for p in group)
+
+    uri = doc["source_uri"]
+    assert doc["connector_map"]["blob_sha"] == blob_sha(data)
+    assert context(binary, file_uri=uri) == [{"status": "unavailable"}]
+    request = {"file_uri": uri}
+    parts = []
+    first = None
+    for page in range(64):
+        [item] = context(binary, "BEN", **request)
+        assert item["status"] == "ok" and item["uri"] == uri
+        assert item["parts"] and all(p["text"] and "uri" not in p for p in item["parts"])
+        parts.extend(item["parts"])
+        if not item["truncated"]:
+            assert "next_cursor" not in item
+            break
+        request = {"cursor": item["next_cursor"]}
+        if page == 0:
+            assert parts[0]["text"] != doc["records"][0]["text"]
+            first = item["next_cursor"]
+    else:
+        raise AssertionError("too many file pages")
+    merged = list(records(parts))
+    assert first and len(merged) > 64 and len(parts) > len(merged)
+    assert merged == list(records(doc["records"]))
+    assert b"".join(text for _, text in merged) == data
+    return first
+
+
 def check_cli(context, docs, files, binaries):
     # A URI crosses section boundaries. A citation stops at the end of one record.
     for path, doc in docs.items():
@@ -696,7 +731,18 @@ def test_producer(tmp_path):
         world.collaborator(1, 7)
         world.collaborator(2, 8)
         book = "broken/book.ipynb"
-        branch(world, {"denied.py": files.pop("denied.py"), book: files[book]}, 2)
+        # Force a CLI cut on JSON escapes, a 64 KiB HTTP cut and over 64 declarations.
+        path = "velký soubor.py"
+        data = (
+            "# "
+            + ('"\\' * 40 + "🍵") * 50
+            + "🍵\r\n"
+            + "# čaj 🍵\r\n" * 5500
+            + "".join(f"def part{i}(): pass\r\n" for i in range(70))
+        ).encode()
+        other = {"denied.py": files.pop("denied.py"), book: files[book]}
+        other[path] = "python", File(path, data, [])
+        branch(world, other, 2)
         revision = branch(world, files)
         with github(tmp_path / "live", world) as (fetch, context, sync):
             docs = snapshot(fetch, files, revision, "ts-7", "ts-8")
@@ -712,6 +758,7 @@ def test_producer(tmp_path):
                 [item] = context(binary, "BEN", evidence_ref=hit["evidence_ref"])
                 assert item["text"] == f"def {NAMES[0]}(): pass\n"
             refs = check_cli(context, docs, files, binaries)
+            [page] = context(binaries[0], file_uri=docs["nested.rs"]["source_uri"])
 
             lang, file = files["inner.py"]
             file = replace(file, data=file.data.replace("茶".encode(), "酒".encode()))
@@ -728,6 +775,7 @@ def test_producer(tmp_path):
                 assert read(context, binary, uri=corrected["source_uri"])[0] == files[book][1].data
                 assert context(binary, evidence_ref=refs["inner.py"][0]) == [{"status": "changed"}]
                 assert context(binary, cursor=refs["nested.rs"][1]) == [{"status": "stale_cursor"}]
+                assert context(binary, cursor=page["next_cursor"]) == [{"status": "stale_cursor"}]
 
             lang, file = files.pop("copy.py")
             files["nový soubor.py"] = lang, replace(file, path="nový soubor.py")
@@ -756,5 +804,19 @@ code_extract.EXTRACTOR_VERSION = code_extract.NOTEBOOK_VERSION = "test-rules"
             assert hit["root_id"] == after[file.path]["root_id"]
             for binary in binaries:
                 assert read(context, binary, evidence_ref=hit["evidence_ref"])[0] == file.data
-        with github(tmp_path / "clean", world, plugin) as (fetch, *_):
+        with github(tmp_path / "clean", world, plugin, binaries[1]) as (
+            fetch,
+            context,
+            sync,
+        ):
             assert snapshot(fetch, files, revision, "test-rules", "test-rules") == after
+            [large] = fetch(path, 2, "BEN")
+            saved = [check_file_pages(context, binary, large, data) for binary in binaries]
+            world.acls[2].clear()
+            world.collaborator(2, 7)
+            sync(permissions_only=True)
+            for binary, cursor in zip(binaries, saved, strict=True):
+                assert context(binary, "BEN", file_uri=large["source_uri"]) == [
+                    {"status": "unavailable"}
+                ]
+                assert context(binary, "BEN", cursor=cursor) == [{"status": "stale_cursor"}]

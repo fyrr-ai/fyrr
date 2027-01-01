@@ -234,6 +234,25 @@ when known. `committed_at` dates its publication in fyrr.
 These statuses exit 0. Check each item before quoting. Input limits and
 error exits are the same as for search. The URI byte limit is 4096.
 
+#### Read one file in parts
+
+**Needs v0.3.0.** For a file with many short sections, send
+`{"file_uri":"https://example.org/src/main.rs"}` to `fyrr context read`.
+Use the exact source URI. Each invocation makes one strong `/fetch` request
+and returns one item. The same 8192-byte, 64-page and 15-minute limits apply.
+
+An `ok` item groups the ordered `parts` under one `committed_at` and, when
+available, `updated_at` and `uri`. Each part has `record_id`, `revision` and
+literal `text`. A part's own `uri` overrides the shared link. Append the text
+without separators. A record can span pages. While the item is `truncated`,
+send its `next_cursor` as `{"cursor":"…"}`.
+
+Discard the assembled text on any error or status other than `ok`.
+`ambiguous` means a second visible document shares the URI, possibly on
+a later page. Use a unique URI. A finished read covers only visible records.
+Before treating it as the whole file, compare its bytes with an independently
+pinned Git blob.
+
 ## `fyrr remember`
 
 **Needs v0.3.0.** Both builds can save a private task note, [send a finding](#fyrr-send)

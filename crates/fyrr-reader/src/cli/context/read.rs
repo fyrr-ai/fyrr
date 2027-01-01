@@ -2,7 +2,7 @@
 use super::{Error, MAX_REPLY, link, post};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use fyrr_core::http_api::{Consistency, FetchRequest};
-use fyrr_core::limits::{Json, json_len, mcp::FETCH_MAX_DOCUMENTS};
+use fyrr_core::limits::{Json, digest_json, json_len, mcp::FETCH_MAX_DOCUMENTS};
 use fyrr_core::mcp::{
     FetchDocument, FetchInput, FetchOutput, FetchWindow, FetchedDocument, FetchedRecord,
 };
@@ -19,6 +19,7 @@ pub(super) enum Input {
     Reference { evidence_ref: String },
     Batch { evidence_refs: Vec<String> },
     Source { uri: String },
+    File { file_uri: String },
     Continue { cursor: String },
 }
 
@@ -50,6 +51,16 @@ struct Page {
     // array index: intervening permission changes can remove earlier records.
     revision: Option<String>,
     skip: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<FilePin>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct FilePin {
+    document: String,
+    // Only while replaying the same HTTP page. A changed set of visible
+    // records invalidates the prefix even if the resume record survived.
+    records: Option<String>,
 }
 
 fn signed(url: &url::Url, payload: &str) -> String {
@@ -58,7 +69,11 @@ fn signed(url: &url::Url, payload: &str) -> String {
 
 impl Page {
     fn token(&self, url: &url::Url, key: &str) -> Option<String> {
-        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).ok()?);
+        let mut payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).ok()?);
+        if self.file.is_some() {
+            // Older clients must not resume a file as an ordinary URI.
+            payload.insert_str(0, "file:");
+        }
         let mac = crypto::sign(
             signed(url, &payload).as_bytes(),
             &EncodingKey::from_secret(key.as_bytes()).ok()?,
@@ -86,6 +101,7 @@ fn start(input: Input, namespace: &str, url: &url::Url, key: &str) -> Result<Pag
         remaining: 64,
         revision: None,
         skip: 0,
+        file: None,
     };
     match input {
         Input::Continue { cursor } => {
@@ -105,7 +121,7 @@ fn start(input: Input, namespace: &str, url: &url::Url, key: &str) -> Result<Pag
             }
             page = serde_json::from_slice(
                 &URL_SAFE_NO_PAD
-                    .decode(payload)
+                    .decode(payload.strip_prefix("file:").unwrap_or(payload))
                     .map_err(|_| Error::Invalid)?,
             )
             .map_err(|_| Error::Invalid)?;
@@ -114,6 +130,10 @@ fn start(input: Input, namespace: &str, url: &url::Url, key: &str) -> Result<Pag
             }
         }
         Input::Source { uri } => page.fetch.uri = Some(uri),
+        Input::File { file_uri } => {
+            page.fetch.uri = Some(file_uri);
+            page.file = Some(FilePin::default());
+        }
         Input::Reference { evidence_ref } => {
             page.fetch.documents = Some(vec![
                 document(namespace, &evidence_ref).ok_or(Error::Invalid)?,
@@ -198,6 +218,9 @@ pub(super) async fn run(
         }
         let mut next = page.clone();
         next.publication.clone_from(&output.metadata.publication_id);
+        if next.file.is_some() {
+            return next.file_reply(output, &url, key).ok_or(Error::Reader);
+        }
         let mut records = output
             .documents
             .iter()
@@ -322,6 +345,138 @@ impl Page {
             if text.is_empty() {
                 return Some(json!({"status":"incomplete","truncated":true}));
             }
+        }
+    }
+
+    fn file_reply(mut self, output: &FetchOutput, url: &url::Url, key: &str) -> Option<Value> {
+        let pin = self.file.as_mut()?;
+        let status = |name| Some(json!({"items":[{"status":name}]}));
+        if output.metadata.stale_version || output.document_changed {
+            return status("stale_cursor");
+        }
+        if output.metadata.omitted_bytes > 0 && output.next_cursor.is_none() {
+            return status("incomplete");
+        }
+        let [doc] = output.documents.as_slice() else {
+            return status(if output.documents.is_empty() {
+                "unavailable"
+            } else {
+                "ambiguous"
+            });
+        };
+        let document = digest_json(
+            &(&doc.source_id, &doc.root_id, &doc.source_uri),
+            Json::Compact,
+        );
+        if !pin.document.is_empty() && pin.document != document {
+            return status("ambiguous");
+        }
+        let records = digest_json(&doc.records, Json::Compact);
+        if pin
+            .records
+            .as_ref()
+            .is_some_and(|expected| *expected != records)
+        {
+            return status("stale_cursor");
+        }
+        let Some(start) = doc.records.iter().position(|record| {
+            self.revision
+                .as_ref()
+                .is_none_or(|rev| *rev == record.revision)
+        }) else {
+            return status("unavailable");
+        };
+        // An HTTP cut resumes at the first fragment of the next response.
+        if pin.records.is_none() && start != 0 {
+            return status("stale_cursor");
+        }
+        pin.document = document;
+        pin.records = Some(records);
+        let source = link(None, &doc.source_uri);
+        let mut parts = Vec::new();
+        for (i, record) in doc.records[start..].iter().enumerate() {
+            let mut text = record.text.as_str();
+            if i == 0 && self.skip > 0 {
+                let Some((offset, _)) = text.char_indices().nth(self.skip) else {
+                    return status("stale_cursor");
+                };
+                text = &text[offset..];
+            }
+            let mut part = json!({
+                "record_id":record.record_id, "revision":record.revision, "text":text,
+            });
+            if let Some(uri) = link(record.record_uri.as_deref(), &doc.source_uri)
+                && Some(uri) != source
+            {
+                part["uri"] = json!(uri);
+            }
+            parts.push(part);
+        }
+        // The envelope includes the brackets. Count the escaped parts once
+        // and subtract each discarded tail instead of re-encoding every prefix.
+        let mut part_bytes = json_len(&parts, Json::Compact) - 2;
+        let mut item =
+            json!({"status":"ok", "committed_at":output.metadata.committed_at, "parts":[]});
+        if let Some(date) = doc.updated_at {
+            item["updated_at"] = json!(date);
+        }
+        if let Some(uri) = source {
+            item["uri"] = json!(uri);
+        }
+
+        // Try whole records first. The last one can fit without a cursor
+        // even when a shorter prefix with a cursor would not.
+        let mut cut = false;
+        loop {
+            let end = start + parts.len();
+            let mut next = self.clone();
+            next.skip = 0;
+            let more = if cut {
+                let text = parts[0]["text"].as_str()?;
+                next.skip = self.skip.checked_add(text.chars().count())?;
+                next.revision = Some(doc.records[start].revision.clone());
+                true
+            } else if let Some(record) = doc.records.get(end) {
+                next.revision = Some(record.revision.clone());
+                true
+            } else if let Some(cursor) = &output.next_cursor {
+                next.fetch.uri = None;
+                next.fetch.cursor = Some(cursor.clone());
+                next.file.as_mut()?.records = None;
+                next.revision = (output.metadata.omitted_bytes > 0)
+                    .then(|| doc.records[end - 1].revision.clone());
+                true
+            } else {
+                false
+            };
+            item["truncated"] = json!(more);
+            if more {
+                if self.remaining == 0 {
+                    item["status"] = json!("incomplete");
+                } else {
+                    item["next_cursor"] = json!(next.token(url, key)?);
+                }
+            }
+            let size = part_bytes + json_len(&item, Json::Compact) + b"{\"items\":[]}\n".len();
+            if size <= MAX_REPLY {
+                item["parts"] = Value::Array(parts);
+                return Some(json!({"items":[item]}));
+            }
+            if parts.len() > 1 {
+                part_bytes -= json_len(&parts.pop()?, Json::Compact) + 1;
+                continue;
+            }
+            // A local cut replaces the inner cursor. Size that token before
+            // trimming the rest, since it can be much shorter.
+            let Value::String(text) = &mut parts[0]["text"] else {
+                return None;
+            };
+            super::trim(text, if cut { size - MAX_REPLY } else { 1 });
+            if text.is_empty() {
+                return Some(json!({"items":[{"status":"incomplete","truncated":true}]}));
+            }
+            part_bytes = json_len(&parts[0], Json::Compact);
+            cut = true;
         }
     }
 }
