@@ -122,7 +122,7 @@ the output byte for byte. Run them only in an approved build environment.
 
 ```sh
 cd examples/software-factory/code_scip/fixtures/matrix
-/usr/lib/llvm-21/bin/c-index-test -index-file -std=c17 meter.c | grep -E '^[^|]+[|] name: (retry|run) ' | diff - meter.clang
+/usr/lib/llvm-21/bin/c-index-test -index-file -std=c17 meter.c | grep -E '^\[ppIncludedFile\]|^[^|]+[|] name: (retry|run) ' | diff - meter.clang
 /usr/lib/llvm-21/bin/c-index-test -index-file -std=c++17 orders.cpp | awk -F ' [|] ' '
   $2 ~ /^name: (retry|run|Child)$/ || ($2 == "name: Service" && $7 != "<parent>:: kind: function")
 ' | diff - orders.clang
@@ -135,13 +135,23 @@ a backslash, even with trailing whitespace. Clang can extend a `//` comment
 over the next call. In C17, `??/` also represents a backslash, so the same
 check applies.
 
-- In [C](fixtures/matrix/meter.c), the declaration in `meter.h` and the
-  definition share a Clang unified symbol reference (USR). The direct call
+- In [C](fixtures/matrix/meter.c), follow `#include "meter.h"` with
+  `view.includes[project, "meter.c", (10, 17)]`. The result is
+  `(project, "meter.h", (0, 18))`, the entire [header](fixtures/matrix/meter.h).
+  These half-open UTF-8 byte ranges exclude the quotes around the path.
+  The map is separate from calls and definitions. It requires a current
+  build and read access to both files. Pass the grants from the same
+  publication to `View`. The [companion loader](excerpts.py) already reads
+  both files together.
+
+  Clang's `ppIncludedFile` record must match the resolved file, quoted name
+  and position of `#`. This checks one literal include in a fixed C17 program.
+  The loader checks the tokens in both files because the excerpt lacks a
+  full preprocessing history. UTF-8 comments and LF or CRLF line endings
+  are fine if Clang's positions still match. The declaration and definition
+  of `retry` share a Clang unified symbol reference (USR). The direct call
   resolves to the definition. Taking its address is a reference. The call
-  through `fn_ptr` stays uncertain. The excerpt omits preprocessing steps.
-  A macro in either file can remove a call without moving its name.
-  The loader checks the fixed token sequence in both files. UTF-8 comments
-  and LF or CRLF line endings are fine if Clang's positions still match.
+  through `fn_ptr` stays uncertain.
 - In [C++](fixtures/matrix/orders.cpp), distinct USRs identify the static
   `int` and `double` overloads through a type alias. A current, readable
   view shows two distinct facts in `View.definitions`.

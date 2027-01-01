@@ -211,10 +211,14 @@ def _check_meter_tokens(root, source, expected):
     require(root and not root.has_error and b"\r" not in source.replace(b"\r\n", b""))
     pending = [root]
     tokens = iter(expected.split())
+    directive = None
+    names = []
     end = 0
     while pending:
         node = pending.pop()
         if node.type == "preproc_include":
+            require(directive is None)
+            directive = node
             # Only a newline outside a comment ends the directive. Tree-sitter
             # also accepts one between #include and the header name.
             previous = node.start_byte
@@ -229,7 +233,60 @@ def _check_meter_tokens(root, source, expected):
         end = node.end_byte
         if node.type != "comment":
             require(node.text == next(tokens, None))
+            if node.text in (b"retry", b"run"):
+                require(node.type == "identifier")
+                names.append(_clang_position(node))
     require(not source[end:].strip() and next(tokens, None) is None)
+    return directive, names
+
+
+def _meter_include(root, source, header, contents, rows):
+    # This one include event is not a general preprocessor trace.
+    directive, (retry, run, address, call) = _check_meter_tokens(
+        root,
+        source,
+        b'#include "meter.h" int retry ( int x ) { return x + 1 ; } '
+        b"int run ( int x ) { int ( * fn_ptr ) ( int ) = & retry ; "
+        b"return retry ( x ) + fn_ptr ( x ) ; }",
+    )
+    _, (decl,) = _check_meter_tokens(parse("meter.c", contents), contents, b"int retry ( int x ) ;")
+    require(directive and decl == "1:5")
+    literal = directive.child_by_field_name("path")
+    require(literal and literal.type == "string_literal" and literal.text == f'"{header}"'.encode())
+
+    # Match the entire excerpt, including the header declaration and the
+    # redeclaration in the translation unit. Clang columns count bytes.
+    def declaration(name, pos, *, definition, redeclared):
+        cursor = f"{name}:{pos}" + (" (Definition)" if definition else "")
+        loc = pos if definition else f"./{header}:{pos}"
+        return (
+            f"[indexDeclaration]: kind: function | name: {name} | USR: c:@F@{name} | lang: C "
+            f"| cursor: FunctionDecl={cursor} | loc: {loc} | semantic-container: [TU] "
+            f"| lexical-container: [TU] | isRedecl: {redeclared} | isDef: {definition} "
+            f"| isContainer: {definition} | isImplicit: 0"
+        )
+
+    def reference(pos, role):
+        return (
+            "[indexEntityReference]: kind: function | name: retry | USR: c:@F@retry | lang: C "
+            f"| cursor: DeclRefExpr=retry:{retry} | loc: {pos} | <parent>:: kind: function "
+            f"| name: run | USR: c:@F@run | lang: C | container: [run:{run}] "
+            f"| refkind: direct | role: ref {role}"
+        )
+
+    require(
+        rows
+        == [
+            f"[ppIncludedFile]: ./{header} | name: {literal.text.decode()} "
+            f"| hash loc: {_clang_position(directive)} | isImport: 0 | isAngled: 0 | isModule: 0",
+            declaration("retry", decl, definition=0, redeclared=0),
+            declaration("retry", retry, definition=1, redeclared=1),
+            declaration("run", run, definition=1, redeclared=0),
+            reference(address, "addr"),
+            reference(call, "call"),
+        ]
+    )
+    return literal.start_byte + 1, literal.end_byte - 1
 
 
 def _clang(rows, sources, path, declarations, bases):
@@ -265,16 +322,6 @@ def _clang(rows, sources, path, declarations, bases):
         else:
             expected = "lang: C" if category == "function" else "lang: C++"
             require(lang == expected and "Overrides" not in row)
-        if loc.startswith("loc: ./meter.h:"):
-            require(path == "meter.c" and event == "[indexDeclaration]" and "isDef: 0" in rest)
-            source = sources["meter.h"]
-            header = parse(path, source)
-            _check_meter_tokens(header, source, b"int retry ( int x ) ;")
-            decl = header.descendant_for_byte_range(4, 9)
-            require(decl and decl.type == "identifier" and decl.text == token)
-            require(loc == "loc: ./meter.h:1:5" and _clang_position(decl) == "1:5")
-            yield "header", 4, token, symbol, False
-            continue
         line, column = map(int, loc[5:].split(":"))
         require(1 <= line <= len(lines) and 1 <= column <= len(lines[line - 1]))
         start = offsets[line - 1] + column - 1
@@ -485,17 +532,14 @@ def load_excerpt(path, stamp, sources, build):
         require(source and sha256(source).hexdigest() == hashes.get(name))
     root = parse(path, sources[path])
     require(root and not root.has_error)
-    if path == "meter.c":
-        # The excerpt has no preprocessor history. Accept only this C17 program.
-        _check_meter_tokens(
-            root,
-            sources[path],
-            b'#include "meter.h" int retry ( int x ) { return x + 1 ; } '
-            b"int run ( int x ) { int ( * fn_ptr ) ( int ) = & retry ; "
-            b"return retry ( x ) + fn_ptr ( x ) ; }",
-        )
-    tree = syntax(path, root)
     rows = data.decode().splitlines()
+    includes = {}
+    if path == "meter.c":
+        (dependency,) = dependencies
+        span = _meter_include(root, sources[path], dependency, sources[dependency], rows)
+        includes[path, span] = dependency, (0, len(sources[dependency]))
+        rows = rows[2:]
+    tree = syntax(path, root)
     if artifact.endswith(".ops"):
         language = Path(artifact).stem
         uses = _bytecode(path, rows, root, tree)
@@ -507,12 +551,7 @@ def load_excerpt(path, stamp, sources, build):
     occurrences: dict[Span, Occurrence] = {}
     definitions = {}
     types = {}
-    header = None
     for role, start, token, symbol, direct in records:
-        if role == "header":
-            require(header is None)
-            header = symbol, token
-            continue
         span = start, start + len(token)
         require(0 <= start < span[1] <= root.end_byte and span not in occurrences)
         node = root.descendant_for_byte_range(*span)
@@ -572,9 +611,9 @@ def load_excerpt(path, stamp, sources, build):
         _go_checks(rows[-3:], sources, root, types, occurrences, methods)
     if path == "orders.cpp":
         _cpp_checks(root, methods, bases, occurrences)
-    if "meter.h" in sources:
-        require(header and definitions.get(header[0]) == (header[1], True))
     for o in occurrences.values():
         require(definitions.get(o.symbol) == (sources[path][slice(*o.span)], o.function))
     language = Path(path).suffix[1:]
-    return Index(stamp, {}, {path: tree}, producer, {path: (language, list(occurrences.values()))})
+    return Index(
+        stamp, {}, {path: tree}, producer, {path: (language, list(occurrences.values()))}, includes
+    )

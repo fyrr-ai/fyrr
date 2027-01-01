@@ -1,3 +1,4 @@
+[ppIncludedFile]: ./meter.h | name: "meter.h" | hash loc: 1:1 | isImport: 0 | isAngled: 0 | isModule: 0
 [indexDeclaration]: kind: function | name: retry | USR: c:@F@retry | lang: C | cursor: FunctionDecl=retry:1:5 | loc: ./meter.h:1:5 | semantic-container: [TU] | lexical-container: [TU] | isRedecl: 0 | isDef: 0 | isContainer: 0 | isImplicit: 0
 [indexDeclaration]: kind: function | name: retry | USR: c:@F@retry | lang: C | cursor: FunctionDecl=retry:3:17 (Definition) | loc: 3:17 | semantic-container: [TU] | lexical-container: [TU] | isRedecl: 1 | isDef: 1 | isContainer: 1 | isImplicit: 0
 [indexDeclaration]: kind: function | name: run | USR: c:@F@run | lang: C | cursor: FunctionDecl=run:5:5 (Definition) | loc: 5:5 | semantic-container: [TU] | lexical-container: [TU] | isRedecl: 0 | isDef: 1 | isContainer: 1 | isImplicit: 0

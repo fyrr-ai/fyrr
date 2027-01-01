@@ -37,6 +37,8 @@ class Index:
     syntax: dict[str, Syntax | None]
     producer: tuple[str, str] | None
     documents: dict[str, tuple[str, list[Occurrence]]]
+    # Quoted path contents -> entire included file, within this build.
+    includes: dict[tuple[str, Span], tuple[str, Span]] = field(default_factory=dict)
 
 
 def load(stamp, sources, parse, *, pins=None, artifact=None):
@@ -130,6 +132,7 @@ class View:
         self.coverage: dict[tuple[Project, str], Coverage] = {}
         self.definitions: dict[Site, Occurrence] = {}
         self.edges: list[Edge] = []
+        self.includes: dict[Site, Site] = {}
         targets: dict[tuple[Project, str], Site | None] = {}
         visible = {}
         grants = {
@@ -152,6 +155,10 @@ class View:
             fresh = head == index.stamp and all(
                 p in projects_readable and heads[p] == s for p, s in index.pins.items()
             )
+            if fresh:
+                for (path, span), (header, extent) in index.includes.items():
+                    if (project, path) in grants and allowed(project, header):
+                        self.includes[project, path, span] = project, header, extent
             for path, tree in index.syntax.items():
                 if (project, path) not in grants:
                     continue
