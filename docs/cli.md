@@ -344,9 +344,11 @@ only your accessible saved receipts in ascending ID order, each with
 `id`, `version` and `status`. Use `fyrr remember --list --after ID` with
 the last returned ID until the array is empty. Each page rechecks the
 current worktree and cited files. When many citations are inaccessible,
-one page can require checking every remaining active finding. A page
-skips notes added during its scan. Restart from the beginning to pick up
-new IDs that sort before your cursor.
+one page can require checking every remaining active finding. The scan
+also retires each expired finding it passes, one at a time, so the first
+page after many expire takes longer. A page skips notes added during its
+scan. Restart from the beginning to pick up new IDs that sort before your
+cursor.
 
 Listing works alongside a configured team reader. It exits with code 78
 without contacting a runner if you use the reader-only binary or set
@@ -356,8 +358,9 @@ The private SQLite database stores the note, cited paths, content hashes,
 originating worktree, branch or detached state and commit. It belongs to
 your OS account. Keep secrets out of the input. The stored record must
 fit in 16 KiB. It expires 24 hours after creation, including across edits
-and retries. Expiry is enforced on access. Withdrawal clears the record
-and keeps its ID retired.
+and retries. Expiry is enforced on access, which retires the record for
+good even if the clock later moves back. Withdrawal clears the record and
+keeps its ID retired.
 
 To restore a local backup, stop all clients and replace only
 `memory.sqlite` in the same private repository directory. Leave the live

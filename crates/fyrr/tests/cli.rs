@@ -762,6 +762,26 @@ PATH=${PATH#*:} exec git "$@"
     );
     fs::write(&source, "evidence").unwrap();
 
+    // A page past the deadline retires what it skips. Neither an earlier
+    // clock nor a restored payload may offer those findings again.
+    let payload = fs::read(&database).unwrap();
+    let out = command(&repo)
+        .env("FYRR_TEST_CLOCK_FILE", sandbox.input("clock", "86400000"))
+        .args(list)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), empty);
+    for restore in [false, true] {
+        if restore {
+            fs::write(&database, &payload).unwrap();
+        }
+        assert_eq!(run(&list, "", 0), empty);
+        for n in [1, 41] {
+            assert_eq!(run(&["recall", &format!("{n:032x}")], "", 1), denied);
+        }
+    }
+
     // Matching evidence in a replacement clone cannot authorize the
     // previous clone's findings, even before anyone reruns init.
     assert_eq!(run_at(&clone, &save, &finding, 0), saved);

@@ -431,6 +431,7 @@ fn bounds(db: &Connection) -> rusqlite::Result<(String, i64)> {
     )
 }
 
+// Include expired receipts, so the walk retires each one it skips.
 fn candidates(
     db: &Connection,
     actor: &str,
@@ -439,13 +440,10 @@ fn candidates(
 ) -> rusqlite::Result<Vec<String>> {
     db.prepare(
         "SELECT id FROM guard.heads
-                WHERE id>? AND id<=? AND rowid<=? AND actor=? AND checksum IS NOT NULL AND expires>?
+                WHERE id>? AND id<=? AND rowid<=? AND actor=? AND checksum IS NOT NULL
                 ORDER BY id LIMIT 32",
     )?
-    .query_map(
-        params![after, upper.0, upper.1, actor, now().timestamp()],
-        |row| row.get(0),
-    )?
+    .query_map(params![after, upper.0, upper.1, actor], |row| row.get(0))?
     .collect()
 }
 
@@ -517,45 +515,53 @@ fn qualify(
         return Ok(None);
     }
     if now().timestamp() >= *expires {
-        let tx = db.unchecked_transaction()?;
-        if head(&tx, id)?.as_ref() == Some(&observed) {
-            expire(&tx, id)?;
-            tx.commit()?;
-        }
+        retire(db, id, *expires)?;
         return Ok(None);
     }
     Ok(checked_hashes(db, project, id, checksum)?.map(|_| observed))
 }
 
+/// Persist an observed expiry on its own, outside any page or file check.
+/// Edits keep the deadline, so a racing correction is retired as well.
+fn retire(db: &Connection, id: &str, expires: i64) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    if head(&tx, id)?.is_some_and(|(_, _, at, checksum)| at == expires && checksum.is_some()) {
+        expire(&tx, id)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 fn finish_page(
     db: &mut Connection,
     actor: &str,
-    rows: Vec<(String, Head)>,
+    mut rows: Vec<(String, Head)>,
 ) -> rusqlite::Result<Vec<Value>> {
-    let tx = db.transaction()?;
-    let mut receipts = Vec::new();
-    for (id, observed) in rows {
-        if head(&tx, &id)?.as_ref() != Some(&observed) {
-            continue;
+    loop {
+        let tx = db.transaction()?;
+        let mut current = Vec::new();
+        for (id, observed) in rows {
+            if let (owner, _, _, Some(checksum)) = &observed
+                && owner == actor
+                && head(&tx, &id)?.as_ref() == Some(&observed)
+                && record(&tx, &id, checksum)?.is_some()
+            {
+                current.push((id, observed));
+            }
         }
-        let (owner, version, expires, Some(checksum)) = observed else {
-            continue;
-        };
-        if owner != actor {
-            continue;
+        tx.commit()?;
+        let end = now().timestamp();
+        let (live, expired): (Vec<_>, Vec<_>) =
+            current.into_iter().partition(|(_, head)| head.2 > end);
+        if expired.is_empty() {
+            return Ok(live.iter().map(|(id, head)| saved(id, head.1)).collect());
         }
-        if now().timestamp() >= expires {
-            expire(&tx, &id)?;
-        } else if record(&tx, &id, &checksum)?.is_some() {
-            receipts.push((expires, saved(&id, version)));
+        for (id, head) in expired {
+            retire(db, &id, head.2)?;
         }
+        // Retiring took time. Fence the remaining receipts once more.
+        rows = live;
     }
-    tx.commit()?;
-    let end = now().timestamp();
-    Ok(receipts
-        .into_iter()
-        .filter_map(|(expires, row)| (expires > end).then_some(row))
-        .collect())
 }
 
 fn saved(id: &str, version: i64) -> Value {
@@ -676,20 +682,33 @@ fn private_scope_and_expiry_survive_reopening() {
             params![id, payload],
         )
         .unwrap();
+        let expires = row.2;
         assert_eq!(
-            finish_page(&mut db, &owner, vec![(id, row)]).unwrap(),
+            finish_page(&mut db, &owner, vec![(id.clone(), row)]).unwrap(),
             empty
         );
+        // An edit keeps the deadline. A withdrawal is already final.
+        retire(&db, &id, expires).unwrap();
+        let retired = head(&db, &id).unwrap().unwrap().2 == 0;
+        assert_eq!(retired, matches!(action, Action::Replace(..)));
     }
     let id = crate::random_hex_16().unwrap();
     decide(&mut db, &project, &owner, &id, &save())
         .unwrap()
         .unwrap();
-    let row = qualify(&db, &project, &owner, &id).unwrap().unwrap();
-    clock.advance(chrono::Duration::seconds(LIFETIME));
+    clock.advance(chrono::Duration::seconds(5));
+    let newer = crate::random_hex_16().unwrap();
+    decide(&mut db, &project, &owner, &newer, &save())
+        .unwrap()
+        .unwrap();
+    let rows = [&id, &newer].map(|id| {
+        let row = qualify(&db, &project, &owner, id).unwrap().unwrap();
+        (id.clone(), row)
+    });
+    clock.advance(chrono::Duration::seconds(LIFETIME - 5));
     assert_eq!(
-        finish_page(&mut db, &owner, vec![(id.clone(), row)]).unwrap(),
-        empty
+        finish_page(&mut db, &owner, rows.into()).unwrap(),
+        [saved(&newer, 1)]
     );
     clock.advance(chrono::Duration::seconds(-10));
     assert!(qualify(&db, &project, &owner, &id).unwrap().is_none());
