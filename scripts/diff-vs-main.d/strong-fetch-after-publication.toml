@@ -2,9 +2,9 @@
 # through container grants. Each commit that reads the same grants again writes
 # an identity of the same generation with another digest, because only its
 # `inputs` moved. A strong fetch is admitted under the identity the reader held
-# and bound under the one its version check found.
-# A changed grant raises the generation. Those steps and the source with fixed
-# readers already answer at once and must stay as they are.
+# and bound under the one its version check found: it must answer at once.
+# A changed grant raises the generation, and fixed readers leave the identity
+# alone. Both must answer at once as well.
 storage = ["local"]
 snapshot = false
 
@@ -62,10 +62,10 @@ ready = { path = "/readyz", field = "warm_ready" }
 name = "no new version"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, response_headers = ["Retry-After"], headers = { Authorization = "Bearer $FYRR_TEST_KEEP_KEY" }, body = { uri = "test://changed", consistency = "strong" } }
 
-# Same grants, new content. `want` is left out where the two sides differ:
-# `expect` below requires 503 on the base and 200 on the head.
-# The refused fetch leaves reads of the dataset to the second one. Both compare the
-# control objects here, and the last step compares every read of the reader.
+# Same grants, new content.
+# The mirror keeps one copy of small index files with equal bytes. Whether these
+# files repeat earlier ones varies from run to run, here and below. Each text has
+# another number of words, so that no other index file repeats.
 [[step]]
 name = "sync content"
 input = { epoch = 2, content = [[{ id = "changed", uri = "test://changed", revision = "r2", readers = [], texts = ["changed one two"] }]], permissions = [[
@@ -86,13 +86,12 @@ want = 0
 
 [[step]]
 name = "content: first fetch, changed document"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", response_headers = ["Retry-After"], headers = { Authorization = "Bearer $FYRR_TEST_KEEP_KEY" }, body = { uri = "test://changed", consistency = "strong" }, settle = 2 }
-ignore_requests = ['dataset\.lance/']
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, response_headers = ["Retry-After"], headers = { Authorization = "Bearer $FYRR_TEST_KEEP_KEY" }, body = { uri = "test://changed", consistency = "strong" }, settle = 2 }
+ignore_requests = ['dataset\.lance/_indices/\{uuid\}/(metadata|(bitmap_)?page_lookup)\.lance$']
 
 [[step]]
 name = "content: second fetch, changed document"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, response_headers = ["Retry-After"], headers = { Authorization = "Bearer $FYRR_TEST_KEEP_KEY" }, body = { uri = "test://changed", consistency = "strong" } }
-ignore_requests = ['dataset\.lance/']
 
 [[step]]
 name = "content: other key, changed document"
@@ -122,17 +121,13 @@ want = 0
 
 [[step]]
 name = "content again: first fetch, unchanged document"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", response_headers = ["Retry-After"], headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { uri = "test://kept", consistency = "strong" }, settle = 2 }
-ignore_requests = ['dataset\.lance/']
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, response_headers = ["Retry-After"], headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { uri = "test://kept", consistency = "strong" }, settle = 2 }
+ignore_requests = ['dataset\.lance/_indices/\{uuid\}/(metadata|(bitmap_)?page_lookup)\.lance$']
 
 [[step]]
 name = "content again: second fetch, unchanged document"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, response_headers = ["Retry-After"], headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { uri = "test://kept", consistency = "strong" } }
-ignore_requests = ['dataset\.lance/']
 
-# The mirror keeps one copy of small index files with equal bytes. Whether these
-# files repeat earlier ones varies from run to run, here and below. Each text has
-# another number of words, so that no other index file repeats.
 # Withdrawn with new content in one commit.
 [[step]]
 name = "sync withdrawal"
@@ -186,13 +181,12 @@ want = 0
 
 [[step]]
 name = "content after the withdrawal: first fetch, withdrawn key"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", response_headers = ["Retry-After"], headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { uri = "test://changed", consistency = "strong" }, settle = 2 }
-ignore_requests = ['dataset\.lance/']
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, response_headers = ["Retry-After"], headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { uri = "test://changed", consistency = "strong" }, settle = 2 }
+ignore_requests = ['dataset\.lance/_indices/\{uuid\}/(metadata|(bitmap_)?page_lookup)\.lance$']
 
 [[step]]
 name = "content after the withdrawal: second fetch, withdrawn key"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, response_headers = ["Retry-After"], headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { uri = "test://changed", consistency = "strong" } }
-ignore_requests = ['dataset\.lance/']
 
 [[step]]
 name = "content after the withdrawal: kept key"
@@ -247,49 +241,6 @@ name = "stop the reader"
 stop = "reader"
 requests = "local"
 ignore_requests = ['dataset\.lance/_indices/\{uuid\}/(metadata|(bitmap_)?page_lookup)\.lance$']
-
-[[expect]]
-match = '^content: first fetch, changed document \| status: 503 -> 200$'
-why = "the first strong fetch answers"
-required = true
-
-[[expect]]
-match = '^content: first fetch, changed document \| answer\.documents: - -> \[.*"text": "changed one two".*\]$'
-why = "the new content"
-required = true
-
-[[expect]]
-match = '^content again: first fetch, unchanged document \| status: 503 -> 200$'
-why = "the first strong fetch answers"
-required = true
-
-[[expect]]
-match = '^content again: first fetch, unchanged document \| answer\.documents: - -> \[.*"text": "kept one".*\]$'
-why = "the unchanged document"
-required = true
-
-[[expect]]
-match = '^content after the withdrawal: first fetch, withdrawn key \| status: 503 -> 200$'
-why = "the first strong fetch answers"
-required = true
-
-[[expect]]
-match = '^content after the withdrawal: first fetch, withdrawn key \| answer\.documents: - -> \[\]$'
-why = "nothing for the withdrawn key"
-required = true
-
-[[expect]]
-match = '^(content: first fetch, changed document|content again: first fetch, unchanged document|content after the withdrawal: first fetch, withdrawn key) \| (answer\.error: "authorization_unavailable" -> -|headers\.retry-after: "1" -> null)$'
-why = "no refusal to send again"
-required = true
-
-[[expect]]
-match = '^(content: first fetch, changed document|content again: first fetch, unchanged document|content after the withdrawal: first fetch, withdrawn key) \| answer\.(document_changed|next_cursor|window|metadata\.[a-z0-9_.]+): - -> '
-why = "the fields of an answer that the base refused"
-
-[[expect]]
-match = '^(content: second fetch, changed document|content again: second fetch, unchanged document|content after the withdrawal: second fetch, withdrawn key) \| answer\.metadata\.telemetry\.(cache|s3_(requests|bytes)|stage_s3_(requests|bytes)\.[a-z_]+): '
-why = "the first fetch has read the files already"
 
 [[expect]]
 match = '^fixed readers: first fetch, changed document \| answer\.metadata\.telemetry\.(s3_requests|stage_s3_requests\.fetch_lookup): (3 -> 4|4 -> 3)$'
