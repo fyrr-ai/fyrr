@@ -98,6 +98,35 @@ fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, 
     private_directory(&state)?;
     let directory = File::open(&state)?;
     directory.lock()?;
+    let mut excludes = Vec::new();
+    if !include {
+        excludes.extend(EXCLUDES.split_ascii_whitespace());
+    }
+    // Never ingest our state, including the key, even with both overrides.
+    if base.starts_with(folder) {
+        excludes.push(if base.parent() == Some(folder) {
+            "/mcp"
+        } else {
+            "**/fyrr/mcp"
+        });
+    }
+    let (key_file, key, text) = prepare(root, &state, &excludes)?;
+    let path = state.join("folder.toml");
+    if fs::read_to_string(&path).ok().as_ref() != Some(&text) {
+        publish(&path, &text)?;
+    }
+    // A previous publication can open before the first worker reports.
+    if !root.readable() {
+        publish(&path.with_extension("failed"), "")?;
+    }
+    let elected = elect(&key_file, &path)?;
+    directory.sync_all()?;
+    Ok((path, key_file, key, elected))
+}
+
+// The caller holds the state directory lock through publication and writer election.
+fn prepare(root: &Root, state: &Path, excludes: &[&str]) -> io::Result<(File, String, String)> {
+    let folder = &root.path;
     let index = state.join("index");
     let key_file = state.join("key");
     if !key_file.try_exists()? && !index.try_exists()? {
@@ -123,18 +152,6 @@ fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, 
     private_directory(&index)?;
     let uri =
         reqwest::Url::from_directory_path(&index).map_err(|()| io::ErrorKind::InvalidInput)?;
-    let mut excludes = Vec::new();
-    if !include {
-        excludes.extend(EXCLUDES.split_ascii_whitespace());
-    }
-    // Never ingest our state, including the key, even with both overrides.
-    if base.starts_with(folder) {
-        excludes.push(if base.parent() == Some(folder) {
-            "/mcp"
-        } else {
-            "**/fyrr/mcp"
-        });
-    }
     let text = format!(
         r#"
 [namespace]
@@ -170,20 +187,20 @@ scope.exclude = {}
         json!(folder),
         json!(excludes)
     );
-    let path = state.join("folder.toml");
-    if fs::read_to_string(&path).ok().as_ref() != Some(&text) {
-        publish(&path, &text)?;
-    }
-    // A previous publication can open before the first worker reports.
-    if !root.readable() {
-        publish(&path.with_extension("failed"), "")?;
-    }
-    let elected = elect(&key_file, &path)?;
-    directory.sync_all()?;
-    Ok((path, key_file, key, elected))
+    Ok((key_file, key, text))
 }
 
-#[allow(clippy::print_stderr, unsafe_code)]
+#[allow(unsafe_code)]
+fn install_key(key: String) -> bool {
+    if !crate::threads::single_threaded() {
+        return false;
+    }
+    // SAFETY: as for writer.threads, before the runtime and all workers.
+    unsafe { std::env::set_var("FYRR_MCP_KEY", key) };
+    true
+}
+
+#[allow(clippy::print_stderr)]
 pub fn run(folder: &Path, allow_broad: bool, include: bool) -> ExitCode {
     let invalid = ExitCode::from(exit::CONFIG);
     let Some(home) = std::env::home_dir().and_then(|p| p.canonicalize().ok()) else {
@@ -206,11 +223,9 @@ pub fn run(folder: &Path, allow_broad: bool, include: bool) -> ExitCode {
         );
         return invalid;
     };
-    if !crate::threads::single_threaded() {
+    if !install_key(key) {
         return ExitCode::from(exit::FAILURE);
     }
-    // SAFETY: as for writer.threads, before the runtime and all workers.
-    unsafe { std::env::set_var("FYRR_MCP_KEY", key) };
     let Ok(loaded) = fyrr_reader::cli::load(&path) else {
         return invalid;
     };

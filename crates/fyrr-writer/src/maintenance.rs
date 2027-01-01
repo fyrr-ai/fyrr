@@ -96,7 +96,11 @@ async fn command_recover(
     let outcome = &mut Default::default();
     commit::commit_as(
         config,
-        !run.swept,
+        if run.swept {
+            commit::CommitMode::Preserve
+        } else {
+            commit::CommitMode::Configure
+        },
         false,
         lease,
         Vec::new(),

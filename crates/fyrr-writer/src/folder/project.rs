@@ -13,8 +13,39 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod index;
+mod snapshot;
+
+use index::Index;
+
+// Version the entire local rendering, including empty trees. Never treat a
+// different generation as a compatible predecessor without an upgrade path.
+const RENDERER: &str = "git1:";
+
+pub(crate) fn git_revision(oid: &str) -> String {
+    format!("{RENDERER}{oid}")
+}
+
+pub(crate) fn git_cursor_oid(cursor: &str) -> crate::Result<&str> {
+    let bad = crate::WriterError::CursorInvalid;
+    let (oid, digest) = cursor
+        .strip_prefix(RENDERER)
+        .and_then(|value| value.split_once(':'))
+        .ok_or(bad)?;
+    if !matches!(oid.len(), 40 | 64)
+        || !oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || oid.bytes().all(|b| b == b'0')
+        || fyrr_core::limits::check_digest("snapshot", digest).is_err()
+    {
+        return Err(bad);
+    }
+    Ok(oid)
+}
+
 /// The current worktree and its private, user-owned state directory.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct Project {
     pub root: PathBuf,
     /// State private to this worktree.
@@ -478,13 +509,16 @@ pub fn open() -> io::Result<Project> {
     resolve(false)
 }
 
-/// Prepare local state without starting a writer or changing client settings.
+/// Create the private binding and index an existing commit without changing client settings.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 pub fn init() -> ExitCode {
     match resolve(true) {
+        Ok(project) if project.revision.is_some() => run(None),
         Ok(_) => {
             println!(
-                "Private repository and worktree state is ready. Learning is off. Setup does not index files or connect clients."
+                "Private state is ready. No commit to index yet. Learning is off.\n\
+                 This command does not connect clients.\n\
+                 Run `fyrr init` again after your first commit."
             );
             ExitCode::SUCCESS
         }
@@ -497,6 +531,85 @@ pub fn init() -> ExitCode {
                 );
             }
             ExitCode::from(exit::CONFIG)
+        }
+    }
+}
+
+/// Only the full binary's unconfigured top-level search reaches this path.
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+pub fn search(args: &fyrr_reader::cli::SearchArgs) -> ExitCode {
+    // Without a query the normal reader draws multiple frames. Each would
+    // need its own fresh source check, without holding the index lock on input.
+    let request = match args.request() {
+        Ok(request) if request.validate().is_ok() => request,
+        _ if open().is_err() => {
+            eprintln!("error: configuration_invalid");
+            return ExitCode::from(exit::CONFIG);
+        }
+        _ => {
+            eprintln!("error: pass a valid query to fyrr search in this worktree");
+            return ExitCode::from(exit::USAGE);
+        }
+    };
+    run(Some((args, request)))
+}
+
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+fn run(
+    query: Option<(
+        &fyrr_reader::cli::SearchArgs,
+        fyrr_core::http_api::QueryRequest,
+    )>,
+) -> ExitCode {
+    let index = match Index::open() {
+        Ok(index) => index,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(exit::CONFIG);
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        eprintln!("error: runtime_unavailable");
+        return ExitCode::from(exit::FAILURE);
+    };
+    // Do not release the directory lock between validation and output.
+    let result = match query {
+        Some((args, request)) => runtime.block_on(index.query(args, &request)),
+        None => runtime
+            .block_on(index.refresh())
+            .map(|snapshot| {
+                let (revision, count) = snapshot.revision_and_file_count();
+                let unit = if count == 1 { "file" } else { "files" };
+                let next = if count == 0 {
+                    "Commit an eligible text file, then run `fyrr init` again."
+                } else {
+                    "Without a reader config, try this with a name from your code.\n  \
+                     fyrr search charge_once"
+                };
+                format!(
+                    "Indexed the current Git commit privately. Learning is off.\n\
+                     Commit {revision} ({count} {unit}).\n\
+                     Only committed files from this worktree are indexed.\n\
+                     This command does not connect clients.\n{next}"
+                )
+            })
+            .map_err(crate::WriterError::as_str),
+    };
+    match result {
+        Ok(text) => {
+            if let Err(error) = index.verify() {
+                eprintln!("error: {error}");
+                return ExitCode::from(exit::FAILURE);
+            }
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(code) => {
+            eprintln!("error: {code}");
+            ExitCode::from(exit::FAILURE)
         }
     }
 }

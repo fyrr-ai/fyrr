@@ -54,8 +54,9 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{:?}", common::text(&output));
+        output
     };
-    let init = |path: &Path| {
+    let command = |path: &Path| {
         let mut command = Command::new(common::binary());
         command
             .env_clear()
@@ -63,10 +64,14 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
             .env("PATH", &bin)
             .env("FYRR_MCP_KEY", &secret)
             .current_dir(path)
-            .arg("init")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command
+    };
+    let init = |path: &Path| {
+        let mut cmd = command(path);
+        cmd.arg("init");
+        cmd
     };
     let projects = home.join(".local/state/fyrr/mcp/projects");
     let repositories = projects.with_file_name("repositories");
@@ -77,7 +82,12 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         assert_clean(&sentinels, &output, &sandbox, "init");
         let (stdout, stderr) = common::text(&output);
         assert!(output.status.success(), "{stdout}{stderr}");
-        assert!(stdout.contains("Learning is off"));
+        assert!(
+            stdout.starts_with("Private state is ready. No commit to index yet. Learning is off.")
+        );
+        assert!(stdout.contains("This command does not connect clients."));
+        assert!(stdout.contains("Run `fyrr init` again"));
+        assert!(!stdout.contains("fyrr search"));
     }
     let only_child = |path: &Path| {
         let mut entries = fs::read_dir(path).unwrap();
@@ -116,21 +126,185 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
     refused(&mut init(&repo));
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    run_git(
-        &repo,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "seed",
-        ],
+    let source = repo.join("platby.rs");
+    fs::write(
+        &source,
+        "// nákup\npub fn charge_once() {\n    /* čaj 🫖 apricot */\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("čaj.mts"),
+        "// čaj 🫖\r\nconst cup = 'bergamot';\r\n",
+    )
+    .unwrap();
+    run_git(&repo, &["add", "platby.rs", "čaj.mts"]);
+    let commit = |path: &Path| {
+        run_git(
+            path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "snapshot",
+            ],
+        );
+    };
+    commit(&repo);
+    let query = ["search", "apricot", "--json"];
+    refused(command(&home).args(query));
+    refused(command(&home).args(["search", "apricot", "--limit", "0"]));
+    refused(command(&repo).args(["--config", "fyrr.toml"]).args(query));
+    refused(command(&repo).args(query).args(["--config", "fyrr.toml"]));
+    refused(
+        command(&repo)
+            .env("FYRR_CONFIG", "missing.toml")
+            .args(query),
     );
+    for name in ["FYRR_READER", "FYRR_NAMESPACE", "FYRR_API_KEY"] {
+        refused(command(&repo).env(name, "").args(query));
+    }
+    refused(command(&repo).arg("reader").args(query));
+    fs::write(repo.join("fyrr.toml"), "invalid").unwrap();
+    refused(command(&repo).args(query));
+    fs::remove_file(repo.join("fyrr.toml")).unwrap();
+    assert!(fs::read_dir(&state).unwrap().next().is_none());
+
+    let setup = init(&subdir).output().unwrap();
+    assert_clean(&sentinels, &setup, &sandbox, "index current commit");
+    assert!(setup.status.success(), "{:?}", common::text(&setup));
+    let revision = common::text(&run_git(&repo, &["rev-parse", "HEAD"])).0;
+    let summary = common::text(&setup).0;
+    assert!(summary.starts_with("Indexed the current Git commit privately. Learning is off."));
+    assert!(summary.contains(&format!("Commit {} (2 files).", revision.trim())));
+    assert!(summary.contains("Only committed files from this worktree"));
+    assert!(summary.contains("This command does not connect clients."));
+    assert!(summary.contains("fyrr search charge_once"));
+    assert!(state.join("index").is_dir());
+
+    let check_hit = |output: std::process::Output, expected: &str| {
+        assert_clean(&sentinels, &output, &sandbox, "local Git search");
+        assert!(output.status.success(), "{:?}", common::text(&output));
+        let answer: fyrr_core::mcp::SearchOutput = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer.hits.len(), 1);
+        assert_eq!(answer.hits[0].root_id, expected);
+        assert!(!answer.metadata.stale_version);
+        let excerpt = answer.hits[0].excerpt.as_ref().unwrap();
+        assert!(excerpt.text.contains("apricot"));
+        assert!(excerpt.highlights.is_none());
+        assert_eq!(answer.hits[0].title.as_deref(), Some(expected));
+        answer.metadata.publication_id
+    };
+    let search = |path: &Path, expected: &str| {
+        check_hit(command(path).args(query).output().unwrap(), expected)
+    };
+    let published = search(&subdir, "platby.rs");
+    #[cfg(target_os = "linux")]
+    for (term, expected) in [
+        ("apricot", "1. platby.rs:3 (folder)"),
+        ("bergamot", "1. čaj.mts:2 [text only, no grammar] (folder)"),
+    ] {
+        // A pipe selects JSON. Exercise the default display on a terminal.
+        let output = Command::new("script")
+            .env_clear()
+            .env("HOME", &home)
+            .env("SHELL", "/bin/sh")
+            .env("BIN", &bin)
+            .env("FYRR", common::binary())
+            .env("QUERY", term)
+            .current_dir(&subdir)
+            .args([
+                "-qec",
+                r#"PATH="$BIN" exec "$FYRR" search "$QUERY""#,
+                "/dev/null",
+            ])
+            .output()
+            .unwrap();
+        assert_clean(&sentinels, &output, &sandbox, "local Git citation");
+        assert!(output.status.success(), "{:?}", common::text(&output));
+        assert_eq!(common::text(&output).0.lines().next(), Some(expected));
+    }
+    assert_eq!(search(&repo, "platby.rs"), published);
+    fs::remove_file(&source).unwrap();
+    let unavailable = command(&repo).args(query).output().unwrap();
+    assert!(!unavailable.status.success());
+    assert!(unavailable.stdout.is_empty());
+    assert_clean(&sentinels, &unavailable, &sandbox, "withdrawn Git file");
+    run_git(&repo, &["restore", "platby.rs"]);
+    assert_eq!(search(&repo, "platby.rs"), published);
+
+    // A ref change preserves the original publication. A different commit
+    // of identical bytes must still advance the revision in every citation.
+    run_git(&repo, &["branch", "-m", "renamed"]);
+    assert_eq!(search(&repo, "platby.rs"), published);
+    run_git(&repo, &["checkout", "-q", "--detach"]);
+    assert_eq!(search(&repo, "platby.rs"), published);
+    commit(&repo);
+    let next = search(&repo, "platby.rs");
+    assert_ne!(next, published);
+    run_git(&repo, &["checkout", "-qb", "nová"]);
+    assert_eq!(search(&repo, "platby.rs"), next);
+    run_git(&repo, &["mv", "platby.rs", "novy.rs"]);
+    commit(&repo);
+    assert_ne!(search(&repo, "novy.rs"), next);
+    run_git(&repo, &["rm", "-q", "novy.rs", "čaj.mts"]);
+    commit(&repo);
+    let empty = command(&repo).args(query).output().unwrap();
+    assert!(empty.status.success(), "{:?}", common::text(&empty));
+    let answer: fyrr_core::mcp::SearchOutput = serde_json::from_slice(&empty.stdout).unwrap();
+    assert!(answer.hits.is_empty());
+    let setup = init(&repo).output().unwrap();
+    assert!(setup.status.success(), "{:?}", common::text(&setup));
+    let summary = common::text(&setup).0;
+    assert!(summary.contains("(0 files)"));
+    assert!(summary.contains("Commit an eligible text file"));
+    assert!(!summary.contains("fyrr search"));
+
+    // Search returns only the matching committed declaration, without its preamble.
+    let files = [
+        ("čaj.py", "# 🍵", "def sip(): return 'cranberry'"),
+        ("cup.ts", "// 🍵", "function sip() { return 'cranberry' }"),
+        (
+            "view.tsx",
+            "// 🍵",
+            "function Sip() { return <b>cranberry</b> }",
+        ),
+        (
+            "view.jsx",
+            "// 🍵",
+            "function Cup() { return <b>cranberry</b> }",
+        ),
+        ("cup.mjs", "// 🍵", "function* sip() { yield 'cranberry' }"),
+    ];
+    for (path, comment, body) in files {
+        fs::write(repo.join(path), format!("{comment}\r\n{body}\r\n")).unwrap();
+        run_git(&repo, &["add", path]);
+    }
+    commit(&repo);
+    let output = command(&repo)
+        .args(["search", "cranberry", "--json", "--output", "content"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", common::text(&output));
+    let answer: fyrr_core::mcp::SearchOutput = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer.hits.len(), files.len());
+    for (path, _, body) in files {
+        let hit = answer.hits.iter().find(|h| h.root_id == path).unwrap();
+        assert_eq!(hit.content.as_ref().unwrap(), &format!("{body}\r\n"));
+    }
+
+    run_git(&repo, &["checkout", "-q", "renamed"]);
+    search(&repo, "platby.rs");
+
     let linked = home.join("linked");
     run_git(&repo, &["worktree", "add", "-q", "--detach", "../linked"]);
+    run_git(&linked, &["mv", "platby.rs", "peer.rs"]);
+    commit(&linked);
+    // A worktree created after setup still needs explicit registration.
+    refused(command(&linked).args(query));
     refused(init(&linked).env("XDG_STATE_HOME", repo.join("state")));
     assert!(!repo.join("state").exists());
     fs::write(repo.join("code"), "original").unwrap();
@@ -160,13 +334,36 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     let repository = only_child(&slots.with_file_name("repositories"));
     let pending = repository.with_extension("pending");
     fs::rename(&repository, &pending).unwrap();
+    // Even the first checkout's complete index cannot authorize a search
+    // while the shared repository binding is unpublished.
+    refused(
+        command(&linked)
+            .env("XDG_STATE_HOME", &isolated)
+            .args(query),
+    );
     fs::remove_dir(&reservation).unwrap();
     fs::rename(&primary, primary.with_extension("pending")).unwrap();
     assert!(setup().status.success());
     assert!(repository.is_dir() && !pending.exists());
     assert_eq!(only_child(&primary), reservation);
 
-    fs::remove_dir(&reservation).unwrap();
+    // Only the detached checkout ran init. Its peer builds a distinct index
+    // lazily and returns its own revision even during a simultaneous search.
+    assert!(fs::read_dir(&reservation).unwrap().next().is_none());
+    let start = |path: &Path| {
+        command(path)
+            .env("XDG_STATE_HOME", &isolated)
+            .args(query)
+            .spawn()
+            .unwrap()
+    };
+    let [main, peer] =
+        [start(&subdir), start(&linked)].map(|child| child.wait_with_output().unwrap());
+    check_hit(main, "platby.rs");
+    check_hit(peer, "peer.rs");
+    assert!(reservation.join("index").is_dir());
+    fs::rename(&reservation, isolated.join("retired")).unwrap();
+    refused(command(&repo).env("XDG_STATE_HOME", &isolated).args(query));
     assert!(setup().status.success());
     assert!(fs::read_dir(&primary).unwrap().next().is_none());
     fs::remove_dir(&primary).unwrap();
@@ -211,10 +408,12 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     let staged = old.with_extension("pending");
     fs::rename(&old, &staged).unwrap();
     let identity = only_child(&staged);
-    let debris = identity.join("unexpected");
-    fs::write(&debris, "keep").unwrap();
+    // A real index is not an empty reservation. Reject it without deleting
+    // it, then model the empty staging directory left before publication.
     refused(init(&clone).env("XDG_STATE_HOME", &isolated));
-    fs::remove_file(debris).unwrap();
+    assert!(identity.join("index").is_dir());
+    fs::rename(&identity, isolated.join("retired-peer")).unwrap();
+    fyrr_storage::private_directory(&identity).unwrap();
     let output = init(&clone)
         .env("XDG_STATE_HOME", &isolated)
         .output()
@@ -227,7 +426,9 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     let fresh = init(&clone).output().unwrap();
     fs::set_permissions(&linked, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(fresh.status.success(), "{:?}", common::text(&fresh));
-    assert!(init(&clone).output().unwrap().status.success());
+    let repeat = init(&clone).output().unwrap();
+    assert!(repeat.status.success(), "{:?}", common::text(&repeat));
+    assert_eq!(repeat.stdout, fresh.stdout);
     refused(&mut init(&linked));
     run_git(&clone, &["worktree", "remove", "../linked"]);
     assert_eq!(fs::read_dir(&repositories).unwrap().count(), 2);

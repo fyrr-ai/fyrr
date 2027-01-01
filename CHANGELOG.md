@@ -20,6 +20,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- [Search the current Git commit](docs/cli.md#search-an-initialized-git-worktree) with `fyrr init` and `fyrr search QUERY` in the full development build. Each worktree has a private index. Only Git is required (needs v0.3.0).
 - Run [`fyrr init`](docs/cli.md#fyrr-init) once per new Git repository to [save, recall, correct and withdraw private findings](docs/cli.md#private-findings-in-git) with the full development build. Linked worktrees under your account share findings for 24 hours. Sending a finding still requires a custom runner on both builds (needs v0.3.0).
 - [Compare alternatives](docs/alternatives.md) covers permissions, hosting, prices and a side-by-side trial.
 - [HTTP reader auditing](docs/configuration.md#http-audit-log) optionally records returned document IDs. Look up people and API keys with `writer audit` (needs v0.3.0).
@@ -38,7 +39,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [`file_uri`](docs/cli.md#read-one-file-in-parts) lets `fyrr context read` return several sections of one file per page, each with its record ID and revision (needs v0.3.0).
 - [`read_all`](docs/cli.md#find-a-declaration-in-one-indexed-github-file) lets `fyrr context read` find a declaration in a GitHub file longer than one reader page (needs v0.3.0).
 - [`fyrr context`](docs/cli.md#fyrr-context) gives a worker up to 8 KiB of cited evidence from a shared reader (needs v0.3.0).
-- [`fyrr search`](docs/cli.md#fyrr-search), in short `fyrr s`, searches from the command line. Without a query it [searches as you type](docs/cli.md#search-as-you-type) and shows the time of each search (needs v0.3.0).
+- [`fyrr search`](docs/cli.md#fyrr-search), in short `fyrr s`, searches from the command line. With a configured reader and no query it [searches as you type](docs/cli.md#search-as-you-type) and shows the time of each search (needs v0.3.0).
 - [HTTP upserts with sections](docs/http-write.md#sections-needs-v030) let you search individual passages, restrict their readers and fetch them as one document (needs v0.3.0).
 - Administrators with `write` and `admin` and no `sources` restriction can write [sectioned HTTP documents](docs/http-write.md#sections-needs-v030) over 1 MiB with a pre-issued idempotency key and an existing schema. The writer refuses the whole batch if a document in it changed since key issuance (needs v0.3.0).
 - [HTTP upserts](docs/http-write.md#document-metadata-needs-v030) can supply a source URI, source type, author, project and update time for lookup and filtering (needs v0.3.0).

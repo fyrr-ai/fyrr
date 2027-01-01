@@ -22,9 +22,11 @@ use std::sync::Arc;
 
 mod callbacks;
 mod content;
+mod git;
 mod pre_index;
 mod revisions;
 mod state;
+pub(crate) use git::sync_git_snapshot;
 pub(super) use state::CommandCache;
 pub(crate) use state::served_identity;
 

@@ -1,4 +1,5 @@
 use fyrr_reader::cli::context::MAX_SOURCE;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -6,9 +7,15 @@ use std::time::{Duration, Instant};
 use tree_sitter::{Language, Node, ParseOptions, Parser};
 
 /// Why a file has no complete list of declarations. Never a writer error code.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Reason {
+    Binary,
     IncompleteParse,
+    InvalidUtf8,
+    MetadataLimit,
     ParseLimit,
+    SizeLimit,
     SymbolLimit,
     UnsupportedGrammar,
 }
