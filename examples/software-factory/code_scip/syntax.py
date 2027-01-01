@@ -366,7 +366,7 @@ def _bindings(root, path, tree, prefixes, competing):
                     key = _mangled_name(node, prefixes) if _private_name(node) else text
                     targets = local_values.setdefault(key, {}) if check_local else candidates
                     uncertain = is_import or body in targets or text in escaped
-                    if body.type == "block" and body.parent.type == "function_definition":
+                    if body.type == "block":
                         target = _parenthesized_target(node)
                         if target:
                             # SCIP can report the whole target as a read, even with a value.
@@ -521,15 +521,21 @@ def _nonbinding_annotation(binding):
     return target is not None and not target.parent.child_by_field_name("right")
 
 
-def _local_target(name, scopes, active, class_scope, competing, captured):
+def _local_target(name, scopes, active, class_scope, competing, captured, unstable, postponed):
     root = active[0][0]
     method_body = False
     capture_only = False
     lazy = False
+    postponed_annotation = False
     for scope, nested in _scopes(name, active):
         if scope.type in ("type", "type_alias_statement"):
             # Python 3.14 can evaluate annotations after the class body.
             lazy = True
+            if postponed and scope in (
+                scope.parent.child_by_field_name("type"),
+                scope.parent.child_by_field_name("return_type"),
+            ):
+                postponed_annotation = True
         if scope.type == "function_definition" and _in_default(name, scope):
             continue
         # Comprehensions skip the class namespace but can run immediately.
@@ -549,12 +555,18 @@ def _local_target(name, scopes, active, class_scope, competing, captured):
             elif scope.child_with_descendant(name) == scope.child_by_field_name("superclasses"):
                 competing[binding].append(name.byte_range)
         if binding and scope.type == "block" and _nonbinding_annotation(binding):
-            if not _class_body(scope):
-                # The target is not a read. For other uses, look past this
-                # scope only to detect captures, never to confirm a new link.
-                if _nonbinding_annotation(name):
+            # Neither the target nor a postponed annotation reads the name.
+            if _nonbinding_annotation(name):
+                return None
+            if _class_body(scope):
+                # A single annotation leaves the usual class lookup intact.
+                if binding.byte_range not in unstable:
+                    continue
+                if postponed_annotation:
                     return None
-                capture_only = True
+            # Look through repeated class targets and function annotations
+            # only to detect captures, never to confirm an outer name.
+            capture_only = True
             continue
         if capture_only:
             return None
@@ -570,7 +582,7 @@ def _local_target(name, scopes, active, class_scope, competing, captured):
 
 
 def _value_uses(
-    node, children, values, active, tree, in_class, local, prefixes, competing, captured
+    node, children, values, active, tree, in_class, local, prefixes, competing, captured, postponed
 ):
     # The walk visits siblings right to left. Keep the enclosing scopes
     # instead of climbing back to the module for every identifier.
@@ -605,7 +617,14 @@ def _value_uses(
         if text in local:
             key = _mangled_name(name, prefixes) if _private_name(name) else text
             tree._local_values[name.byte_range] = _local_target(
-                name, local.get(key, {}), active, in_class, competing, captured
+                name,
+                local.get(key, {}),
+                active,
+                in_class,
+                competing,
+                captured,
+                tree._unstable,
+                postponed,
             )
         if text not in values or (in_class and _private_name(name)):
             continue
@@ -763,6 +782,12 @@ def syntax(path, root):
     )
     stable = not root.has_error and rebound is not None
     imported_calls = {}
+    postponed = bool(competing) and any(
+        (feature.child_by_field_name("name") or feature).text == b"annotations"
+        for stmt in root.named_children
+        if stmt.type == "future_import_statement"
+        for feature in stmt.children_by_field_name("name")
+    )
     active = [(root, None)]
     captured: set[Node] = set()
     tagged_definitions = {
@@ -807,6 +832,7 @@ def syntax(path, root):
                 prefixes,
                 competing,
                 captured,
+                postponed,
             )
         if plain and node.type == "attribute":
             obj = node.child_by_field_name("object")
