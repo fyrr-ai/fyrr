@@ -1,0 +1,13 @@
+{
+  "env.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+  "alpha.py": "040068986f43f09f5509ae873e599c245b90f6066c1e2ce09eea668769eaaf57",
+  "bravo.py": "7f1b1ae8df95a846d116799712b734473e01e847601631f61bb5166470f05663",
+  "alpha": {
+    "client.py": "cfb33cfe81a6cf21ddc8ea0d4d67f39cd4199cc40e79b1b8f9c6f934aa8dfa8c",
+    "index.scip": "bce929e2f1f28886d2e2a824eb364af2f8dc770d8e0ae454f9d6de8becaa5797"
+  },
+  "bravo": {
+    "client.py": "bfb3bad27958dcc646d27200e5a0ade17ef595dcef42fe05256f77019951bffc",
+    "index.scip": "b1392d97ccf0fb19d060aaa0eb5dc9bc906de2facc478e2eb45dd7cc8017cb1e"
+  }
+}

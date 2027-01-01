@@ -874,6 +874,178 @@ def go_implementation(view):
     )
 
 
+def python_reads(read, parse):
+    folder = HERE / "receivers"
+    client = PROJECT, "client.py"
+    prefix = "scip-python python service 1 "
+    cases = ("alpha", "bravo")
+    # Independent byte labels for the owner, its extent, receiver, clause and module.
+    labels = (
+        ("batch", (70, 75), (66, 132), (115, 123), (18, 26), (5, 10)),
+        ("renamed", (139, 146), (135, 176), (161, 167), (45, 63), (32, 37)),
+    )
+    expected = []
+    observed = []
+    complete = True
+    for rev in cases:
+        target = PROJECT, rev + ".py", (34, 42)
+        for fn, owner, scope, use, clause, module in labels:
+            edge = graph.Edge((*client, owner), (*client, use), target, "reference")
+            expected.append((rev, edge, prefix + f"client/{fn}().", scope, clause, module))
+
+    def measure(index, view, sources, stamp):
+        rev = stamp.revision
+        dest = PROJECT, rev + ".py", (34, 42)
+        symbol = prefix + rev + "/settings."
+        tree = index.syntax["client.py"]
+        root = parse("client.py", sources["client.py"])
+        declarations = Counter(d.symbol for d in view.definitions.values())
+        occurrences = index.documents["client.py"][1]
+        tokens = {o.span: o for o in occurrences}
+
+        def read_access(span, name):
+            token = tokens[span]
+            return (
+                token.definition is False
+                and token.symbol == name
+                and type(token.reference_roles) is int
+                and token.reference_roles == 8
+                and all(type(n) is int for n in token.span)
+            )
+
+        def evidence(edge):
+            # Require the receiver itself, directly returned or in a returned tuple.
+            span = edge.use[2]
+            name = root.descendant_for_byte_range(*span)
+            attr = name.parent
+            stmt = attr.parent
+            if stmt.type in ("tuple", "expression_list"):
+                stmt = stmt.parent
+            fn = stmt.parent.parent
+            clause = tree._import_values[span]
+            module = tree._import_clauses[clause]
+            owner = view.definitions[edge.caller]
+            owners = [
+                d
+                for d in occurrences
+                if d.definition
+                and d.enclosing
+                and d.enclosing[0] <= span[0]
+                and span[1] <= d.enclosing[1]
+            ]
+            if (
+                name.byte_range == span
+                and name.type == "identifier"
+                and attr.type == "attribute"
+                and attr.child_by_field_name("object") == name
+                and stmt.type == "return_statement"
+                and stmt.parent.type == "block"
+                and fn.type == "function_definition"
+                and fn.parent == root
+                and fn.child_by_field_name("name").byte_range == edge.caller[2]
+                and owners == [owner]
+                and owner.function is True
+                and owner.definition is True
+                and owner.span == edge.caller[2]
+                and owner.span in tree.functions
+                and declarations[owner.symbol] == 1
+                and all(type(n) is int for n in (*owner.span, *owner.enclosing, *clause, *module))
+                and read_access(span, symbol)
+                and read_access(clause, symbol)
+                and read_access(module, prefix + rev + "/__init__:")
+            ):
+                return rev, edge, owner.symbol, owner.enclosing, clause, module
+            return None
+
+        # Account for every other edge once, including real references with ReadAccess.
+        local = *client, (204, 209)
+        controls = *client, (256, 264)
+        other = [graph.Edge(None, (*client, clause), dest, "reference") for *_, clause, _ in labels]
+        other.extend(
+            graph.Edge(controls, (*client, span), dest, "reference")
+            for span in ((272, 278), (294, 302), (328, 334), (355, 363))
+        )
+        other.extend(
+            (
+                graph.Edge(local, (*client, (232, 240)), (*client, (210, 218)), "reference"),
+                graph.Edge(controls, (*client, (314, 319)), (*client, (265, 270)), "reference"),
+                graph.Edge(controls, (*client, (364, 372)), None, "possible_invocation"),
+            )
+        )
+        other.extend(
+            graph.Edge(None, (PROJECT, key + ".py", (45, 51)), None, "possible_invocation")
+            for key in cases
+        )
+        matches = (
+            index.stamp == stamp
+            and index.producer == ("scip-python", "0.6.8")
+            and len(tokens) == len(occurrences)
+            and not root.has_error
+            and view.definitions
+            == {
+                (PROJECT, path, o.span): o
+                for path, (_, items) in index.documents.items()
+                for o in items
+                if o.definition
+            }
+            and tree.calls == {(364, 372): False}
+            and set(sources) == set(index.documents)
+            and declarations[symbol] == 1
+            and view.definitions[dest] == graph.Occurrence(dest[2], symbol, True, None, False)
+            and all(type(n) is int for n in view.definitions[dest].span)
+            and all(
+                view.coverage[PROJECT, path].source_matches is True
+                and view.coverage[PROJECT, path]
+                == graph.Coverage(rev, True, "matched", index.producer, "python", (1, 1), (0, 1))
+                for path in sources
+            )
+        )
+        for edge in view.edges:
+            # Malformed and duplicate extras must count against precision too.
+            fact = None
+            try:
+                if isinstance(edge, graph.Edge) and all(
+                    type(n) is int
+                    for site in (edge.caller, edge.use, edge.target)
+                    if site
+                    for n in site[2]
+                ):
+                    if edge in other:
+                        other.remove(edge)
+                        continue
+                    if matches:
+                        fact = evidence(edge)
+            except (AttributeError, LookupError, TypeError, ValueError, OverflowError):
+                pass
+            observed.append(fact if fact in expected else None)
+        return matches and not other
+
+    try:
+        pins = json.loads((folder / "sha256.json").read_bytes())
+        deps = hashlib.sha256((folder / "env.json").read_bytes()).hexdigest()
+        original = {p: (folder / p).read_bytes() for p in ("client.py", "alpha.py", "bravo.py")}
+        for rev in cases:
+            stamp = graph.Stamp(rev, "service 1", deps)
+            hashes = pins | pins[rev]
+            raw = (folder / f"{rev}.scip").read_bytes()
+            build = replace(stamp, dependencies=pins["env.json"]), hashes, hashes["index.scip"], raw
+            data = original["client.py"].replace(b"from alpha", b"from " + rev.encode())
+            source = original | {"client.py": data}
+            sources = read(source.copy())
+            if sources != source or any(type(v) is not bytes for v in sources.values()):
+                raise UnverifiedSource
+            index = graph.load(stamp, sources, parse, artifact=build)
+            view = graph.View({PROJECT: index}, {PROJECT: stamp}, lambda _, p, fs=sources: p in fs)
+            complete &= measure(index, view, sources, stamp)
+    except (AttributeError, LookupError, TypeError, ValueError, OSError):
+        complete = False
+    row = check(2238, "Miss a returned receiver or bind a member or local", expected, observed)
+    row["metrics"]["incorrect_exact_edges"] = len(observed) - row["metrics"]["precision"][0]
+    if not complete:
+        row["status"] = "failed"
+    return row
+
+
 def python_imports(view, index):
     prefix = "scip-python python service 1 "
     retry = "service.py", (4, 9), "service/retry()."
@@ -1385,6 +1557,10 @@ def references(rows, files, read):
     path, gold = CALLS["a.rs"]
     changed, second, _, edited = build("b", (".rs",))
     walks(rows, rust, changed, python, web, views["a.go"])
+    try:
+        rows["fyrr/a.py/read"] = python_reads(read, parse)
+    except UnverifiedSource:
+        rows["fyrr/a.py/read"].update(status="failed", metrics=dict(source_verified=False))
     try:
         rows["fyrr/a.ts/read"] = ts_reads(read, parse)
     except UnverifiedSource:
