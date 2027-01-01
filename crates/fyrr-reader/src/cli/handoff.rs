@@ -67,6 +67,15 @@ pub fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// List receipts only through an already opened local project.
+#[cfg(feature = "writer-support")]
+pub fn list(after: Option<&str>, local: impl FnOnce(Value) -> Value) -> ExitCode {
+    if after.is_some_and(|id| !valid_id(id)) {
+        return fail(exit::USAGE, "invalid_input");
+    }
+    Command::show(local(json!({"id":after, "argv":["list"], "body":null})))
+}
+
 impl Command {
     fn request(&self) -> Option<Value> {
         let id = match self {

@@ -309,6 +309,7 @@ for task notes and [delivery](#fyrr-send). The four reader MCP tools stay read-o
 | Command | Effect |
 | --- | --- |
 | `remember [--id ID]` | Save a private note from stdin. |
+| `remember --list [--after ID]` | List up to eight current local receipts without stdin (full build only). |
 | `remember --id ID --inspect` | Read the owner's copy and delivery status without stdin. |
 | `remember --id ID --replace VERSION` | Replace text and reason from stdin, keeping the audience and sources. |
 | `remember --id ID --withdraw VERSION` | Stop further pickup without reading stdin. |
@@ -338,6 +339,19 @@ Every read checks the files in the receiving worktree. A missing,
 unreadable or changed file withholds the entire finding. Restoring the
 same bytes at the same path can make it readable again.
 
+To find a lost ID, run `fyrr remember --list`. Its `findings` array contains
+only your accessible saved receipts in ascending ID order, each with
+`id`, `version` and `status`. Use `fyrr remember --list --after ID` with
+the last returned ID until the array is empty. Each page rechecks the
+current worktree and cited files. When many citations are inaccessible,
+one page can require checking every remaining active finding. A page
+skips notes added during its scan. Restart from the beginning to pick up
+new IDs that sort before your cursor.
+
+Listing works alongside a configured team reader. It exits with code 78
+without contacting a runner if you use the reader-only binary or set
+either `FYRR_HANDOFF` or `FYRR_HANDOFF_KEY`, even to an empty value.
+
 The private SQLite database stores the note, cited paths, content hashes,
 originating worktree, branch or detached state and commit. It belongs to
 your OS account. Keep secrets out of the input. The stored record must
@@ -354,7 +368,8 @@ files or rolling back the whole machine can undo withdrawals.
 
 ### Remote handoff
 
-Setting either variable selects remote use even if the value is empty.
+For commands other than listing, setting either handoff variable selects
+remote use even if the value is empty.
 The runner sets `FYRR_HANDOFF` to its callback URL and supplies `FYRR_HANDOFF_KEY`
 as a per-worker bearer token of visible ASCII characters without spaces. Use HTTPS
 or HTTP on a numeric loopback address. Omit credentials, query and fragment.

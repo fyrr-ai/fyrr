@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use fyrr_core::config::{
     self, Config, Issue, LoadedConfig, PermissionsMode, ProcessEnvironment, Severity,
 };
@@ -144,7 +144,36 @@ enum ConfigCommand {
 }
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    // Keep local-only flags out of the public runner command and its requests.
+    let command = Cli::command().mut_subcommand("remember", |command| {
+        command
+            .arg(
+                clap::arg!(--list "List up to eight current local receipts in ID order (full build only)")
+                    .conflicts_with_all(["id", "inspect", "replace", "withdraw"]),
+            )
+            .arg(clap::arg!(--after <ID> "Resume after the last returned ID").requires("list"))
+    });
+    let mut matches = match command.try_get_matches() {
+        Ok(matches) => matches,
+        Err(error) => return usage_error(&error),
+    };
+    if let Some(args) = matches.subcommand_matches("remember")
+        && args.get_flag("list")
+    {
+        #[cfg(feature = "writer")]
+        if std::env::var_os("FYRR_HANDOFF").is_none()
+            && std::env::var_os("FYRR_HANDOFF_KEY").is_none()
+            && let Some(local) = fyrr_writer::memory::open_local()
+        {
+            return fyrr_reader::cli::handoff::list(
+                args.get_one::<String>("after").map(String::as_str),
+                local,
+            );
+        }
+        eprintln!("{{\"error\":\"configuration_invalid\"}}");
+        return ExitCode::from(exit::CONFIG);
+    }
+    let cli = match Cli::from_arg_matches_mut(&mut matches) {
         Ok(cli) => cli,
         Err(error) => return usage_error(&error),
     };
