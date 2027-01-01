@@ -69,7 +69,13 @@ are explained in [How fyrr works](architecture.md#terms).
 ## `fyrr init`
 
 **Needs v0.3.0.** Run the full binary from the root of a Git worktree or any
-subdirectory. Only Git needs to be on `PATH`. No Python environment is required.
+subdirectory. You need Git 2.36 or newer on `PATH` for
+`git worktree list --porcelain -z`. No Python environment is required.
+
+Use a regular checkout or a linked worktree. Submodules and checkouts made
+with `--separate-git-dir` are unsupported. The worktree and Git common
+directory need UTF-8 paths and a filesystem that reports directory creation
+times. Setup skips siblings with non-UTF-8 paths.
 
 | Command | Effect |
 | --- | --- |
@@ -85,13 +91,16 @@ restore removed directories. For an older setup or a worktree added later,
 run `fyrr init` in that worktree.
 
 Removing a linked worktree leaves the shared directory intact. A separate
-clone gets its own repository state.
+clone at a new path gets its own repository state.
 
 Keep the state directory (by default `~/.local/state`) outside the worktrees.
 Setup refuses your home directory and its parents as worktree roots. If
 another directory replaces the worktree or Git common directory at the same
-path, setup refuses to reuse its state. Restore the original directory or
-choose a different path for the new checkout.
+path, setup refuses to reuse its state. This includes deleting and recreating
+a worktree at the same path. A stale sibling at that path does not block
+setup in another checkout. Moving a repository and running
+`git worktree repair` does not transfer its state. Restore the original
+directory or choose a new path for the new checkout.
 
 This command does not index files, start a service or change client settings.
 For local folder search, see [`fyrr mcp`](#fyrr-mcp).

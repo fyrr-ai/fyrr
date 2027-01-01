@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 pub mod project;
 
-pub(crate) const EXCLUDES: &str = ".git node_modules .venv target .env* *.env .ssh .gnupg \
+const EXCLUDES: &str = ".git node_modules .venv target .env* *.env .ssh .gnupg \
     id_rsa* id_dsa* id_ecdsa* id_ed25519* *.pem *.key *.p12 *.pfx *.ppk *.p8 *.der *.asc";
 
 /// Publish only a complete file. The directory lock serializes setup, not serving.
@@ -32,7 +32,7 @@ fn publish(path: &Path, contents: &str) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Root {
     path: PathBuf,
     dev: u64,
@@ -57,10 +57,6 @@ impl Root {
             && fs::read_dir(self.path.join(".")) // Also require search permission.
                 .and_then(|mut entries| entries.next().transpose())
                 .is_ok()
-    }
-
-    fn id(&self, include: bool) -> String {
-        digest_json(&(&self.path, self.dev, self.ino, include), Json::Compact)
     }
 }
 
@@ -97,7 +93,7 @@ fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, 
     }
     // Bind mounts of different folders can all be named /data. A session with
     // exclusions must never open a publication made with them switched off.
-    let id = root.id(include);
+    let id = digest_json(&(folder, root.dev, root.ino, include), Json::Compact);
     let state = base.join(id.trim_start_matches("sha256:"));
     private_directory(&state)?;
     let directory = File::open(&state)?;

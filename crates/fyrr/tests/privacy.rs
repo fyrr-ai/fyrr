@@ -26,6 +26,7 @@ const SECRET_VARS: [&str; 5] = [
 #[test]
 fn init_binds_private_state_to_the_repository_and_worktree() {
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -175,6 +176,14 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     refused(init(&linked).env("XDG_STATE_HOME", &isolated));
     fs::remove_dir(&repository).unwrap();
     refused(init(&linked).env("XDG_STATE_HOME", &isolated));
+    fs::set_permissions(&linked, fs::Permissions::from_mode(0o000)).unwrap();
+    let missing = init(&repo)
+        .env("XDG_STATE_HOME", &isolated)
+        .output()
+        .unwrap();
+    fs::set_permissions(&linked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(missing.status.code(), Some(78));
+    refused(init(&repo).env("XDG_STATE_HOME", &isolated));
     assert!(!repository.exists() && !primary.exists());
 
     let first = init(&linked).spawn().unwrap();
@@ -193,10 +202,39 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     assert_eq!(fs::read_to_string(shared.join("record")).unwrap(), "kept");
     run_git(&repo, &["clone", "-q", "--local", ".", "../clone"]);
     let clone = home.join("clone");
+    // The other repository can use its own root, but cannot take the
+    // removed linked worktree's binding, even if the inode is recycled.
+    run_git(&clone, &["worktree", "add", "-q", "--detach", "../linked"]);
+    fs::set_permissions(&linked, fs::Permissions::from_mode(0o000)).unwrap();
+    let fresh = init(&clone).output().unwrap();
+    fs::set_permissions(&linked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(fresh.status.success(), "{:?}", common::text(&fresh));
     assert!(init(&clone).output().unwrap().status.success());
+    refused(&mut init(&linked));
+    run_git(&clone, &["worktree", "remove", "../linked"]);
     assert_eq!(fs::read_dir(&repositories).unwrap().count(), 2);
+    // Even an ineligible sibling must stay outside the state directory.
+    let raw = home.join(std::ffi::OsStr::from_bytes(b"other-\xff"));
+    assert!(
+        Command::new(bin.join("git"))
+            .env_clear()
+            .env("HOME", &home)
+            .current_dir(&clone)
+            .args(["worktree", "add", "-q", "--detach"])
+            .arg(&raw)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(init(&clone).output().unwrap().status.success());
+    refused(init(&clone).env("XDG_STATE_HOME", raw.join("state")));
+    assert!(!raw.join("state").exists());
     fs::write(clone.join(".git/HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
     refused(&mut init(&clone));
+    fs::remove_dir_all(&clone).unwrap();
+    run_git(&repo, &["clone", "-q", "--local", ".", "../clone"]);
+    refused(&mut init(&clone));
+    assert_eq!(fs::read_to_string(shared.join("record")).unwrap(), "kept");
     fs::rename(&repo, home.join("original")).unwrap();
     fs::create_dir(&repo).unwrap();
     run_git(&repo, &["init", "-q"]);
