@@ -206,13 +206,40 @@ def _cpp_checks(root, declarations, bases, occurrences):
     _cpp_inheritance(service, child, bases, occurrences)
 
 
+def _check_meter_tokens(root, source, expected):
+    # Clang treats a lone CR as a line break even inside a // comment.
+    require(root and not root.has_error and b"\r" not in source.replace(b"\r\n", b""))
+    pending = [root]
+    tokens = iter(expected.split())
+    end = 0
+    while pending:
+        node = pending.pop()
+        if node.type == "preproc_include":
+            # Only a newline outside a comment ends the directive. Tree-sitter
+            # also accepts one between #include and the header name.
+            previous = node.start_byte
+            for part in node.children:
+                require(b"\n" not in source[previous : part.start_byte])
+                previous = part.end_byte
+            require(b"\n" in source[previous : node.end_byte])
+        if node.child_count and node.type != "string_literal":
+            pending.extend(reversed(node.children))
+            continue
+        require(not source[end : node.start_byte].strip())
+        end = node.end_byte
+        if node.type != "comment":
+            require(node.text == next(tokens, None))
+    require(not source[end:].strip() and next(tokens, None) is None)
+
+
 def _clang(rows, sources, path, declarations, bases):
-    lines = sources[path].splitlines(keepends=True)
     # C17 translates the ??/ trigraph to a backslash before joining lines.
     continuations = (b"\\", b"??/") if path == "meter.c" else (b"\\",)
+    for source in sources.values():
+        require(all(not line.rstrip().endswith(continuations) for line in source.splitlines()))
+    lines = sources[path].splitlines(keepends=True)
     offsets = [0]
     for line in lines:
-        require(not line.rstrip().endswith(continuations))
         offsets.append(offsets[-1] + len(line))
     for row in rows:
         kind, name, usr, lang, cursor, loc, *rest = row.split(" | ")
@@ -240,7 +267,12 @@ def _clang(rows, sources, path, declarations, bases):
             require(lang == expected and "Overrides" not in row)
         if loc.startswith("loc: ./meter.h:"):
             require(path == "meter.c" and event == "[indexDeclaration]" and "isDef: 0" in rest)
-            require(loc == "loc: ./meter.h:1:5" and sources["meter.h"][4:9] == token)
+            source = sources["meter.h"]
+            header = parse(path, source)
+            _check_meter_tokens(header, source, b"int retry ( int x ) ;")
+            decl = header.descendant_for_byte_range(4, 9)
+            require(decl and decl.type == "identifier" and decl.text == token)
+            require(loc == "loc: ./meter.h:1:5" and _clang_position(decl) == "1:5")
             yield "header", 4, token, symbol, False
             continue
         line, column = map(int, loc[5:].split(":"))
@@ -453,6 +485,15 @@ def load_excerpt(path, stamp, sources, build):
         require(source and sha256(source).hexdigest() == hashes.get(name))
     root = parse(path, sources[path])
     require(root and not root.has_error)
+    if path == "meter.c":
+        # The excerpt has no preprocessor history. Accept only this C17 program.
+        _check_meter_tokens(
+            root,
+            sources[path],
+            b'#include "meter.h" int retry ( int x ) { return x + 1 ; } '
+            b"int run ( int x ) { int ( * fn_ptr ) ( int ) = & retry ; "
+            b"return retry ( x ) + fn_ptr ( x ) ; }",
+        )
     tree = syntax(path, root)
     rows = data.decode().splitlines()
     if artifact.endswith(".ops"):
