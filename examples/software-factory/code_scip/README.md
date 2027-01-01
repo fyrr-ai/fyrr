@@ -117,15 +117,19 @@ generator expression sees the class bindings. In
 [bindings.py](fixtures/values/bindings.py), the lambda default in
 `Direct.pick` sees the class import, while its body sees the module
 import. The final `case` captures `retry` and leaves `work` unchanged.
-At the end of a file the parser can mistake a `match` statement for an
-annotated assignment. The graph treats every name in the resulting
-constrained type as a possible write, which can hide valid references.
+The parser can mistake a `match` statement for an annotated assignment
+and read later statements in the case as unconditional. The graph treats
+names in the resulting constrained type as possible writes. From that
+point on, imports cannot prove later values and definitions cannot
+serve as reference targets. This can hide valid references.
 
 In [client.py](fixtures/values/client.py),
 both imports of `work` resolve, but `handler = work` has no exact target.
 The parameter `work` in `pick` still resolves. For `alternate.retry`, the
 receiver must come from a single plain module import and its SCIP symbol
-must own the definition. This can omit valid module aliases, re-exports,
+must own the definition. In `step`, the graph still resolves `direct`
+from before the `match`. It withholds both `anext` and `service.retry`.
+The graph can also omit valid module aliases, re-exports,
 quoted annotations and other cross-file attributes.
 
 Competing writes in one scope can invalidate even a same-file reference.
@@ -134,7 +138,10 @@ rebinds `changed` in the enclosing scope. The lambda body writes its own
 `stable`. Inside a class, the graph withholds imported values and calls
 when Python can mangle the name. In `K`, binding `__w` also makes an
 explicit use of `_K__w` uncertain. The two module-level imports remain
-distinct.
+distinct. In `_K.items`, the first iterable reads the module imports,
+while the element reads the comprehension's private loop variable.
+Type parameters of generic functions, classes and type aliases can
+also shadow an import within the declaration.
 
 If the Python parser reports an error, the graph keeps syntax coverage
 and can still check explicit import clauses. It withholds later imported

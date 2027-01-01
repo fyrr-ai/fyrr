@@ -19,3 +19,7 @@ def update(x=(changed := 1)):  # noqa: F811
 
 keep = lambda: (stable := 2)  # noqa: E731, F841
 saved = __w, _K__w, changed, stable, retry, recovered.retry
+
+
+class _K:
+    items = [_K__w for __w in (stable, _K__w)]  # noqa: RUF012

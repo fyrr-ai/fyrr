@@ -1,3 +1,4 @@
+import client
 import compat
 
 try:
@@ -30,3 +31,7 @@ def retry():
 from alternate import retry  # noqa: E402, F811
 
 saved = retry
+
+
+def callbacks():
+    return client.pick, client.hidden

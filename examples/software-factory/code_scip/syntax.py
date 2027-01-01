@@ -92,6 +92,9 @@ _PY_BINDINGS = """
 (wildcard_import) @wildcard
 (case_clause (case_pattern) @bind)
 (assignment type: (type (constrained_type) @pattern))
+(function_definition type_parameters: (type_parameter (type) @formal))
+(class_definition type_parameters: (type_parameter (type) @formal))
+(type_alias_statement left: (type (generic_type (type_parameter (type) @formal))))
 (type_alias_statement left: (type [(identifier) @bind (generic_type . (identifier) @bind)]))
 (assignment left: (_) @bind)
 (augmented_assignment left: (_) @bind)
@@ -125,6 +128,13 @@ _BINDINGS = {
     ".js": Query(_TS, _JS_BINDINGS),
     ".jsx": Query(_TSX, _JS_BINDINGS),
 }
+_COMPREHENSIONS = {
+    "list_comprehension",
+    "set_comprehension",
+    "dictionary_comprehension",
+    "generator_expression",
+}
+_GENERIC_DECLARATIONS = {"function_definition", "class_definition", "type_alias_statement"}
 
 
 def _body(node, root):
@@ -132,6 +142,7 @@ def _body(node, root):
     # in defaults and annotations write in the enclosing scope.
     walrus = node.parent and node.parent.type == "named_expression"
     child = None
+    type_parameter = False
     while node != root:
         if node.type == "block" and node.parent.type in ("function_definition", "class_definition"):
             return node
@@ -139,6 +150,12 @@ def _body(node, root):
             return node.parent.child_by_field_name("body")
         if node.type == "lambda_parameters" and not walrus:
             return node.parent
+        if node.type in _COMPREHENSIONS and not walrus:
+            return node
+        if node.type == "type_parameter" and not walrus:
+            type_parameter = True
+        if type_parameter and node.type in _GENERIC_DECLARATIONS:
+            return node
         if node.type == "lambda" and child == node.child_by_field_name("body"):
             return node
         child, node = node, node.parent
@@ -156,7 +173,7 @@ def _mangled_name(node, prefixes):
     scope = node.parent
     path = []
     while scope not in prefixes:
-        if scope.type == "block" and scope.parent.type == "class_definition":
+        if scope.type in ("block", "type_parameter") and scope.parent.type == "class_definition":
             name = scope.parent.child_by_field_name("name")
             prefix = name.text.lstrip(b"_") if name and name.text else b""
             prefixes[scope] = b"_" + prefix if prefix else b""
@@ -174,6 +191,12 @@ def _bindings(root, path, tree):
     if suffix not in _BINDINGS:
         return set(), {}, {}, {}
     captures = QueryCursor(_BINDINGS[suffix]).captures(root)
+    # A match can silently parse as an annotated assignment. Subsequent
+    # statements can look top-level even when indented under a case.
+    patterns = captures.get("pattern", [])
+    reliable_end = min((n.start_byte for n in patterns), default=root.end_byte)
+    if patterns:
+        tree._recovered_from = reliable_end
     imports = {}
     named = {}
     escaped = {n.text for n in captures.get("escape", [])}
@@ -215,18 +238,20 @@ def _bindings(root, path, tree):
             sites = bindings.setdefault((module_name, imported.text), [])
             # A conditional import competes with other bindings but may never
             # run, leaving a builtin or an enclosing name in place.
-            if statement.parent == body:
+            if statement.parent == body and statement.start_byte < reliable_end:
                 sites.append((name.byte_range, next_star))
     if suffix == ".py" and root.has_error:
         # A recovered tree can miss writes. Keep explicit import clauses,
         # but neither infer later uses nor vouch for this file's definitions.
-        tree._recovered = True
+        tree._recovered_from = 0
         return None, {}, {}, {}
     pending = captures.get("bind", [])
-    # At EOF the grammar can fold a match pattern and body into an
-    # assignment's constrained type. Treat every name there as a possible
-    # write, even unrelated names. A slice inside an annotation is deeper.
-    patterns = captures.get("pattern", [])
+    # Type parameters bind only the name before a bound or constraint.
+    for formal in captures.get("formal", []):
+        while formal.type in ("type", "constrained_type"):
+            formal = formal.named_child(0)
+        pending.append(formal)
+    # Treat every name in the folded pattern as a possible write.
     while patterns:
         node = patterns.pop()
         if node.type == "identifier":
@@ -294,7 +319,11 @@ def _bindings(root, path, tree):
                     scopes[body] = {}
     if wildcards:
         return None, {}, value_imports, {}
-    plain = {n.text: n.start_byte for n in captures.get("plain", []) if n.text not in rebound}
+    plain = {
+        n.text: n.start_byte
+        for n in captures.get("plain", [])
+        if n.start_byte < reliable_end and n.text not in rebound
+    }
     return rebound, imports, value_imports, plain
 
 
@@ -320,30 +349,30 @@ def _import_values(node, children, imports, active, tree, in_class):
     # instead of climbing back to the module for every identifier.
     while node.start_byte < active[-1][0].start_byte:
         active.pop()
-    if node.type == "lambda":
+    kind = node.type
+    if kind == "lambda":
         # Defaults are evaluated in the enclosing scope.
         active.append((node, node.child_by_field_name("parameters")))
-    elif node.type == "block" and node.parent.type in ("function_definition", "class_definition"):
-        active.append((node, None))
-    elif node.type in (
-        "list_comprehension",
-        "set_comprehension",
-        "dictionary_comprehension",
-        "generator_expression",
+    elif (
+        (kind == "block" and node.parent.type in ("function_definition", "class_definition"))
+        or kind == "type_alias_statement"
+        or (kind in _GENERIC_DECLARATIONS and node.child_by_field_name("type_parameters"))
     ):
+        active.append((node, None))
+    elif kind in _COMPREHENSIONS:
         # Only the first iterable is evaluated in the enclosing scope.
         first = next((c for c in children if c.type == "for_in_clause"), None)
         active.append((node, first and first.child_by_field_name("right")))
-    if node.type in ("dotted_name", "aliased_import"):
+    if kind in ("dotted_name", "aliased_import"):
         return
     for name in children:
         if name.type != "identifier" or name.text not in imports:
             continue
         if in_class and _private_name(name):
             continue
-        if node.type == "attribute" and node.child_by_field_name("attribute") == name:
+        if kind == "attribute" and node.child_by_field_name("attribute") == name:
             continue
-        if node.type == "keyword_argument" and node.child_by_field_name("name") == name:
+        if kind == "keyword_argument" and node.child_by_field_name("name") == name:
             continue
         scopes = imports[name.text]
         nested = False
@@ -354,7 +383,9 @@ def _import_values(node, children, imports, active, tree, in_class):
             if scope not in scopes or (
                 nested and scope.parent and scope.parent.type == "class_definition"
             ):
-                nested = True
+                # Annotation scopes can see an enclosing class.
+                if scope.type not in _GENERIC_DECLARATIONS:
+                    nested = True
                 continue
             clause = _value_clause(scopes[scope], name.byte_range, node, active[0][0])
             if clause is not None:

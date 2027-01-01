@@ -15,3 +15,20 @@ other = alternate.retry
 
 def pick(work):
     return work, direct, indirect
+
+
+match [0]:
+    case ["nowhere"]:
+        print("fallback")
+
+        def hidden():
+            return 41
+
+        import service
+        from service import retry as anext
+
+step = anext, direct
+
+
+def later():
+    return service.retry

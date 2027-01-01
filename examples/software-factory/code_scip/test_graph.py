@@ -352,14 +352,20 @@ def test_python_import_values():
         (("client.py", (254, 259)), alternate),  # alternate.retry
         (("client.py", (289, 293)), site(graph, "client/pick().(work)")),
         (("client.py", (295, 301)), service),
+        # The parser loses the case indentation. The clause still resolves,
+        # but neither anext nor service.retry has an unconditional import.
+        (("client.py", (355, 360)), None),  # print
+        (("client.py", (470, 484)), service),
+        (("client.py", (500, 506)), service),  # earlier direct
         (("compat.py", (29, 34)), service),
         # A generator and a repeated loop body can see the wildcard's binding.
         (("deferred.py", (22, 27)), alternate),
         # Only the named imports survive the competing definitions, module
         # aliases, conditional re-export and quoted annotation.
-        (("proofs.py", (73, 87)), service),
-        (("proofs.py", (112, 127)), service),
-        (("proofs.py", (152, 165)), service),
+        (("proofs.py", (87, 101)), service),
+        (("proofs.py", (126, 141)), service),
+        (("proofs.py", (166, 179)), service),
+        (("proofs.py", (552, 556)), site(graph, "client/pick().")),  # client.hidden stays uncertain
         # The import clause survives a parse error. Neither the loop's
         # bindings nor references to recovered.retry can be confirmed.
         (("recovered.py", (20, 37)), service),
@@ -392,8 +398,24 @@ def test_python_import_values():
         (("writes.py", (391, 396)), alternate),
         # The default writes changed at module scope, the lambda writes a local.
         (("writes.py", (407, 413)), service),
+        # The first iterable sees the imports. The element reads the loop target.
+        (("writes.py", (481, 487)), service),
+        (("writes.py", (489, 494)), alternate),
     }
-    assert all(e.kind == "reference" for e in graph.edges)
+    assert [e for e in graph.edges if e.kind != "reference"] == [
+        Edge(None, (APP, "client.py", (355, 360)), None, "possible_invocation")
+    ]
+
+    # Keep Python 3.12 syntax out of the Python 3.11 fixture sources.
+    generic = b"""from service import retry as _K__w
+class K:
+    type Alias[__w] = _K__w
+    def pick[__w](self): return _K__w
+    def keep[__z](self): return _K__w
+"""
+    tree = load(A, {"generic.py": generic}, parse).syntax["generic.py"]
+    start = generic.rindex(b"_K__w")
+    assert tree and set(tree._import_values) == {(start, start + 5)}
 
 
 def test_matrix():
