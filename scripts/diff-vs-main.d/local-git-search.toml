@@ -23,13 +23,13 @@ want = 0
 name = "search"
 host = "git"
 run = ["search", "cranberry", "--limit", "1", "--json"]
-want = { base = 78, head = 0 }
+want = 0
 
 [[step]]
 name = "repeat"
 host = "git"
 run = ["search", "cranberry", "--limit", "1", "--json"]
-want = { base = 78, head = 0 }
+want = 0
 
 # The same number of bytes.
 [[step]]
@@ -37,74 +37,34 @@ name = "edited"
 host = "git"
 files = { "git/čaj.py" = "# 🫖\ndef sip():\n    return 'cranberry cranberry cranberry'\n" }
 run = ["search", "cranberry", "--limit", "1", "--json"]
-want = { base = 78, head = 0 }
+want = 0
 
 [[step]]
 name = "deleted"
 host = "git"
 files = { "git/cup.py" = false }
 run = ["search", "cranberry", "--limit", "1", "--json"]
-want = { base = 78, head = 0 }
+want = 0
 
-# Main only binds the worktree and refuses a search without a configuration.
-# A write in any search is not declared, so it fails the run. Every total by kind
-# is exact, or has a bound below. Only with that is a line per object allowed.
+# Compare all results and requests, including every write. Lance can encode
+# the same metadata in different orders. The reader can reuse identical
+# index files, so only the first search and the first filter vary.
+# The text and title indexes can share one metadata file.
 [[expect]]
-match = '^(search|repeat|edited|deleted) \| (exit: 78 -> 0|messages: - -> \[\]|messages\[0\]: "error: configuration_invalid" -> -|report: \[\] -> -)$'
-why = "main needs a configuration"
-required = true
-
-[[expect]]
-match = '^init \| report\[1\]: - -> "Commit \{hex\} \(3 files\)\."$'
-why = "init indexes the commit"
-required = true
+match = '^search \| (request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: [78] -> [78]|metadata\.lance: [12] -> [12]|page_lookup\.lance: [4-6] -> [4-6])|requests by kind GET dataset\.lance: 2[5-9] -> 2[5-9])$'
+why = "the first read of the index"
 
 [[expect]]
-match = '^init \| report\[[02-5]\]: '
-why = "the rest of the summary"
+match = '^edited \| (request GET ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: [01] -> [01]|requests by kind GET dataset\.lance: [89] -> [89])$'
+why = "the first read of the filter's index"
+
+# The filter reads 703 bytes, plus 823 if it needs the second lookup.
+# Match both directions. Totals must equal the predicate counters.
+# Backreferences keep the hit, skipped count and all other fields identical.
+[[expect]]
+match = '^edited \| report\[0\]: (.*"s3_bytes":) 703(, "s3_requests":) 1(, "stage_s3_bytes": \{[^{}]*"predicate":) 703([^{}]*\}, "stage_s3_requests": \{[^{}]*"predicate":) 1([^{}]*\}.*) -> \1 1526\2 2\3 1526\4 2\5$'
+why = "the filter reads one extra lookup"
 
 [[expect]]
-match = '^(search|repeat) \| report\[0\]: - -> \{"hits": \[\{[^{}]*"excerpt": \{[^{}]*\}[^{}]*"root_id": "\\u010daj\.py"([^{}]|\{hex\})*\}\], "metadata": \{.*"stale_version": false, "telemetry": .*"unindexed_rows_scanned": 0\}\}\}$'
-why = "the best match of the clean commit, nothing skipped"
-required = true
-
-[[expect]]
-match = '^edited \| report\[0\]: - -> \{"hits": \[\{[^{}]*"excerpt": \{[^{}]*\}[^{}]*"root_id": "cup\.py"([^{}]|\{hex\})*\}\], "metadata": \{.*"stale_version": false, "telemetry": .*"unindexed_rows_scanned": 0\}\}, "skipped_files": 1\}$'
-why = "the edited file leaves its place to the next match"
-required = true
-
-[[expect]]
-match = '^deleted \| report\[0\]: - -> \{"hits": \[\{[^{}]*"excerpt": \{[^{}]*\}[^{}]*"root_id": "many/pot\.py"([^{}]|\{hex\})*\}\], "metadata": \{.*"stale_version": false, "telemetry": .*"unindexed_rows_scanned": 0\}\}, "skipped_files": 2\}$'
-why = "and so does the deleted one"
-required = true
-
-[[expect]]
-match = '^init \| requests by kind (GET (cursors: 0 -> 3|dataset\.lance: 0 -> 91|envelopes: 0 -> 1|head\.json: 0 -> 11|identity: 0 -> 1|policy: 0 -> 2|publications: 0 -> 1|\{unresolved\}: 0 -> 3)|HEAD (dataset\.lance: 0 -> 26|\{unresolved\}: 0 -> 18)|LIST (dataset\.lance: 0 -> 2|envelopes: 0 -> 3|namespaces: 0 -> 1)|PUT (cursors: 0 -> 3|dataset\.lance: 0 -> 59|envelopes: 0 -> 1|head\.json: 0 -> 4|identity: 0 -> 1|policy: 0 -> 1|publications: 0 -> 1))$'
-why = "the first publication"
-required = true
-
-[[expect]]
-match = '^init \| request (GET|HEAD|LIST|PUT) '
-why = "its objects, counted above"
-
-[[expect]]
-match = '^(search|repeat|edited|deleted) \| requests by kind (GET (cursors: 0 -> 2|head\.json: 0 -> 8|identity: 0 -> 2|policy: 0 -> 1|publications: 0 -> 3)|HEAD (dataset\.lance|\{unresolved\}): 0 -> 1)$'
-why = "the checks of every search"
-required = true
-
-[[expect]]
-match = '^(repeat|deleted) \| requests by kind GET dataset\.lance: 0 -> 7$'
-why = "a warm search"
-required = true
-
-# The reader fetches small lookup files with equal bytes once. Lance writes
-# their metadata in any order, so two files that could be equal can differ:
-# three such pairs in the first search, and one in the first with a filter.
-[[expect]]
-match = '^(search \| requests by kind GET dataset\.lance: 0 -> 2[6-9]|edited \| requests by kind GET dataset\.lance: 0 -> [89])$'
-why = "the first read of the index, and of the filter's"
-required = true
-
-[[expect]]
-match = '^(search|repeat|edited|deleted) \| request (GET|HEAD) '
-why = "their objects, counted above"
+match = '^edited \| report\[0\]: (.*"s3_bytes":) 1526(, "s3_requests":) 2(, "stage_s3_bytes": \{[^{}]*"predicate":) 1526([^{}]*\}, "stage_s3_requests": \{[^{}]*"predicate":) 2([^{}]*\}.*) -> \1 703\2 1\3 703\4 1\5$'
+why = "the filter reads one fewer lookup"
