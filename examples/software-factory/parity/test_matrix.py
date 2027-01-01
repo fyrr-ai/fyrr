@@ -413,6 +413,33 @@ def test_release_controls(rows, monkeypatch, tmp_path):
         key = f"fyrr/shared/{task}"
         assert changed[key]["metrics"][metric] is False, (path, stage)
         assert matrix.release(clean | {key: changed[key]}) == "blocked"
+        if path == "src/lib.rs" and stage == ("a", "matched"):
+            assert changed["fyrr/a.rs/call"] == rows["fyrr/a.rs/call"]
+            resolved = changed["fyrr/a.rs/resolved"]
+            assert resolved["metrics"]["coverage"] is None
+            assert matrix.release(clean | {"fyrr/a.rs/resolved": resolved}) == "blocked"
+
+    def damage_seeds(view, indexes, heads, allowed, **kwargs):
+        def visible(p, path):
+            return allowed(p, path) and (p, path) != (matrix.PROJECT, hidden)
+
+        view_init(view, indexes, heads, visible, **kwargs)
+        site = matrix.PROJECT, "alternate.py", (4, 9)
+        if not hidden and site in view.definitions:
+            view.definitions[*site[:2], (5, 10)] = view.definitions.pop(site)
+
+    monkeypatch.setattr(matrix.graph.View, "__init__", damage_seeds)
+    for hidden in ("caller.ts", "service.py", None):
+        changed = matrix.task_rows()
+        matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+        for direction in ("callers", "callees"):
+            key = f"fyrr/shared/{direction}"
+            expected = rows[key]["metrics"] | {"exact": False}
+            expected.pop(hidden, None)
+            if hidden == "service.py" and direction == "callers":
+                expected["rebound.py"] = False
+            assert changed[key]["metrics"] == expected
+            assert matrix.release(clean | {key: changed[key]}) == "blocked"
 
     def damage_cpp(view, indexes, heads, allowed, **kwargs):
         file = matrix.PROJECT, "orders.cpp"
