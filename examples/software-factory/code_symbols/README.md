@@ -94,3 +94,36 @@ across records and compare the entire file with its pinned blob. The replay
 checks two identities, an edit, a move and a clean rebuild. A test-only
 dialect registers a query for Rust constants in the worker's private grammar
 registry while the same reader keeps serving.
+
+## Locate a top-level TypeScript arrow in a file you just read
+
+In the connector development environment, use the same trusted GitHub
+`Repository` and immutable `FileRef` you already have for this path.
+Keep the language policy from that entry, including any override.
+Pass the decoded `fyrr context read` replies in order from one authorized
+traversal for this caller, either `uri` or the optional
+[`file_uri` mode](../../../docs/cli.md#read-one-file-in-parts).
+Use only replies you already have. Do not fetch missing pages or derive
+the pin from the text.
+
+With this directory on the Python import path, set `name` to the exact
+identifier (for example `"Tea"`) and `replies` to the list of JSON responses.
+
+```python
+from const_arrow import find_arrow
+
+hit = find_arrow(repo, ref, replies, name)
+if hit:
+    print(f'{hit["uri"]}#L{hit["start_line"]}-L{hit["end_line"]}')
+```
+
+The [local matcher](const_arrow.py) checks the source URI, page completion
+and Git blob ID before parsing. It returns a syntax location for a direct
+top-level `const` arrow, optionally exported. The UTF-8 byte range starts
+at the name and ends after the body. Lines are one-based and inclusive.
+A missing result means no safe answer. Other uses of the same identifier
+apart from direct calls can suppress a match, as can escapes or parse limits.
+The helper checks at most 64 pages of 8192 bytes each, including the final
+newline. Only the CLI authenticates cursors and rechecks access on each read.
+This does not resolve references, discover files or check later revocations.
+Keep the result within the authorized read.

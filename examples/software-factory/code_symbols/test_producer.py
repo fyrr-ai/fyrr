@@ -9,11 +9,13 @@ from dataclasses import replace
 from itertools import groupby
 from pathlib import Path
 
+from const_arrow import completed_source, find_arrow
 from labelled_sources import LONG, NAMES, File, corpus, symbol
 from lookup import blob_sha, encode, location
 from test_lookup import ROOT, configure, ev
 
 from fyrr_connectors.github import code_extract
+from fyrr_connectors.github.feeds import Repository
 from fyrr_connectors.github.tree import FileRef
 
 fake = runpy.run_path(str(ROOT / "connectors/tests/github/fake_github.py"))
@@ -69,7 +71,7 @@ CASES = [
         "tsx",
         "nested.tsx",
         "tsxprobe",
-        '// function ghost() {}\nconst msg = "function ghost() {}";',
+        '// const ghost=()=>0\nconst Tea=()=> <b a="ghost=()=>0"/>;',
         "class Žluť",
         "class",
         "tsxprobe() { return <b>茶</b> }",
@@ -647,7 +649,7 @@ def read(context, binary, *, doc=None, **request):
             if doc is not None:
                 assert all(p["text"] and p["uri"] == doc["source_uri"] for p in parts)
                 check_records(doc, parts)
-            return b"".join(p["text"].encode() for p in parts), first_cursor
+            return b"".join(p["text"].encode() for p in parts), first_cursor, parts
         first_cursor = first_cursor or item["next_cursor"]
         request = {"cursor": item["next_cursor"]}
     raise AssertionError("too many pages")
@@ -668,12 +670,14 @@ def check_file_pages(context, binary, doc, data):
     assert doc["connector_map"]["blob_sha"] == blob_sha(data)
     assert context(binary, file_uri=uri) == [{"status": "unavailable"}]
     request = {"file_uri": uri}
+    replies = []
     parts = []
     first = None
     for page in range(64):
         [item] = context(binary, "BEN", **request)
         assert item["status"] == "ok" and item["uri"] == uri
         assert item["parts"] and all(p["text"] and "uri" not in p for p in item["parts"])
+        replies.append({"items": [item]})
         parts.extend(item["parts"])
         if not item["truncated"]:
             assert "next_cursor" not in item
@@ -687,15 +691,24 @@ def check_file_pages(context, binary, doc, data):
     merged = check_records(doc, parts)
     assert first and len(merged) > 64 and len(parts) > len(merged)
     assert b"".join(text for _, text in merged) == data
+    assert completed_source(uri, replies) == data
     return first
 
 
-def check_cli(context, docs, files, binaries):
+def check_cli(context, docs, files, binaries, repo, tsx):
     # A URI crosses section boundaries. A citation stops at the end of one record.
     for path, doc in docs.items():
         for binary in binaries:
-            data, _ = read(context, binary, doc=doc)
+            data, _, parts = read(context, binary, doc=doc)
             assert data == files[path][1].data, path
+            if path == tsx.path:
+                replies = [{"items": [part]} for part in parts]
+                assert find_arrow(repo, tsx, replies, "ghost") is None
+                assert find_arrow(repo, replace(tsx, blob="0" * 40), replies, "Tea") is None
+                hit = find_arrow(repo, tsx, replies, "Tea")
+                assert hit["signature"] == "Tea=()=>"
+                assert (hit["start_line"], hit["end_line"]) == (2, 2)
+                assert data[hit["start_byte"] : hit["end_byte"]] == b'Tea=()=> <b a="ghost=()=>0"/>'
 
     refs = {}
     queries = {
@@ -723,13 +736,42 @@ def check_cli(context, docs, files, binaries):
             if term in NAMES and name != "comments.py":
                 assert record["text"] == f"def {term}(): pass\n"
             for binary in binaries:
-                body, cursor = read(context, binary, evidence_ref=ref)
+                body, cursor, _ = read(context, binary, evidence_ref=ref)
                 assert body == record["text"].encode()
                 assert context(binary, "BEN", evidence_ref=ref) == [{"status": "unavailable"}]
                 if name == "nested.rs":
                     assert cursor
                 refs[name] = ref, cursor
     return refs
+
+
+def test_broken_pages():
+    part = dict(record_id="one", revision="v1", text='茶"')
+    page = dict(uri="source", status="ok", committed_at="now", truncated=False)
+    first = {"items": [dict(page, parts=[part], truncated=True, next_cursor="next")]}
+
+    def last(**fields):
+        return {"items": [dict(page, **fields)]}
+
+    other = dict(part, record_id="two")
+    for tail in (
+        last(**part),
+        last(parts=[part], next_cursor="extra"),
+        last(parts=[dict(part, uri="other")]),
+        last(parts=[dict(part, record_id=1)]),
+        last(parts=[dict(part, text="")]),
+        last(parts=[dict(part, revision="v2")]),
+        last(parts=[other, part]),
+        last(parts=[part], status="stale_cursor"),
+    ):
+        assert completed_source("source", [first, tail]) is None
+    assert completed_source("source", [first]) is None
+    # The compact JSON wrapper, escaped quote, UTF-8 bytes and LF all count.
+    final = last(parts=[part])
+    part["text"] += "a" * (8191 - len(encode(final)))
+    assert completed_source("source", [final]) == part["text"].encode()
+    part["text"] += "a"
+    assert completed_source("source", [final]) is None
 
 
 def test_producer(tmp_path):
@@ -767,7 +809,18 @@ def test_producer(tmp_path):
                 ]
                 [item] = context(binary, "BEN", evidence_ref=hit["evidence_ref"])
                 assert item["text"] == f"def {NAMES[0]}(): pass\n"
-            refs = check_cli(context, docs, files, binaries)
+            repo = Repository(1, world.repos[1]["full_name"], "private", 30, "Organization", False)
+            tsx_path = "nested.tsx"
+            tsx = FileRef(
+                repo.id,
+                "main",
+                tsx_path,
+                world.commits[revision][tsx_path],
+                revision,
+                len(files[tsx_path][1].data),
+                "",
+            )
+            refs = check_cli(context, docs, files, binaries, repo, tsx)
             [page] = context(binaries[0], file_uri=docs["nested.rs"]["source_uri"])
 
             lang, file = files["inner.py"]
