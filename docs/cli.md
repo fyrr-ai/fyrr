@@ -391,8 +391,9 @@ originating worktree, branch or detached state and commit. It belongs to
 your OS account. Keep secrets out of the input. The stored record must
 fit in 16 KiB. It expires 24 hours after creation, including across edits
 and retries. Expiry is enforced on access, which retires the record for
-good even if the clock later moves back. Withdrawal clears the record and
-keeps its ID retired.
+good even if the clock later moves back. A command that is interrupted or
+reports `unavailable` may not have retired it yet. Withdrawal clears the
+record and keeps its ID retired.
 
 To restore a local backup, stop all clients and replace only
 `memory.sqlite` in the same private repository directory. Leave the live

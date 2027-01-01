@@ -200,29 +200,76 @@ fn run(
 ) -> rusqlite::Result<Value> {
     let mut db = open(path, guard)?;
     let actor = digest_json(&(&project.shared, actor), Json::Compact);
+    answer(&mut db, &action, |db| match current_project(project) {
+        Some(project) => decide(db, &project, &actor, id, &action),
+        None => Ok(withheld()),
+    })
+}
+
+/// Why a decision ended without a reply.
+#[derive(Debug)]
+enum Stop {
+    /// An edit raced the proof. Reauthorize the new version from scratch.
+    Changed,
+    /// These IDs passed their deadlines and are not retired yet.
+    Expired(Vec<(String, i64)>),
+    Db(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for Stop {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Db(e)
+    }
+}
+
+impl Stop {
+    /// Only a busy database leaves the retirement to the next attempt.
+    fn retiring(e: rusqlite::Error, rows: Vec<(String, i64)>) -> Self {
+        if busy(&e) {
+            Self::Expired(rows)
+        } else {
+            Self::Db(e)
+        }
+    }
+}
+
+fn busy(e: &rusqlite::Error) -> bool {
+    e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+}
+
+fn answer(
+    db: &mut Connection,
+    action: &Action,
+    mut attempt: impl FnMut(&mut Connection) -> Result<Value, Stop>,
+) -> rusqlite::Result<Value> {
     // Never let SQLite wait with a successful permission check in hand.
     // On contention discard the entire decision, including the Git binding.
     db.busy_timeout(Duration::ZERO)?;
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut expired = Vec::new();
     loop {
-        let Some(current) = current_project(project) else {
-            return Ok(withheld());
+        // Keep to what the clock said, even if it has moved back since.
+        let reply = match retire(db, &expired) {
+            Err(e) => Err(Stop::Db(e)),
+            Ok(()) if expired.is_empty() || matches!(action, Action::List) => {
+                expired.clear();
+                attempt(db)
+            }
+            Ok(()) => Ok(withheld()),
         };
-        match decide(&mut db, &current, &actor, id, &action) {
-            Ok(Some(reply)) => return Ok(reply),
-            Ok(None) if Instant::now() < deadline => continue,
-            Ok(None) => return Ok(withheld()),
-            Err(e)
-                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
-                    && Instant::now() < deadline =>
-            {
+        match reply {
+            Ok(reply) => return Ok(reply),
+            Err(Stop::Expired(rows)) => expired = rows,
+            Err(Stop::Changed) if Instant::now() < deadline => {}
+            Err(Stop::Changed) => return Ok(withheld()),
+            Err(Stop::Db(e)) if busy(&e) && Instant::now() < deadline => {
                 // Wait without a proof, then start over outside the lock.
                 db.busy_timeout(deadline.saturating_duration_since(Instant::now()))?;
                 db.transaction_with_behavior(TransactionBehavior::Immediate)?
                     .rollback()?;
                 db.busy_timeout(Duration::ZERO)?;
             }
-            Err(e) => return Err(e),
+            Err(Stop::Db(e)) => return Err(e),
         }
     }
 }
@@ -281,9 +328,9 @@ fn decide(
     actor: &str,
     id: &str,
     action: &Action,
-) -> rusqlite::Result<Option<Value>> {
+) -> Result<Value, Stop> {
     if matches!(action, Action::List) {
-        return list(db, project, actor, id).map(Some);
+        return list(db, project, actor, id);
     }
     // All statements are finished before touching a citation. Owners can
     // withdraw without reading any citation or even loading the payload.
@@ -293,16 +340,20 @@ fn decide(
     } else if db.table_exists(Some("guard"), "heads")? {
         head(db, id)?
     } else if db.table_exists(Some("main"), "findings")? {
-        return Ok(Some(withheld()));
+        return Ok(withheld());
     } else {
         None
     };
+    if let Some((owner, _, expires, Some(_))) = &observed
+        && owner == actor
+        && now().timestamp() >= *expires
+    {
+        return Err(Stop::Expired(vec![(id.to_owned(), *expires)]));
+    }
     let hashes = match (&observed, action) {
         (None, Action::Remember(note)) => evidence::revisions(&project.root, &note.evidence_refs),
-        (Some((owner, _, expires, Some(checksum))), _)
-            if owner == actor
-                && now().timestamp() < *expires
-                && db.table_exists(Some("main"), "findings")? =>
+        (Some((owner, _, _, Some(checksum))), _)
+            if owner == actor && db.table_exists(Some("main"), "findings")? =>
         {
             checked_hashes(db, project, id, checksum)?
         }
@@ -312,7 +363,7 @@ fn decide(
     // The guard owns the version, lifetime and retirement state. A restored
     // database can supply only the bytes of the exact current version.
     if !tx.table_exists(Some("guard"), "heads")? && tx.table_exists(Some("main"), "findings")? {
-        return Ok(Some(withheld()));
+        return Ok(withheld());
     }
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS main.findings (id TEXT PRIMARY KEY, record TEXT NOT NULL) STRICT;
@@ -323,15 +374,16 @@ fn decide(
     )?;
     let stored = head(&tx, id)?;
     if !withdraw && stored != observed {
-        // An edit raced the proof. Reauthorize the new version from scratch.
-        return Ok(None);
+        return Err(Stop::Changed);
     }
-    apply(tx, project, actor, id, action, stored, hashes).map(Some)
+    apply(tx, project, actor, id, action, stored, hashes)
 }
 
 fn expire(tx: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
     // Keep the ID retired even if the wall clock subsequently moves back.
-    tx.execute("DELETE FROM main.findings WHERE id=?", [id])?;
+    if tx.table_exists(Some("main"), "findings")? {
+        tx.execute("DELETE FROM main.findings WHERE id=?", [id])?;
+    }
     tx.execute(
         "UPDATE guard.heads SET checksum=NULL, expires=0 WHERE id=?",
         [id],
@@ -347,7 +399,7 @@ fn apply(
     action: &Action,
     stored: Option<Head>,
     hashes: Option<Vec<String>>,
-) -> rusqlite::Result<Value> {
+) -> Result<Value, Stop> {
     let Some(revision) = &project.revision else {
         return Ok(withheld());
     };
@@ -378,10 +430,15 @@ fn apply(
             _ => withheld(),
         });
     };
+    // Use the lock in hand.
+    let retired = |tx: rusqlite::Transaction<'_>| {
+        expire(&tx, id)
+            .and_then(|()| tx.commit())
+            .map(|()| withheld())
+            .map_err(|e| Stop::retiring(e, vec![(id.to_owned(), expires)]))
+    };
     if now().timestamp() >= expires {
-        expire(&tx, id)?;
-        tx.commit()?;
-        return Ok(withheld());
+        return retired(tx);
     }
     let stale = || json!({"error":"stale_edit"});
     // An owner can stop pickup after losing access to a citation.
@@ -398,7 +455,10 @@ fn apply(
         return Ok(withheld());
     };
     let note = &mut record.note;
-    if hashes.as_ref() != Some(&record.hashes) || now().timestamp() >= expires {
+    if now().timestamp() >= expires {
+        return retired(tx);
+    }
+    if hashes.as_ref() != Some(&record.hashes) {
         return Ok(withheld());
     }
     match action {
@@ -449,12 +509,7 @@ fn candidates(
     .collect()
 }
 
-fn list(
-    db: &mut Connection,
-    project: &Project,
-    actor: &str,
-    after: &str,
-) -> rusqlite::Result<Value> {
+fn list(db: &Connection, project: &Project, actor: &str, after: &str) -> Result<Value, Stop> {
     match (
         db.table_exists(Some("guard"), "heads")?,
         db.table_exists(Some("main"), "findings")?,
@@ -473,7 +528,8 @@ fn list(
         let exhausted = batch.is_empty();
         let start = now().timestamp();
         let expired = batch.iter().filter(|(_, expires)| *expires <= start);
-        retire(db, expired.map(|(id, expires)| (id.as_str(), *expires)))?;
+        let expired: Vec<_> = expired.cloned().collect();
+        retire(db, &expired).map_err(|e| Stop::retiring(e, expired))?;
         for (id, _) in batch {
             cursor = id;
             if valid_id(&cursor) && qualify(db, project, actor, &cursor)?.is_some() {
@@ -509,7 +565,7 @@ fn qualify(
     project: &Project,
     actor: &str,
     id: &str,
-) -> rusqlite::Result<Option<Head>> {
+) -> Result<Option<Head>, Stop> {
     let Some(observed) = head(db, id)? else {
         return Ok(None);
     };
@@ -520,7 +576,8 @@ fn qualify(
         return Ok(None);
     }
     if now().timestamp() >= *expires {
-        retire(db, [(id, *expires)])?;
+        let expired = vec![(id.to_owned(), *expires)];
+        retire(db, &expired).map_err(|e| Stop::retiring(e, expired))?;
         return Ok(None);
     }
     Ok(checked_hashes(db, project, id, checksum)?.map(|_| observed))
@@ -528,13 +585,13 @@ fn qualify(
 
 /// Persist observed expiries in one write, outside any page or file check.
 /// Edits keep the deadline, so a racing correction is retired as well.
-fn retire<'a>(
-    db: &Connection,
-    rows: impl IntoIterator<Item = (&'a str, i64)>,
-) -> rusqlite::Result<()> {
+fn retire(db: &Connection, rows: &[(String, i64)]) -> rusqlite::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
     let tx = db.unchecked_transaction()?;
     for (id, expires) in rows {
-        if head(&tx, id)?.is_some_and(|(_, _, at, checksum)| at == expires && checksum.is_some()) {
+        if head(&tx, id)?.is_some_and(|(_, _, at, checksum)| at == *expires && checksum.is_some()) {
             expire(&tx, id)?;
         }
     }
@@ -542,12 +599,12 @@ fn retire<'a>(
 }
 
 fn finish_page(
-    db: &mut Connection,
+    db: &Connection,
     actor: &str,
     mut rows: Vec<(String, Head)>,
-) -> rusqlite::Result<Vec<Value>> {
+) -> Result<Vec<Value>, Stop> {
     loop {
-        let tx = db.transaction()?;
+        let tx = db.unchecked_transaction()?;
         let mut current = Vec::new();
         for (id, observed) in rows {
             if let (owner, _, _, Some(checksum)) = &observed
@@ -558,16 +615,15 @@ fn finish_page(
                 current.push((id, observed));
             }
         }
-        tx.commit()?;
+        drop(tx);
         let end = now().timestamp();
         let (live, expired): (Vec<_>, Vec<_>) =
             current.into_iter().partition(|(_, head)| head.2 > end);
         if expired.is_empty() {
             return Ok(live.iter().map(|(id, head)| saved(id, head.1)).collect());
         }
-        for (id, head) in expired {
-            retire(db, [(id.as_str(), head.2)])?;
-        }
+        let expired: Vec<_> = expired.into_iter().map(|(id, head)| (id, head.2)).collect();
+        retire(db, &expired).map_err(|e| Stop::retiring(e, expired))?;
         // Retiring took time. Fence the remaining receipts once more.
         rows = live;
     }
@@ -584,7 +640,7 @@ fn save(
     version: i64,
     expires: i64,
     record: Record,
-) -> rusqlite::Result<Value> {
+) -> Result<Value, Stop> {
     let record = json!(record).to_string();
     if record.len() > 16 * 1024 {
         return Ok(json!({"error":"invalid_request"}));
@@ -600,7 +656,7 @@ fn save(
     )?;
     tx.commit()?;
     if now().timestamp() >= expires {
-        return Ok(withheld());
+        return Err(Stop::Expired(vec![(id.to_owned(), expires)]));
     }
     Ok(saved(id, version))
 }
@@ -633,9 +689,10 @@ fn private_scope_and_expiry_survive_reopening() {
     let run = |actor, action| {
         let mut db = open(&path, &guard).unwrap();
         let actor = digest_json(&(&project.shared, actor), Json::Compact);
-        decide(&mut db, &project, &actor, &id, &action)
-            .unwrap()
-            .unwrap()
+        answer(&mut db, &action, |db| {
+            decide(db, &project, &actor, &id, &action)
+        })
+        .unwrap()
     };
     let save = || {
         Action::Remember(Finding {
@@ -673,7 +730,7 @@ fn private_scope_and_expiry_survive_reopening() {
         let id = crate::random_hex_16().unwrap();
         assert_eq!(
             decide(&mut db, &project, &owner, &id, &save()).unwrap(),
-            Some(saved(&id, 1))
+            saved(&id, 1)
         );
         assert!(qualify(&db, &project, &other, &id).unwrap().is_none());
         let row = qualify(&db, &project, &owner, &id).unwrap().unwrap();
@@ -683,9 +740,7 @@ fn private_scope_and_expiry_survive_reopening() {
             })
             .unwrap();
         // Even a restored payload cannot undo an edit between proof and output.
-        decide(&mut db, &project, &owner, &id, &action)
-            .unwrap()
-            .unwrap();
+        decide(&mut db, &project, &owner, &id, &action).unwrap();
         db.execute(
             "INSERT OR REPLACE INTO main.findings VALUES (?,?)",
             params![id, payload],
@@ -693,30 +748,26 @@ fn private_scope_and_expiry_survive_reopening() {
         .unwrap();
         let expires = row.2;
         assert_eq!(
-            finish_page(&mut db, &owner, vec![(id.clone(), row)]).unwrap(),
+            finish_page(&db, &owner, vec![(id.clone(), row)]).unwrap(),
             empty
         );
         // An edit keeps the deadline. A withdrawal is already final.
-        retire(&db, [(id.as_str(), expires)]).unwrap();
+        retire(&db, &[(id.clone(), expires)]).unwrap();
         let retired = head(&db, &id).unwrap().unwrap().2 == 0;
         assert_eq!(retired, matches!(action, Action::Replace(..)));
     }
     let id = crate::random_hex_16().unwrap();
-    decide(&mut db, &project, &owner, &id, &save())
-        .unwrap()
-        .unwrap();
+    decide(&mut db, &project, &owner, &id, &save()).unwrap();
     clock.advance(chrono::Duration::seconds(5));
     let newer = crate::random_hex_16().unwrap();
-    decide(&mut db, &project, &owner, &newer, &save())
-        .unwrap()
-        .unwrap();
+    decide(&mut db, &project, &owner, &newer, &save()).unwrap();
     let rows = [&id, &newer].map(|id| {
         let row = qualify(&db, &project, &owner, id).unwrap().unwrap();
         (id.clone(), row)
     });
     clock.advance(chrono::Duration::seconds(LIFETIME - 5));
     assert_eq!(
-        finish_page(&mut db, &owner, rows.into()).unwrap(),
+        finish_page(&db, &owner, rows.into()).unwrap(),
         [saved(&newer, 1)]
     );
     clock.advance(chrono::Duration::seconds(-10));
@@ -727,10 +778,96 @@ fn private_scope_and_expiry_survive_reopening() {
     let late = "0".repeat(32);
     assert_eq!(
         decide(&mut db, &project, &owner, &late, &save()).unwrap(),
-        Some(saved(&late, 1))
+        saved(&late, 1)
     );
     for (upper, found) in [(upper, false), (bounds(&db).unwrap(), true)] {
         let batch = candidates(&db, &owner, "", &upper).unwrap();
         assert_eq!(batch.iter().any(|(id, _)| *id == late), found);
     }
+
+    // The deadline passes at a different reading of the clock each time, or
+    // only the first reading sees it pass. The ID must stay retired.
+    let ask = |db: &mut Connection, id: &str, action: &Action| {
+        answer(db, action, |db| decide(db, &project, &owner, id, action))
+    };
+    let edit = Edit {
+        text: "corrected".into(),
+        reason: "test".into(),
+    };
+    for action in [Action::Recall, Action::Replace(1, edit)] {
+        for (left, tick) in [(0, -1), (0, 1), (1, 1), (2, 1), (3, 1), (4, 1)] {
+            let id = crate::random_hex_16().unwrap();
+            let start = clock.now();
+            ask(&mut db, &id, &save()).unwrap();
+            clock.advance(chrono::Duration::seconds(LIFETIME - left));
+            clock.tick(chrono::Duration::seconds(tick));
+            let reply = ask(&mut db, &id, &action).unwrap();
+            clock.tick(chrono::Duration::zero());
+            let passed = tick < 0 || (clock.now() - start).num_seconds() > LIFETIME;
+            clock.set(start);
+            assert_eq!(reply == withheld(), passed, "{left} {tick}");
+            let after = ask(&mut db, &id, &Action::Recall).unwrap();
+            assert_eq!(after == withheld(), passed, "{left} {tick}");
+        }
+    }
+
+    // A write still open on this connection makes COMMIT report a busy
+    // database. The next attempt retires exactly what this one saw expire.
+    db.execute_batch("CREATE TEMP TABLE open_write (n)")
+        .unwrap();
+    for (case, count) in [("list", 2), ("page", 2), ("proof", 1), ("apply", 1)] {
+        let ids = [(); 2].map(|()| crate::random_hex_16().unwrap());
+        for id in &ids {
+            ask(&mut db, id, &save()).unwrap();
+        }
+        let observed = |db: &Connection, id: &String| head(db, id).unwrap().unwrap();
+        let mut attempts = 0;
+        answer(&mut db, &Action::List, |db| {
+            attempts += 1;
+            if attempts > 1 {
+                return Ok(Value::Null);
+            }
+            let rows = ids.clone().map(|id| (id.clone(), observed(db, &id)));
+            clock.advance(chrono::Duration::seconds(LIFETIME));
+            let mut write = db.prepare("INSERT INTO open_write VALUES (1),(2) RETURNING n")?;
+            let mut write = write.query([])?;
+            write.next()?;
+            let id = &ids[0];
+            let stop = match case {
+                "list" => list(db, &project, &owner, "").err(),
+                "page" => finish_page(db, &owner, rows.into()).err(),
+                "proof" => qualify(db, &project, &owner, id).err(),
+                _ => {
+                    let tx = db.unchecked_transaction()?;
+                    let stored = Some(observed(db, id));
+                    apply(tx, &project, &owner, id, &Action::Withdraw(1), stored, None).err()
+                }
+            };
+            clock.advance(chrono::Duration::seconds(-LIFETIME));
+            Err(stop.unwrap())
+        })
+        .unwrap();
+        let retired = ids.iter().filter(|id| observed(&db, id).2 == 0).count();
+        assert_eq!((attempts, retired), (2, count), "{case}");
+    }
+    // Any other failure is reported at once. This trigger would let a second
+    // write through.
+    let id = crate::random_hex_16().unwrap();
+    ask(&mut db, &id, &save()).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TEMP TRIGGER failure BEFORE UPDATE ON guard.heads
+         WHEN total_changes()={} BEGIN SELECT RAISE(ABORT,'failure'); END",
+        db.total_changes() + 1
+    ))
+    .unwrap();
+    clock.advance(chrono::Duration::seconds(LIFETIME));
+    assert!(ask(&mut db, &id, &Action::Withdraw(1)).is_err());
+    assert!(head(&db, &id).unwrap().unwrap().3.is_some());
+    // An empty database in place of the payload does not block retirement.
+    let id = crate::random_hex_16().unwrap();
+    ask(&mut db, &id, &save()).unwrap();
+    db.execute_batch("DROP TABLE main.findings").unwrap();
+    clock.advance(chrono::Duration::seconds(LIFETIME));
+    assert_eq!(ask(&mut db, &id, &Action::Recall).unwrap(), withheld());
+    assert_eq!(head(&db, &id).unwrap().unwrap().2, 0);
 }
