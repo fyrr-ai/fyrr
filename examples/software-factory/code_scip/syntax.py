@@ -125,11 +125,10 @@ _BINDINGS = {
 def _bindings(root, path):
     suffix = path.suffix
     if suffix not in _BINDINGS:
-        return set(), {}
+        return set(), {}, {}
     captures = QueryCursor(_BINDINGS[suffix]).captures(root)
-    if "wildcard" in captures:
-        return None, {}
     imports = {}
+    clauses = {}
     for statement in captures.get("from", []):
         module = statement.child_by_field_name("module_name")
         if not module:
@@ -148,8 +147,13 @@ def _bindings(root, path):
             ]
             origin = "/".join((*parents, *names)) if parents else ""
         for name in statement.children_by_field_name("name"):
+            # SCIP spans the whole "name as alias". A later binding of the
+            # same local name must not change this clause's source module.
+            clauses[name.byte_range] = origin
             local = name.child_by_field_name("alias") or name
             imports[local.text] = origin
+    if "wildcard" in captures:
+        return None, {}, clauses
     pending = captures.get("bind", [])
     counts: Counter[bytes] = Counter()
     while pending:
@@ -170,7 +174,7 @@ def _bindings(root, path):
             "subscript_expression",
         ):
             pending.extend(node.named_children)
-    return {name for name, count in counts.items() if count > 1}, imports
+    return {name for name, count in counts.items() if count > 1}, imports, clauses
 
 
 def parse(path, data):
@@ -272,7 +276,7 @@ def syntax(path, root):
     suffix = path.suffix
     grammar = GRAMMARS[suffix]
     tags = QueryCursor(_TAGS[grammar]).captures(root) if grammar in _TAGS else {}
-    rebound, imports = _bindings(root, path)
+    rebound, imports, clauses = _bindings(root, path)
     stable = not root.has_error and rebound is not None
     imported_calls = {}
     tagged_definitions = {
@@ -336,7 +340,7 @@ def syntax(path, root):
             if node.byte_range in expressions:
                 tagged.add(target.byte_range)
     # C, C++ and the pinned TypeScript wheels have no call query.
-    return Syntax(
+    result = Syntax(
         definitions,
         calls,
         tagged_definitions,
@@ -344,3 +348,5 @@ def syntax(path, root):
         functions,
         imported_calls,
     )
+    result._import_clauses = clauses
+    return result

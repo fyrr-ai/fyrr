@@ -27,6 +27,7 @@ class Syntax:
     functions: set[Span] = field(default_factory=set)  # stable function name tokens
     # Callee token -> absolute import token or relative module path.
     imported_calls: dict[Span, Span | str] = field(default_factory=dict)
+    _import_clauses: dict[Span, Span | str] = field(default_factory=dict, init=False)
 
 
 @dataclass
@@ -178,7 +179,11 @@ class View:
         for (project, path), (tree, occurrences) in visible.items():
             source = self.coverage[project, path]
             calls = tree.calls.copy()
-            by_span = {o.span: o.symbol for o in occurrences} if tree.imported_calls else {}
+            by_span = (
+                {o.span: o.symbol for o in occurrences}
+                if tree.imported_calls or tree._import_clauses
+                else {}
+            )
             projects = (project, *indexes[project].pins)
             owners = {}
             for o, owner in _uses(occurrences):
@@ -202,20 +207,19 @@ class View:
                         continue
                 elif source.language != target_coverage.language:
                     continue
+                # scip-python can reuse one symbol across fallback imports.
+                # Check the module for each import as well as each direct call.
+                origins = tree.imported_calls if o.span in calls else tree._import_clauses
+                module = origins.get(o.span)
+                if isinstance(module, str):
+                    paths = (module + ".py", module + "/__init__.py")
+                    if not module or target[0] != project or target[1] not in paths:
+                        continue
+                elif module and by_span.get(module) != o.symbol.rpartition("/")[0] + "/__init__:":
+                    continue
                 kind = "reference"
                 if o.span in calls:
                     if not calls[o.span] or not self.definitions[target].function:
-                        continue
-                    # scip-python can resolve through a conditional re-export.
-                    # Require the imported module to own the function directly.
-                    module = tree.imported_calls.get(o.span)
-                    if isinstance(module, str):
-                        paths = (module + ".py", module + "/__init__.py")
-                        if not module or target[0] != project or target[1] not in paths:
-                            continue
-                    elif (
-                        module and by_span.get(module) != o.symbol.rpartition("/")[0] + "/__init__:"
-                    ):
                         continue
                     kind = "confirmed_call"
                     del calls[o.span]

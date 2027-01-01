@@ -102,6 +102,12 @@ subclass definition. Both are references. The annotation on `svc` gives
 `svc.run(order)` the static symbol for `Service.run`, but either implementation
 can run. The graph keeps the invocation uncertain.
 
+For each Python `from` import, the graph checks that the module owns the
+definition reported by SCIP. In [compat.py](fixtures/matrix/compat.py),
+SCIP reports `service.retry` for both imports. Only `from service import retry`
+gets a reference. The fallback import from `alternate` and imports through
+this conditional re-export have no confirmed target.
+
 To reproduce [py.scip](fixtures/matrix/py.scip), copy the matrix's nine
 `.py` files to an empty directory, preserving `api/`. In that directory,
 use `@sourcegraph/scip-python` 0.6.8 with an empty environment file
