@@ -397,6 +397,21 @@ def test_release_controls(rows, monkeypatch, tmp_path):
             assert changed[key]["metrics"]["precision"] == expected
 
     monkeypatch.setattr(matrix.graph, "load", load)
+
+    def change_extra(source):
+        path = "src/extra.rs"
+        if path in source and use in source["src/lib.rs"]:
+            source[path] = source[path].replace(b"other", token)
+        return source
+
+    for use in (b"use a::", b"use b::"):
+        for token in (b"rabbi", "čabc".encode()):
+            changed = matrix.task_rows()
+            matrix.references(changed, {k: {} for k in matrix.CALLS}, change_extra)
+            key = "fyrr/shared/scip_ingest"
+            assert changed[key]["metrics"] == {"partial": False, "stale": True}, (use, token)
+            assert matrix.release(clean | {key: changed[key]}) == "blocked"
+
     view_init = matrix.graph.View.__init__
 
     def drop_coverage(view, *args, **kwargs):

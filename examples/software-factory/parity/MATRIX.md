@@ -232,8 +232,9 @@ three windows have no structural labels. Null means unmeasured.
   including two on one line in `api/m.py`. Two more in `rebound.py` have no
   enclosing function and appear only on incoming walks. Imports, dynamic
   dispatch and reassigned functions earn no call credit.
-  In both Rust builds, `scip_ingest` requires `src/extra.rs` to lack compiler
-  coverage but retain one unresolved call to `other` at UTF-8 bytes [13, 18).
+  In both Rust builds, `scip_ingest` checks the fetched bytes of `src/extra.rs`
+  against the fixture. The file must lack compiler coverage but retain one
+  unresolved call to `other` at UTF-8 bytes [13, 18).
   It rejects the original artifact against the edited bytes at the same
   build stamp. For `contract`, link the TypeScript client to the Python
   handler only with the pinned OpenAPI digest and matching builds. Without
