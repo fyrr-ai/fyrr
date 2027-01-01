@@ -628,7 +628,7 @@ fn group(db: &Connection, actor: &str, id: &str) -> Result<Option<Group>, Stop> 
         .map(|(path, hash)| ((*path).to_owned(), (*hash).to_owned()))
         .unzip();
     let first = vec![finding(id, observed.1, &requested.note)];
-    let mut size = json_len(&together(&paths, &first, false), Json::Compact) + 1;
+    let mut size = json_len(&together(&paths, &first, true), Json::Compact) + 1;
     let mut group = Group {
         paths,
         hashes,
@@ -639,6 +639,9 @@ fn group(db: &Connection, actor: &str, id: &str) -> Result<Option<Group>, Stop> 
     loop {
         let batch = scan(db, actor, &cursor, &upper)?;
         if batch.is_empty() {
+            // Nothing else is left out, so the last row must also fit with
+            // `false`, which is one byte longer than `true`.
+            group.truncated = group.rows.len() > 1 && size >= MAX_GROUP;
             return Ok(Some(group));
         }
         for next in batch {
@@ -1008,6 +1011,34 @@ fn private_scope_and_expiry_survive_reopening() {
         None => show(db, &second, &|| ()),
     });
     assert_eq!(reply.unwrap(), alone);
+    // `true` is one byte shorter than `false`. The second finding fits only
+    // once a third one makes the reply incomplete.
+    fs::write(root.join("README.md"), "text").unwrap();
+    let id = |n: usize| format!("{n:032x}");
+    let paths = ["README.md".into()];
+    let mut all = Vec::new();
+    for (text, kept) in [("A".into(), 1), ("B".repeat(7935), 1), ("C".into(), 2)] {
+        let note = Finding {
+            text,
+            reason: "test".into(),
+            evidence_refs: paths.to_vec(),
+        };
+        let n = all.len() + 1;
+        all.push(finding(&id(n), 1, &note));
+        decide(&mut db, &project, &owner, &id(n), &Action::Remember(note)).unwrap();
+        let reply = show(&db, &id(1), &|| ()).unwrap();
+        assert_eq!(reply, together(&paths, &all[..kept], n > 1), "{n}");
+    }
+    let full = together(&paths, &all[..2], true);
+    assert_eq!(json_len(&full, Json::Compact) + 1, MAX_GROUP);
+    // The omitted finding passes the final check too.
+    let withdraw = || {
+        let mut db = open(&path, &guard).unwrap();
+        decide(&mut db, &project, &owner, &id(3), &Action::Withdraw(1)).unwrap();
+    };
+    assert!(matches!(show(&db, &id(1), &withdraw), Err(Stop::Changed)));
+    let reply = show(&db, &id(1), &|| ()).unwrap();
+    assert_eq!(reply, together(&paths, &all[..1], true));
 
     // The deadline passes at a different reading of the clock each time, or
     // only the first reading sees it pass. The ID must stay retired.
