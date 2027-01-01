@@ -4,22 +4,28 @@ A ticket asks a coding agent to retry a payment after a timeout. A closed
 review explains why the last attempt charged a customer twice. The gateway
 accepted the first request and lost the reply. The retry used a new key.
 
-Use fyrr to find the review before editing the gateway. Then run the check,
-discard the working directory and see what a replacement can verify.
-On v0.2.1, [connect your AI client](connect.md) for personal search or
+**Released v0.2.1.** [Search indexed reviews](#search-from-mcp) before
+editing the gateway. [Connect your AI client](connect.md) or
 [use team chat](team-chat.md). Neither requires a runner.
 
-The [runner setup](#start-a-coding-client-with-history) for Claude Code,
-Codex and Gemini CLI **needs v0.3.0**. Use a matching checkout until
-release artifacts are available.
+**Development CLI (needs v0.3.0).** Both the full and reader-only builds
+can [search and reopen citations](cli.md#fyrr-context) through a configured
+HTTP reader. Both also provide `remember`, `send` and `recall` as clients
+of a [custom runner](#connect-a-runner). Neither build includes that service.
+
+**Checkout examples.** The payment exercise uses Python to keep a failed
+check outside the sandbox. The [client launchers](#start-a-coding-client-with-history),
+task memory, learning and delivery examples require your own runner.
+The [installed tasks](../examples/software-factory/parity/MATRIX.md#installed-tasks)
+remain untested with Claude Code, Codex and Gemini CLI.
 
 ## Try the payment ticket locally
 
-This exercise **needs v0.3.0**. The published 0.2 CLI lacks `context`.
 Use a Linux checkout with curl, jq, OpenSSL and Python 3.11 or later.
-[Run all steps from a package](#run-all-steps-from-a-package) or put the
-matching full [development build](../CONTRIBUTING.md#building) on `PATH`
-and follow the steps below in one fresh Bash shell from the repository root.
+Put the matching full [development build](../CONTRIBUTING.md#building)
+on `PATH` and follow the steps below in one fresh Bash shell from the
+repository root. The published v0.2.1 CLI lacks `context`. A development
+build can report the same version, so check both help commands below.
 
 You play the trusted runner. The [local fixture](guides/testing.md) starts
 a writer, a reader and a toy word matcher on loopback. All data is synthetic.
@@ -232,7 +238,7 @@ event, logs and mirror. The test vectors remain in the writer's
 `~/.cache/fyrr/writer-embeddings`. A production delete has a separate
 [retention policy](backup.md) for old publications and backups.
 
-### Run all steps from a package
+### Check a development package against its checkout
 
 On Linux x86-64, use the full [binary](deployment.md#downloadable-binaries).
 The reader-only build cannot start the writer. For a pre-release check,
@@ -258,10 +264,6 @@ the artifact digest shown by GitHub. Run this in Bash with `unzip` installed.
 )
 ```
 
-Once v0.3.0 ships, use its source tree and download `SHA256SUMS` and
-`fyrr-0.3.0-linux-x86_64` into its root. Replace the two `unzip` lines
-with `cp SHA256SUMS "$file" "$dir/"`.
-
 Expect `OK` for the binary and `guides passed` at the end. If verification
 fails, check that the source and downloads come from the same build.
 The script skips the Rust build. The subshell ignores `SIGHUP` from the
@@ -272,8 +274,9 @@ can leave temporary files behind. The trap cannot run after `SIGKILL`.
 
 ## Connect a runner
 
-The **runner** authenticates the worker, assigns the ticket, approves what
-may go to the model and runs checks. It handles retries and delivery. Keep
+In these examples, you supply the **runner**. It authenticates the worker,
+checks the host's assignment, approves what may go to the model and runs
+checks. It handles retries and delivery. Keep
 the job store and all writer, admin and [bucket credentials](security.md#trust-boundaries)
 outside worker sandboxes.
 
@@ -351,7 +354,8 @@ at the source before disclosure. Withhold the evidence if that check fails.
 
 ## Start a coding client with history
 
-This optional setup **needs v0.3.0**. Start in a clean runner shell,
+These Python launchers come from the checkout (**needs v0.3.0**).
+They add history to the first input only. Start in a clean runner shell,
 away from the exercise's keys. The [launcher](../examples/software-factory/startup/startup.py)
 uses the Python client for at most one reader request. If your runner
 already uses `fyrr context` and `fyrr context read`, pass the approved
@@ -450,7 +454,7 @@ ticket, key and reader. Set `"self_contained":true` for a typo fix to get
 
 ### Resume after a worker stops
 
-Before a check, save approved progress in a
+In the Python runner example, save approved progress in a
 [working brief](../examples/software-factory/working_brief/README.md).
 At startup or after compaction, call `resume(reader, principal)` with the
 worker's reader. It rechecks the assignment and pinned evidence. If it
@@ -460,7 +464,8 @@ and a simulated native resume. It runs no vendor CLI or model.
 
 ## What the runner keeps
 
-This Python workflow **needs v0.3.0**. Opt in separately for each job.
+These examples describe what a custom Python runner must do.
+Opt in separately for each job.
 Starting a client with history gives no permission to record a session.
 Keep prompts, commands, raw output, diffs, tokens and hidden reasoning
 out of job records. Index [approved reports](connectors/local-files.md)
@@ -508,11 +513,12 @@ job. On every recall, check the original and current audience, repository
 access and every cited source. If the incident grant lapses, withhold the
 whole finding, including its title, count and hints.
 
-The [worker commands](cli.md#fyrr-remember) are available in both the
-full and reader-only builds. They post only to the trusted runner's
-HTTP callback at `FYRR_HANDOFF`, using the worker's
+Before using the [worker commands](cli.md#fyrr-remember) in either
+development build, [provide a runner callback](../examples/software-factory/handoff/README.md#connect-the-runner).
+The commands post to `FYRR_HANDOFF`, using the worker's
 `FYRR_HANDOFF_KEY` as a bearer token. They open neither `fyrr.toml` nor
-local storage. The four reader MCP tools stay read-only.
+local storage. Without the callback URL and key they return
+`configuration_invalid`. The four reader MCP tools stay read-only.
 
 To save “Retry with the original key” privately, run `fyrr remember` with
 one JSON object on stdin. Include `text`, `reason` and `evidence_refs`
@@ -546,8 +552,8 @@ updates. Hints never lock a file or require polling an idle writer.
 
 ### Review automated learning
 
-[Automated learning](../examples/software-factory/auto_learning/README.md)
-is off by default. Opt in separately for each client. Derive private
+The [learning example](../examples/software-factory/auto_learning/README.md)
+defaults to learning off. Opt in separately for each client. Derive private
 candidates only from approved events. Keep transcripts and raw output
 out of capture. Require explicit review before reuse. Sharing a task finding
 requires an explicit grant to a named reader. A durable lesson requires
@@ -575,15 +581,15 @@ parties' access on recall.
 
 ## What survives review
 
-For a [directed review](../examples/software-factory/handoff/README.md)
-(**needs v0.3.0**), use [`fyrr send reviewer`](cli.md#fyrr-send) to
+With the [custom runner callback](../examples/software-factory/handoff/README.md)
+configured (**needs v0.3.0**), use [`fyrr send reviewer`](cli.md#fyrr-send) to
 address the current reviewer. It reads the same JSON from stdin as
 `fyrr remember`.
 The runner requires an independent pass before the reviewer can read the
 finding. Use `fyrr send AGENT` for one allowed worker by name. Add
 `--conclusion` to require that pass even for a non-reviewer.
 
-The trusted runner stores the finding in the closed task namespace and
+The example runner stores the finding in the closed task namespace and
 tracks delivery in SQLite. It sends only an opaque ID to the recipient's
 private inbox. A notification accepted for later pickup is `pending`.
 When the recipient runs [`fyrr recall ID`](cli.md#fyrr-recall) without
@@ -689,9 +695,9 @@ right to read the source. Review the text and links before committing.
 Remove anything the repository's readers may not see.
 
 The [Spec Kit community catalog](https://github.github.com/spec-kit/extensions/catalogs.html)
-lists extensions for discovery. To install from the release ZIP
-(**needs v0.3.0**), run this command in a project initialized with Spec Kit
-1.5.1 or later. Confirm the source when prompted.
+lists extensions for discovery. The following command **needs v0.3.0**.
+The release ZIP is unavailable in v0.2.1. Once published, use it in a
+project initialized with Spec Kit 1.5.1 or later. Confirm the source when prompted.
 
 ```bash
 specify extension add fyrr --from https://github.com/fyrr-ai/fyrr/releases/download/v0.3.0/fyrr-spec-kit-0.3.0.zip

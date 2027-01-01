@@ -14,23 +14,17 @@
   <a href="https://github.com/fyrr-ai/fyrr/discussions"><img src="https://img.shields.io/badge/-Discussions-ffea5d?style=for-the-badge" alt="Discussions"></a>
 </p>
 
-**fyrr gives software factories the history behind a ticket.** Before a worker adds
-payment retries, it can find the review that explains a double charge and open the
-exact line in `gateway.py` that changes the key.
+**fyrr gives software factories the history behind a ticket.** Before adding
+payment retries, search indexed reviews for the one that explains a double charge.
+With v0.2.1, use open source full-text and vector search in
+[your AI client](docs/connect.md) or [team chat](docs/team-chat.md).
 
-[Try the payment ticket locally](docs/software-factory.md) with a v0.3.0 development build.
-Lose the sandbox, [verify the failed check without a transcript](https://fyrr.dev/blog/recover-a-check)
-and see why a second reader can open the code but not the incident. For a separate Rust
-example, see [how identical call syntax can resolve to different functions](https://fyrr.dev/blog/proving-a-call).
-
-With a v0.3.0 development build, a worker can send a finding to the assigned
-reviewer or a named worker. The runner rechecks source access at pickup and
-requires independent review for reviewers and for any finding sent with
-`--conclusion`. The full workflow from restart in another installed client
-through review is still in development.
-
-Use the same open source full-text and vector search in [your AI client](docs/connect.md)
-or [team chat](docs/team-chat.md). Neither needs a runner.
+The [payment exercise](docs/software-factory.md) uses a source checkout,
+a v0.3.0 development build and a custom Python runner to
+[verify a failed check after the sandbox disappears](https://fyrr.dev/blog/recover-a-check).
+Recovery and handoff between installed clients remain
+[untested](examples/software-factory/parity/MATRIX.md#installed-tasks).
+See a separate [offline example of how to verify a Rust call](https://fyrr.dev/blog/proving-a-call).
 
 ![A terminal. fyrr search finds the right files among 20,000 while the words are typed. Then Claude Code asks fyrr why GPUs ran out in us-east and answers with the ticket IDs INC-2025-0112 and INT-517.](docs/assets/demo.gif)
 

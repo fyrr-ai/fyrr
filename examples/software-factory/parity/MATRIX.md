@@ -1,9 +1,49 @@
 # Context coverage by task
 
-**Release open.** The full and reader-only builds agreed on all 3,448 rows
-in the offline replay. Only `fyrr/a.py/read` changed from untested to passed.
-All 141 file reports stayed the same. The historical held-out replay
-predates both the Python receiver and TypeScript override checks.
+**Release open.** No installed task has passed yet. The replays below
+measure individual checks in a source checkout.
+
+## Installed tasks
+
+The v0.3.0 release check requires an independent tester on a clean machine
+using only release artifacts and public documentation. The tester writes
+no code and never opens `examples/`. The local payment exercise requires
+the Python runner example and is outside this check.
+A custom runner, replay or synthetic client earns no credit. Record commands,
+manual file edits, elapsed time and the result for each client and task.
+More than one setup command fails the task. After a fix, repeat failed tasks
+on a new clean machine.
+
+| Task | Claude Code | Codex | Gemini CLI | Loom comparison |
+| --- | --- | --- | --- | --- |
+| 1. Install in one command and get a cited answer about the repository | Untested | Untested | Untested | Untested |
+| 2. Find a definition and its callers | Untested | Untested | Untested | Untested |
+| 3. Save a lesson about a function and recall it after a rename | Untested | Untested | Untested | Untested |
+| 4. Fail a test, fix it and get the fix offered in a later session | Untested | Untested | Untested | Untested |
+| 5. Kill the client and continue in a different client | Untested | Untested | Untested | Untested |
+| 6. Send a finding to someone who cannot read one source and verify it stays hidden | Untested | Untested | Untested | Out of scope |
+| 7. Answer a ticket using a company source outside Git | Untested | Untested | Untested | Out of scope |
+| 8. Delete a finding and remove the installation | Untested | Untested | Untested | Untested |
+
+For tasks 3, 5 and 8, use two linked Git worktrees of the same repository
+under one user. Resume in a different client in the other worktree. Delete
+the original linked worktree and restart the receiving client. Verify that
+shared memory survives, results match the receiving worktree and changed
+code suppresses stale advice. Check that a separate clone stays isolated
+and removing one setup leaves the other working. Record any extra setup
+commands.
+
+Use the current Loom release and its installer on the same machine and
+repositories for tasks 1–5 and 8. Report where Loom performs better.
+Engram remains untested without early access.
+
+## Replay results
+
+The full and reader-only builds agreed on all 3,448 rows in each replay.
+Both replays exited 2. The held-out run added nine passes across three
+six-line windows. Each passed native text lookup, fyrr text lookup and
+fyrr freshness. None earned syntax or
+reference credit. The other 138 file reports were unchanged.
 
 The explicitly selected GitHub fixture tree admits all 141 paths. With
 no `code_paths`, the legacy filter still admits only 31. Neither result
@@ -11,12 +51,13 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable |
 | --- | ---: | ---: | ---: | ---: |
-| Offline (current) | 750 | 0 | 2,341 | 357 |
-| With held-out files (historical) | 757 | 0 | 2,334 | 357 |
+| Offline at [`c081f2b0c`](https://github.com/fyrr-ai/fyrr/commit/c081f2b0c6e0a29a4415cc611f41ce07e2889459) | 750 | 0 | 2,341 | 357 |
+| With held-out windows at [`52254d936`](https://github.com/fyrr-ai/fyrr/commit/52254d936557867fc0feee2d5150065bb80194de) | 759 | 0 | 2,332 | 357 |
 
 ## Reproduce from the repository root
 
-Install ripgrep and uv. Supply a full executable in `FYRR_BINARY`. Set
+Use the [development builds](../../../CONTRIBUTING.md#building) with
+ripgrep and uv. Supply a full executable in `FYRR_BINARY`. Set
 `FYRR_READER_BIN` to an absolute reader-only executable for the second
 deployment. Empty and unset both look for `../reader/fyrr` relative to the
 full executable's directory. Without either, only the full build runs.
@@ -47,14 +88,15 @@ HTTP errors by status.
 
 ## Frozen inputs and integrations
 
-- [fyrr CI binaries for the offline replay](https://github.com/fyrr-ai/fyrr/actions/runs/53124424157)
-  with the matrix at `77ce2b318` as the baseline.
-  Full and reader-only 0.2.1, extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
+- [fyrr CI binaries for both replays](https://github.com/fyrr-ai/fyrr/actions/runs/53124424157).
+  Both development builds report 0.2.1. The published v0.2.1 binaries
+  lack the worker commands. Extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
   Each main deployment uses a full writer with background
   maintenance disabled, two synthetic readers and a trusted administrator.
   Both builds recorded zero reader HTTP 429s and zero reader object-store
-  writes, including the separate quota deployments. The report
-  includes the full binary digest, text corpus bytes and elapsed
+  writes, including the separate quota deployments. The held-out run
+  recorded 7,069 reader GETs on the full build and 7,070 on reader-only.
+  The report includes the full binary digest, text corpus bytes and elapsed
   seconds. There is no model. Ongoing costs remain unknown.
 - [Loom code index](https://github.com/ClickHouse/loom/blob/8b39da867e4d47e8aa159c38d716a8bdaf17ac18/docs/features/code-index/overview.md),
   [operations](https://github.com/ClickHouse/loom/blob/8b39da867e4d47e8aa159c38d716a8bdaf17ac18/docs/features/code-index/operations.md)
@@ -243,8 +285,8 @@ three windows have no structural labels. Null means unmeasured.
   the evaluator made 16 extra HTTP requests per build (two write keys,
   two publications, six access checks and six file fetches). We measured
   52 reader object-store GETs during those requests on each build.
-  Across the entire replay, GETs rose from 6,941 to 6,994 on the full
-  build and from 6,951 to 6,992 on the reader-only build.
+  Across the offline replay, compared with `77ce2b318`, GETs rose from
+  6,941 to 6,994 on the full build and from 6,951 to 6,992 on reader-only.
 
   To reproduce the [pinned indexes](receivers/sha256.json), use the three
   Python files and `env.json` in an empty `/workspace` with scip-python

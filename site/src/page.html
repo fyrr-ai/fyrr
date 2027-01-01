@@ -3,9 +3,9 @@
 <head>
 <!--HEAD-->
 <title>fyrr — context for software factories</title>
-<meta name="description" content="Give coding agents the history behind a ticket. Find the original review and source lines, verify a failed check, or search from your AI client and team chat.">
+<meta name="description" content="Search indexed reviews, tickets and source files from your AI client or team chat. Explore a failed payment check in a local example.">
 <meta property="og:title" content="fyrr — context for software factories">
-<meta property="og:description" content="Follow a payment retry from the original incident review to a failed check in a lost sandbox.">
+<meta property="og:description" content="Explore a local example of a payment retry, from the incident review to a failed check in a lost sandbox.">
 <style>
 /*BASE*/
   /* ===== hero: the chart fills the first screen ===== */
@@ -203,10 +203,10 @@
 <main>
 <section class="screen say" id="how">
   <canvas class="bottom" data-seed="3" data-ship aria-hidden="true"></canvas>
-  <p class="lead">Why did a payment retry charge a customer twice? <span>Before editing the gateway, a worker can search your apps <span class="marks" role="img" aria-label="Slack, Notion, Jira, Google Drive and 53 more"><i><img src="/art/logos/slack.svg" alt=""></i><i><img src="/art/logos/notion.svg" alt=""></i><i><img src="/art/logos/jira.svg" alt=""></i><i><img src="/art/logos/google-drive.svg" alt=""></i><i><small>+53</small></i></span> for the incident review and open the exact line that changed the retry key.</span> <a href="/docs/software-factory">Try the ticket locally.</a></p>
-  <p>With a v0.3.0 development build, discard the sandbox and <a href="/blog/recover-a-check">verify the failed check without a transcript</a>. A separate offline example shows <a href="/blog/proving-a-call">how the same call syntax can resolve to a different function</a>.</p>
-  <p>The runner checks the reviewer’s assignment and source access before sharing a worker’s finding. Recovery and handoff across installed clients are still in development.</p>
-  <p>Use fyrr’s open source full-text and vector search in <a href="/docs/connect">your AI client</a> or <a href="/docs/team-chat">team chat</a> without a runner.</p>
+  <p class="lead">Why did a payment retry charge a customer twice? <span>Before editing the gateway, a worker can search your apps <span class="marks" role="img" aria-label="Slack, Notion, Jira, Google Drive and 53 more"><i><img src="/art/logos/slack.svg" alt=""></i><i><img src="/art/logos/notion.svg" alt=""></i><i><img src="/art/logos/jira.svg" alt=""></i><i><img src="/art/logos/google-drive.svg" alt=""></i><i><small>+53</small></i></span> for the incident review.</span></p>
+  <p>Use v0.2.1 to search from <a href="/docs/connect">your AI client</a> or <a href="/docs/team-chat">team chat</a> without a runner.</p>
+  <p>The <a href="/docs/software-factory">payment exercise</a> uses a checkout, a v0.3.0 development build and a custom Python runner to <a href="/blog/recover-a-check">verify a failed check after the sandbox disappears</a>. Recovery and handoff between installed clients remain untested.</p>
+  <p>A separate offline example shows <a href="/blog/proving-a-call">how the same call syntax can resolve to a different function</a>.</p>
 </section>
 
 <section class="screen versus" id="numbers">
