@@ -512,9 +512,56 @@ def closure():
     def nested[T](x=T): pass
 
 def annotation[U](x: (lambda v=U: v)): pass
+
+def inside():
+    def __w(): pass
+    class K:
+        value = __w
+
+def parameter(__w):
+    class K:
+        def method(): return __w
+
+class J:
+    def make(self, __w):
+        def same(): return __w
+        def inner():
+            def _J__w(): pass
+            return __w
+        class _:
+            other = __w
+        class K:
+            nested = __w
+
+def before():
+    def _K__w(): pass
+    class K:
+        first = _K__w
+        def __w(): pass
+
+def order():
+    class K:
+        for __w in (_K__w,):
+            body = _K__w
+        else:
+            after = _K__w
+
+def delayed():
+    class K:
+        type Alias = _K__w
+        def bound[U: _K__w](): pass
+        def __w(): pass
+
+def later(): pass
+class Ordered:
+    type Alias = later
+    def later(): pass
+    for T in (): pass
+    else: absent = T
 """
     }
-    graph = view(load(A, local, parse, artifact=manifest("local", local)))
+    index = load(A, local, parse, artifact=manifest("local", local))
+    graph = view(index)
     outer = site(graph, "local/_K__w().")
     module_t = site(graph, "local/T().")
     assert {(e.use[2], e.target) for e in graph.edges} == {
@@ -527,7 +574,12 @@ def annotation[U](x: (lambda v=U: v)): pass
         ((342, 347), outer),
         # enclosing has a type parameter. closure has a real local function.
         ((459, 460), site(graph, "local/closure().T().")),
+        # Only same() sees the parameter. The loop iterable precedes the write.
+        ((710, 713), site(graph, "local/J#make().(__w)")),
+        ((1014, 1019), outer),
     }
+    # SCIP omits the bound. Like Alias, it can read the later class binding.
+    assert index.syntax["local.py"]._local_values[1165, 1170] is None
 
 
 def test_matrix():

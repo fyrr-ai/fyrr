@@ -174,12 +174,21 @@ Type parameters of generic functions, classes and type aliases can
 also shadow an import within the declaration.
 
 For same-file values, the graph checks the reported target against the
-nearest binding of a type parameter or a name with a private spelling
-collision. In the `local.py` example in [test_graph.py](test_graph.py),
+nearest binding when a type parameter, private name or class binding
+can hide another name. In the `local.py` example in [test_graph.py](test_graph.py),
 `K.selected` reads the private method and `K.inner` reads a parameter.
 The graph drops the conflicting links to the module function. It keeps
 the links from `K.initial` and `K.outer`. Conversely, `_K.other` reads
 `_K__w`, so the link to the module's `__w` is uncertain.
+
+Python uses the innermost class to mangle both bindings and reads.
+In `J.make`, `same` reads the parameter, but `inner` reads its own
+`_J__w`. A class that binds a name later looks in the module before
+the binding takes effect, skipping enclosing functions. In `order`,
+the loop iterable reads the module function and the body sees the loop
+target. The graph withholds the link in `else` because the loop might
+run zero times. Type aliases and type parameter bounds can run after
+the class is complete, so source order alone cannot prove their targets.
 
 A function default sees the enclosing scope. In `pick[T](x: T = T)`, the
 default reads the module's `T`. The annotation and body use the type
