@@ -565,6 +565,140 @@ def rust_dispatch(rows, read, parse):
     )
 
 
+def ts_current(view, file, revision):
+    record = view.coverage.get(file)
+    return (
+        isinstance(record, graph.Coverage)
+        and record.revision == revision
+        and record.source_matches is True
+        and record.compiler == "matched"
+        and record.producer == ("scip-typescript", "0.6.2")
+        and record.language == "typescript"
+    )
+
+
+def ts_override(read):
+    folder = SCIP / "ts_override"
+    caller, base = (PROJECT, "caller.ts"), (PROJECT, "base.ts")
+    child = *caller, (73, 80)
+    method = *caller, (122, 125)
+    probe = *caller, (449, 454)
+    cases = (("a", "Alpha", 66), ("b", "Bravo", 141))
+    expected = [(rev, method, (*base, (start + 28, start + 31))) for rev, _, start in cases]
+    observed = []
+
+    def labelled(view, rev, name, start, target):
+        parent = *base, (start, start + 5)
+        declarations = (
+            (child, "Derived#", (60, 155)),
+            (method, "Derived#run().", (113, 153)),
+            (parent, name + "#", (start - 13, start + 61)),
+            (target, name + "#run().", (start + 28, start + 59)),
+        )
+        counts = Counter(d.symbol for d in view.definitions.values())
+        for point, suffix, scope in declarations:
+            symbol = f"scip-typescript npm override-proof 1.0.0 `{point[1]}`/{suffix}"
+            value = view.definitions.get(point)
+            if (
+                counts[symbol] != 1
+                or value != graph.Occurrence(point[2], symbol, True, scope, False)
+                or value.definition is not True
+                or not all(type(n) is int for n in (*value.span, *value.enclosing))
+            ):
+                return False
+
+        # The alias, both export tokens and the extends clause must still agree.
+        links = [
+            graph.Edge(owner, (*file, span), parent, "reference")
+            for owner, file, span in (
+                (None, caller, (31, 37)),
+                (None, base, (267, 272)),
+                (None, base, (276, 284)),
+                (child, caller, (89, 95)),
+            )
+        ]
+        # Method values are references. No invocation can acquire a target from the pair.
+        links.extend(
+            graph.Edge(probe, (*caller, (pos, pos + 3)), dest, "reference")
+            for pos, dest in (
+                (560, method),
+                (567, target),
+                (574, target),
+                (590, (*caller, (247, 250))),
+            )
+        )
+        links.extend(
+            graph.Edge(
+                probe if pos != 658 else None,
+                (*caller, (pos, pos + 3)),
+                None,
+                "possible_invocation",
+            )
+            for pos in (612, 623, 634, 645, 658)
+        )
+        sites = {e.use for e in links}
+        actual = [
+            e
+            for e in view.edges
+            if e.kind != "reference"
+            or e.use in sites
+            or e.use in view.definitions
+            or view.definitions[e.target].symbol.endswith("#run().")
+        ]
+        return (
+            all(ts_current(view, file, rev) for file in (caller, base))
+            and len(view.edges) == 40  # 35 references and five unresolved invocations.
+            and Counter(actual) == Counter(links)
+            and all(
+                type(n) is int
+                for e in actual
+                for s in (e.caller, e.use, e.target)
+                if s
+                for n in s[2]
+            )
+        )
+
+    try:
+        pins = json.loads((folder / "sha256.json").read_bytes())
+        config, deps = (
+            hashlib.sha256((folder / p).read_bytes()).hexdigest()
+            for p in ("tsconfig.json", "package.json")
+        )
+        original = (folder / "base.ts").read_bytes()
+        for (rev, name, start), (_, _, target) in zip(cases, expected, strict=True):
+            stamp = graph.Stamp(rev, config, deps)
+            hashes = pins | pins[rev]
+            build = stamp, hashes, hashes["override.scip"], (folder / f"{rev}.scip").read_bytes()
+            sources = read(
+                {
+                    "base.ts": original.replace(
+                        b"Alpha as Selected", name.encode() + b" as Selected"
+                    ),
+                    "caller.ts": (folder / "caller.ts").read_bytes(),
+                }
+            )
+            index = excerpts.load_ts_override(
+                stamp, sources, build, (folder / f"{rev}.check").read_bytes()
+            )
+            view = graph.View(
+                {PROJECT: index}, {PROJECT: stamp}, lambda _, p, files=sources: p in files
+            )
+            valid = index.stamp == stamp and labelled(view, rev, name, start, target)
+            # This dedicated map is the only direct override relation.
+            pairs = view.typescript_overrides
+            if isinstance(pairs, dict):
+                for left, right in pairs.items():
+                    exact = valid and (left, right) == (method, target)
+                    exact = exact and all(type(n) is int for n in (*left[2], *right[2]))
+                    observed.append((rev, left, right) if exact else None)
+    except (AttributeError, LookupError, TypeError, ValueError, OSError):
+        # A malformed or incomplete build cannot establish the pair.
+        observed.append(None)
+    row = check(2238, "Miss a rebound method override or infer a call", expected, observed)
+    row["metrics"]["incorrect_exact_edges"] = len(observed) - row["metrics"]["precision"][0]
+    return row
+
+
 def ts_reads(read, parse):
     folder = SCIP / "ts_values"
     pins = json.loads((folder / "sha256.json").read_bytes())
@@ -615,17 +749,6 @@ def ts_reads(read, parse):
     ):
         return score([])
 
-    def current(file):
-        record = view.coverage.get(file)
-        return (
-            isinstance(record, graph.Coverage)
-            and record.revision == "palette"
-            and record.source_matches is True
-            and record.compiler == "matched"
-            and record.producer == ("scip-typescript", "0.6.2")
-            and record.language == "typescript"
-        )
-
     def defined(site, name):
         declaration = view.definitions.get(site)
         return (
@@ -636,7 +759,11 @@ def ts_reads(read, parse):
             and declaration.symbol == prefix + name
         )
 
-    fresh = current(paint) and current(colors) and defined(sample, "`paint.ts`/sample().")
+    fresh = (
+        ts_current(view, paint, "palette")
+        and ts_current(view, colors, "palette")
+        and defined(sample, "`paint.ts`/sample().")
+    )
 
     def evidence(edge):
         # Compare before hashing. Even a malformed or unexpected read counts in precision.
@@ -1452,7 +1579,7 @@ def branch_checks(rows, work, writer, ann, ben, read, search):
     )
 
 
-def revisions(rows, files, docs, queries, work, writer, ann, ben):
+def revisions(rows, files, docs, queries, work, writer, ann, ben, statuses):
     upstream = publication.Source(work / "upstream")
     fork = publication.Source(work / "fork")
     for repo in (upstream, fork):
@@ -1623,6 +1750,15 @@ def revisions(rows, files, docs, queries, work, writer, ann, ben):
         references(rows, files, verified)
     except UnverifiedSource:
         task(rows, "scip_ingest", source_verified=False)
+        return 0
+
+    before = statuses.total()
+    key = "fyrr/a.ts/override"
+    try:
+        rows[key] = ts_override(verified)
+    except UnverifiedSource:
+        rows[key].update(status="failed", metrics=dict(source_verified=False))
+    return statuses.total() - before
 
 
 def pin(client, root):
@@ -3489,7 +3625,7 @@ def replay(binary, reader, work, rows, files, docs, queries):
                 ev.read("ben", "query", query="ForbiddenContent", retrieval="lexical"),
                 ev.read("ben", "fetch", source_id="_api", root_id="ForbiddenRepo"),
             )
-            revisions(rows, files, docs, queries, work, writer, ann, ben)
+            override_http = revisions(rows, files, docs, queries, work, writer, ann, ben, statuses)
             symbol_checks(rows, writer, ann, ben)
             history_checks(rows, writer, ann, ben)
             combined(rows, work, writer, ann, ben, url, keys["ann"])
@@ -3511,6 +3647,7 @@ def replay(binary, reader, work, rows, files, docs, queries):
     return dict(
         binary=subprocess.check_output([reader, "--version"], text=True).strip(),
         storage=counts,
+        ts_override_fixture_http=override_http,
         reader_writes=writes,
         valid=valid,
         http_429=statuses[429],
