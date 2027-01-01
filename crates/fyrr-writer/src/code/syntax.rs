@@ -91,10 +91,30 @@ fn receiver(method: Node<'_>) -> Option<Node<'_>> {
     (target.kind() == "type_identifier" && target.byte_range().len() <= 256).then_some(target)
 }
 
+/// Whether the last thing in a Go file, apart from comments, is a declaration.
+fn ends_in_declaration(file: Node<'_>) -> bool {
+    let last = file
+        .named_children(&mut file.walk())
+        .filter(|child| !child.is_extra())
+        .last();
+    last.is_none_or(|last| {
+        matches!(
+            last.kind(),
+            "package_clause"
+                | "import_declaration"
+                | "const_declaration"
+                | "type_declaration"
+                | "var_declaration"
+                | "function_declaration"
+                | "method_declaration"
+        )
+    })
+}
+
 pub(super) fn definitions(
     source: &str,
-    language: &Language,
-    javascript: bool,
+    grammar: &Language,
+    language: &str,
 ) -> Result<Vec<(usize, Value)>, Reason> {
     if source.len() > PARSE_BYTES {
         return Err(Reason::ParseLimit);
@@ -102,7 +122,7 @@ pub(super) fn definitions(
     let deadline = Instant::now() + Duration::from_millis(250);
     let mut parser = Parser::new();
     parser
-        .set_language(language)
+        .set_language(grammar)
         .map_err(|_| Reason::UnsupportedGrammar)?;
     let mut progress = |_: &tree_sitter::ParseState| {
         if Instant::now() >= deadline {
@@ -111,15 +131,23 @@ pub(super) fn definitions(
             ControlFlow::Continue(())
         }
     };
+    let javascript = matches!(language, "javascript" | "jsx");
+    // In Go the end of a file also ends a declaration, but the grammar needs a
+    // newline. Only the parser sees the added one, no offset or limit counts it.
+    let add_newline = language == "go" && !source.ends_with('\n');
     let options = ParseOptions::new().progress_callback(&mut progress);
     let tree = parser
         .parse_with_options(
-            &mut |offset, _| source.as_bytes().get(offset..).unwrap_or_default(),
+            &mut |offset, _| match source.as_bytes().get(offset..) {
+                Some([]) if add_newline => b"\n".as_slice(),
+                rest => rest.unwrap_or_default(),
+            },
             None,
             Some(options),
         )
         .ok_or(Reason::ParseLimit)?;
-    if tree.root_node().has_error() {
+    // The added newline would also complete a stray word, as in a file cut short.
+    if tree.root_node().has_error() || (add_newline && !ends_in_declaration(tree.root_node())) {
         return Err(Reason::IncompleteParse);
     }
 

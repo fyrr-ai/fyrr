@@ -707,14 +707,33 @@ async fn context_definition_uses_one_complete_file() {
             "3ab64c52f2fb3c40a1e06d7e8e1ec2fb67bf2371",
         ),
         (
-            format!("type /*{}*/ T int", "x".repeat(760)),
-            "cb47de2eda572bd2b414367d1a60ab69b1c84eb5",
+            format!("type /*{}*/ T int", "x".repeat(754)),
+            "ffeb9d4fa8e126159037f057e93bc82c7df7847b",
         ),
+        ("fu".to_owned(), "aa351d8a43b6a454fde28ae82d8c28cbb0274c50"),
     ] {
         let source = format!("package tea\nfunc Brew() {{}}\n{last}");
         let broken = file(&tea, "cup.go", "go", blob, &[(1, source)]);
         let (_, item) = read(json!({"file_uri":tea,"definition":"Brew"}), &broken);
         assert_eq!(item, json!({"status":"incomplete"}), "{last}");
+    }
+    // The end of the file ends a type. The signature of 768 bytes just fits.
+    for (last, blob) in [
+        (
+            "type T struct {}".to_owned(),
+            "3a7aca21b15c58bf98c524044f9ef6658b2d76c4",
+        ),
+        (
+            format!("type /*{}*/ T int", "x".repeat(753)),
+            "6e2cbbbfe1e5305853db96a2eb83341626422f0e",
+        ),
+    ] {
+        let source = format!("package tea\nfunc Brew() {{}}\n{last}");
+        let end = source.len();
+        let whole = file(&tea, "cup.go", "go", blob, &[(1, source)]);
+        let (_, item) = read(json!({"file_uri":tea,"definition":"T"}), &whole);
+        assert_eq!(item["status"], "ok", "{last}");
+        assert_eq!(item["source_span"]["end_byte"], end, "{last}");
     }
     // A full connector map lists only the first records. The reply still has them all.
     let prefix = |mut reply: Value| {

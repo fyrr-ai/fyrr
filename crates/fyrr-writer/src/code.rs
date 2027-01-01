@@ -135,8 +135,7 @@ impl File {
             _ => return Err(Status::Ambiguous),
         };
         let text = self.text(doc).ok_or(Status::Incomplete)?;
-        let javascript = matches!(self.language, "javascript" | "jsx");
-        let symbols = syntax::definitions(&text, &self.grammar, javascript)
+        let symbols = syntax::definitions(&text, &self.grammar, self.language)
             .map_err(|_| Status::Incomplete)?;
         let mut matches: Vec<_> = symbols
             .into_iter()
