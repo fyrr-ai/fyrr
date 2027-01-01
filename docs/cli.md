@@ -102,6 +102,12 @@ setup in another checkout. Moving a repository and running
 `git worktree repair` does not transfer its state. Restore the original
 directory or choose a new path for the new checkout.
 
+The device, inode and creation time of both directories must stay stable.
+On OverlayFS, the first write to a checkout in an image layer can copy a
+directory into the writable layer and change its identity. Check out the
+repository at runtime or keep it on a persistent volume before running
+`fyrr init`.
+
 This command does not index files, start a service or change client settings.
 For local folder search, see [`fyrr mcp`](#fyrr-mcp).
 
