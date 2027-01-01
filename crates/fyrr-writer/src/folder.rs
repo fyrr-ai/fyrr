@@ -12,7 +12,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-const EXCLUDES: &str = ".git node_modules .venv target .env* *.env .ssh .gnupg \
+pub mod project;
+
+pub(crate) const EXCLUDES: &str = ".git node_modules .venv target .env* *.env .ssh .gnupg \
     id_rsa* id_dsa* id_ecdsa* id_ed25519* *.pem *.key *.p12 *.pfx *.ppk *.p8 *.der *.asc";
 
 /// Publish only a complete file. The directory lock serializes setup, not serving.
@@ -30,7 +32,7 @@ fn publish(path: &Path, contents: &str) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Root {
     path: PathBuf,
     dev: u64,
@@ -56,6 +58,10 @@ impl Root {
                 .and_then(|mut entries| entries.next().transpose())
                 .is_ok()
     }
+
+    fn id(&self, include: bool) -> String {
+        digest_json(&(&self.path, self.dev, self.ino, include), Json::Compact)
+    }
 }
 
 // Gate cached publications before another client can finish setup. A new
@@ -73,13 +79,17 @@ fn elect(lock: &File, path: &Path) -> io::Result<bool> {
     }
 }
 
-fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, String, bool)> {
-    let folder = &root.path;
-    let base = std::env::var_os("XDG_STATE_HOME")
+fn state_base(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home.join(".local/state"))
-        .join("fyrr/mcp");
+        .join("fyrr/mcp")
+}
+
+fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, String, bool)> {
+    let folder = &root.path;
+    let base = state_base(home);
     private_directory(&base)?;
     let base = base.canonicalize()?;
     if folder.starts_with(&base) || base.to_str().is_none() {
@@ -87,7 +97,7 @@ fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, 
     }
     // Bind mounts of different folders can all be named /data. A session with
     // exclusions must never open a publication made with them switched off.
-    let id = digest_json(&(folder, root.dev, root.ino, include), Json::Compact);
+    let id = root.id(include);
     let state = base.join(id.trim_start_matches("sha256:"));
     private_directory(&state)?;
     let directory = File::open(&state)?;

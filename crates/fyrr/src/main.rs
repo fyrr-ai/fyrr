@@ -94,6 +94,9 @@ enum Command {
     /// On a terminal, leave out the query to search as you type.
     #[command(visible_alias = "s")]
     Search(fyrr_reader::cli::SearchArgs),
+    /// Set up private project state for the current Git worktree. Does not index files.
+    #[cfg(feature = "writer")]
+    Init,
     /// Search a local folder over MCP stdio for yourself only. Do not serve a team this way.
     #[cfg(feature = "writer")]
     Mcp {
@@ -152,6 +155,8 @@ fn main() -> ExitCode {
             apply_reader_environment();
             fyrr_reader::cli::run(&ReaderCommand::Search(args.clone()), &cli.config)
         }
+        #[cfg(feature = "writer")]
+        Command::Init => fyrr_writer::project::init(),
         #[cfg(feature = "writer")]
         Command::Mcp {
             folder,

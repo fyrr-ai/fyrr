@@ -20,6 +20,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- [`fyrr init`](docs/cli.md#fyrr-init) sets up private repository state for your existing linked worktrees with the full binary and Git (needs v0.3.0).
 - Both development builds include [`fyrr remember`, `fyrr send` and `fyrr recall`](docs/cli.md#fyrr-remember) as clients of a custom runner. You must supply the service for task notes and delivery (needs v0.3.0).
 - [Compare alternatives](docs/alternatives.md) covers permissions, hosting, prices and a side-by-side trial.
 - [HTTP reader auditing](docs/configuration.md#http-audit-log) optionally records returned document IDs. Look up people and API keys with `writer audit` (needs v0.3.0).

@@ -22,6 +22,191 @@ const SECRET_VARS: [&str; 5] = [
     "FYRR_JIRA_API_TOKEN",
 ];
 
+#[cfg(feature = "writer")]
+#[test]
+fn init_binds_private_state_to_the_repository_and_worktree() {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    let sandbox = Sandbox::new("init");
+    let mut sentinels = Sentinels::new();
+    let secret = sentinels.mark("project-secret");
+    let home = sandbox.output().join("home");
+    let repo = home.join("můj projekt");
+    let subdir = repo.join(sentinels.mark("subdir"));
+    let bin = sandbox.output().join("bin");
+    fs::create_dir_all(&subdir).unwrap();
+    fs::create_dir(&bin).unwrap();
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|path| path.is_file())
+        .unwrap();
+    symlink(git, bin.join("git")).unwrap();
+    let run_git = |path: &Path, args: &[&str]| {
+        let output = Command::new(bin.join("git"))
+            .env_clear()
+            .env("HOME", &home)
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", common::text(&output));
+    };
+    let init = |path: &Path| {
+        let mut command = Command::new(common::binary());
+        command
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &bin)
+            .env("FYRR_MCP_KEY", &secret)
+            .current_dir(path)
+            .arg("init")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let projects = home.join(".local/state/fyrr/mcp/projects");
+    let repositories = projects.with_file_name("repositories");
+    run_git(&repo, &["init", "-q"]);
+    let first = init(&subdir).spawn().unwrap();
+    let second = init(&repo).output().unwrap();
+    for output in [first.wait_with_output().unwrap(), second] {
+        assert_clean(&sentinels, &output, &sandbox, "init");
+        let (stdout, stderr) = common::text(&output);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(stdout.contains("Learning is off"));
+    }
+    let only_child = |path: &Path| {
+        let mut entries = fs::read_dir(path).unwrap();
+        let child = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        child
+    };
+    let state = only_child(&only_child(&projects));
+    let shared = only_child(&only_child(&repositories));
+    assert!(fyrr_storage::is_private_directory(
+        &shared.symlink_metadata().unwrap()
+    ));
+    let metadata = state.symlink_metadata().unwrap();
+    assert!(fyrr_storage::is_private_directory(&metadata));
+    assert!(fs::read_dir(&state).unwrap().next().is_none());
+    assert_eq!(fs::read_dir(&repo).unwrap().count(), 2);
+    assert!(fs::read_dir(&subdir).unwrap().next().is_none());
+    assert!(init(&repo).output().unwrap().status.success());
+    assert_eq!(
+        metadata.ino(),
+        only_child(&only_child(&projects)).metadata().unwrap().ino()
+    );
+
+    let refused = |command: &mut Command| {
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(78),
+            "{:?}",
+            common::text(&output)
+        );
+        assert_clean(&sentinels, &output, &sandbox, "refused init");
+    };
+    refused(init(&repo).env("XDG_STATE_HOME", subdir.join("state")));
+    assert!(fs::read_dir(&subdir).unwrap().next().is_none());
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    refused(&mut init(&repo));
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "seed",
+        ],
+    );
+    let linked = home.join("linked");
+    run_git(&repo, &["worktree", "add", "-q", "--detach", "../linked"]);
+    refused(init(&linked).env("XDG_STATE_HOME", repo.join("state")));
+    assert!(!repo.join("state").exists());
+    fs::write(repo.join("code"), "original").unwrap();
+    fs::write(linked.join("code"), "different").unwrap();
+    // First setup from the detached worktree also binds the primary checkout.
+    // No repeat from a sibling may fill a removed or damaged path slot.
+    let isolated = home.join("fresh-state");
+    let setup = || {
+        init(&linked)
+            .env("XDG_STATE_HOME", &isolated)
+            .output()
+            .unwrap()
+    };
+    let output = setup();
+    assert_clean(&sentinels, &output, &sandbox, "linked init");
+    assert!(output.status.success());
+    let slots = isolated.join("fyrr/mcp/projects");
+    assert_eq!(fs::read_dir(&slots).unwrap().count(), 2);
+    let primary = slots.join(state.parent().unwrap().file_name().unwrap());
+    let reservation = only_child(&primary);
+    assert_eq!(reservation.file_name(), state.file_name());
+    assert!(fyrr_storage::is_private_directory(
+        &reservation.symlink_metadata().unwrap()
+    ));
+    // Simulate interruption between the two mkdirs for the last peer.
+    // Only explicit setup can finish publishing the repository.
+    let repository = only_child(&slots.with_file_name("repositories"));
+    let pending = repository.with_extension("pending");
+    fs::rename(&repository, &pending).unwrap();
+    fs::remove_dir(&reservation).unwrap();
+    fs::rename(&primary, primary.with_extension("pending")).unwrap();
+    assert!(setup().status.success());
+    assert!(repository.is_dir() && !pending.exists());
+    assert_eq!(only_child(&primary), reservation);
+
+    fs::remove_dir(&reservation).unwrap();
+    assert!(setup().status.success());
+    assert!(fs::read_dir(&primary).unwrap().next().is_none());
+    fs::remove_dir(&primary).unwrap();
+    assert!(setup().status.success());
+    assert!(!primary.exists());
+    fs::remove_dir(only_child(&repository)).unwrap();
+    refused(init(&linked).env("XDG_STATE_HOME", &isolated));
+    fs::remove_dir(&repository).unwrap();
+    refused(init(&linked).env("XDG_STATE_HOME", &isolated));
+    assert!(!repository.exists() && !primary.exists());
+
+    let first = init(&linked).spawn().unwrap();
+    assert!(init(&repo).output().unwrap().status.success());
+    assert!(first.wait_with_output().unwrap().status.success());
+    assert_eq!(fs::read_dir(&projects).unwrap().count(), 2);
+    assert_eq!(only_child(&only_child(&repositories)), shared);
+    fs::write(shared.join("record"), "kept").unwrap();
+    let copy = home.join("copy");
+    fs::create_dir(&copy).unwrap();
+    fs::copy(linked.join(".git"), copy.join(".git")).unwrap();
+    refused(&mut init(&copy));
+    fs::remove_file(linked.join("code")).unwrap();
+    run_git(&repo, &["worktree", "remove", "../linked"]);
+    assert!(init(&repo).output().unwrap().status.success());
+    assert_eq!(fs::read_to_string(shared.join("record")).unwrap(), "kept");
+    run_git(&repo, &["clone", "-q", "--local", ".", "../clone"]);
+    let clone = home.join("clone");
+    assert!(init(&clone).output().unwrap().status.success());
+    assert_eq!(fs::read_dir(&repositories).unwrap().count(), 2);
+    fs::write(clone.join(".git/HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+    refused(&mut init(&clone));
+    fs::rename(&repo, home.join("original")).unwrap();
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-q"]);
+    refused(&mut init(&repo));
+    assert_eq!(fs::read_dir(&projects).unwrap().count(), 3);
+    run_git(&home, &["init", "-q"]);
+    refused(&mut init(&home));
+    refused(&mut init(&home.join(".git")));
+}
+
 #[test]
 fn response_truncation_counts_cannot_carry_private_values() {
     use fyrr_core::mcp::Truncation;
