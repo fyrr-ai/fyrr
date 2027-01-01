@@ -78,6 +78,32 @@ handler. The generated client still has no incoming calls. Revoking one
 reader's access to `rebound.js` hides its references and metadata from that
 reader while the other reader keeps the same view.
 
+Use `View.typescript_reads` for the subset of visible `reference` edges
+that read a value from another file. In [paint.ts](fixtures/ts_values/paint.ts),
+`shade` reads the imported constant and `palette.dusk` reads the same
+constant through a namespace. `ink.hue` contributes separate references
+for the object and its property. The shadowing parameter in `preview`
+has the same property type, but its receiver is local.
+
+scip-typescript 0.6.2 leaves the role unspecified even on writes.
+The query accepts a bare identifier or a simple dotted access as the
+entire variable initializer or a direct element of a returned array.
+The opening `[` must share a line with `return`. A line break inside
+a comment ends the return in `detached`. The elements in `sample` can
+start on the next line.
+Each token needs a unique compiler binding. For a property, the receiver
+must resolve to the same external file or name its module in SCIP.
+Files with parse errors or ambient declarations and other expression
+forms stay outside this check. TypeScript treats a `.ts` file with
+`.d.` in its name as a declaration file, including `paint.d.css.ts`.
+Directory names do not count. Calls and traversal are unchanged.
+
+To reproduce [values.scip](fixtures/ts_values/values.scip), run
+`scip-typescript index --output values.scip` in [ts_values](fixtures/ts_values)
+with Node.js 24.21.0, `@sourcegraph/scip-typescript` 0.6.2 and TypeScript
+6.0.3. Set the metadata's project root to `file:///workspace` before
+comparing the [hashes](fixtures/ts_values/sha256.json).
+
 The [publication replay](../code_publication/README.md) uses one grant for
 the whole tree. After the edit, the HTTP test publishes the
 [extracted sections](../code_symbols/README.md) of all eight files in a

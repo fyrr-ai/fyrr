@@ -27,6 +27,7 @@ class Syntax:
     functions: set[Span] = field(default_factory=set)  # stable function name tokens
     # Callee token -> absolute import token or relative module path.
     imported_calls: dict[Span, Span | str] = field(default_factory=dict)
+    _ts_values: dict[Span, Span | None] = field(default_factory=dict, init=False)
     _import_clauses: dict[Span, Span | str] = field(default_factory=dict, init=False)
 
 
@@ -43,7 +44,7 @@ class Index:
 
 def load(stamp, sources, parse, *, pins=None, artifact=None):
     """Use a trusted parser on the same bytes as the approved build manifest."""
-    from .syntax import syntax
+    from .syntax import syntax, ts_values
 
     require(stamp.revision and stamp.config and stamp.dependencies and len(pins or {}) <= 32)
     require(len(sources) <= 256 and sum(map(len, sources.values())) <= LIMIT)
@@ -52,7 +53,13 @@ def load(stamp, sources, parse, *, pins=None, artifact=None):
         built, digests, digest, data = artifact
         require(built == stamp)
         producer, documents = decode(data, sources, digests, digest)
-    trees = {path: syntax(path, parse(path, data)) for path, data in sources.items()}
+    trees = {}
+    for path, data in sources.items():
+        root = parse(path, data)
+        tree = syntax(path, root)
+        if tree and path in documents and documents[path][0] == "typescript":
+            tree._ts_values = ts_values(path, root)
+        trees[path] = tree
     # scip-python omits kinds. For both dynamic languages the definition
     # itself must also have a stable name, even for calls from another file.
     for path, (language, occurrences) in documents.items():
@@ -120,6 +127,32 @@ def _uses(occurrences):
         yield o, scopes[-1].span if scopes else None
 
 
+def _typescript_reads(values, occurrences, edges):
+    # scip-typescript reports role zero for reads, writes and imports alike.
+    # Accept only unspecified roles or ReadAccess, never a conflicting role.
+    symbols = {
+        o.span: o.symbol
+        for o in occurrences
+        if o.span in values and not o.definition and o.reference_roles in (0, 8)
+    }
+    bindings = {
+        e.use[2]: e
+        for e in edges
+        if e.kind == "reference" and e.target and e.target[:2] != e.use[:2] and e.use[2] in symbols
+    }
+    for span, edge in bindings.items():
+        receiver = values[span]
+        if receiver is not None:
+            # A local parameter can share an imported object's property type.
+            # Namespace receivers have a module symbol but no definition token.
+            if receiver in bindings:
+                if bindings[receiver].target[:2] != edge.target[:2]:
+                    continue
+            elif symbols.get(receiver) != symbols[span].rpartition("/")[0] + "/":
+                continue
+        yield edge
+
+
 def _unique_object(pairs):
     obj = dict(pairs)
     require(len(obj) == len(pairs))
@@ -133,6 +166,7 @@ class View:
         self.definitions: dict[Site, Occurrence] = {}
         self.edges: list[Edge] = []
         self.includes: dict[Site, Site] = {}
+        self.typescript_reads: list[Edge] = []
         targets: dict[tuple[Project, str], Site | None] = {}
         visible = {}
         grants = {
@@ -193,6 +227,7 @@ class View:
             )
             projects = (project, *indexes[project].pins)
             owners = {}
+            first = len(self.edges)
             for o, owner in _uses(occurrences):
                 caller = (project, path, owner) if owner else None
                 use = project, path, o.span
@@ -231,6 +266,10 @@ class View:
                     kind = "confirmed_call"
                     del calls[o.span]
                 self.edges.append(Edge(caller, use, target, kind))
+            if tree._ts_values and source.producer == ("scip-typescript", "0.6.2"):
+                self.typescript_reads.extend(
+                    _typescript_reads(tree._ts_values, occurrences, self.edges[first:])
+                )
             if source.compiler == "matched":
                 total = len(tree.calls)
                 self.coverage[project, path] = replace(
