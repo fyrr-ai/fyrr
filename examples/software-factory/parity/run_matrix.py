@@ -565,6 +565,31 @@ def rust_dispatch(rows, read, parse):
     )
 
 
+def c_include(view):
+    file = PROJECT, "meter.c"
+    coverage = view.coverage.get(file)
+    current = (
+        isinstance(coverage, graph.Coverage)
+        and coverage.revision == "meter.c"
+        and coverage.source_matches is True
+        and coverage.compiler == "matched"
+        and coverage.producer == ("clang", "21.1.8")
+        and coverage.language == "c"
+    )
+    # The quoted name selects the whole header, which has no symbol coverage of its own.
+    includes = getattr(view, "includes", None)
+    observed = [
+        current
+        and use == (*file, (10, 17))
+        and target == (PROJECT, "meter.h", (0, 18))
+        and all(type(offset) is int for offset in (*use[2], *target[2]))
+        for use, target in (includes.items() if isinstance(includes, dict) else ())
+    ]
+    row = check(2238, "Miss the quoted header or resolve it to a function", [True], observed)
+    row["metrics"]["incorrect_exact_edges"] = len(observed) - row["metrics"]["precision"][0]
+    return row
+
+
 def cpp_relationships(rows, view):
     file = PROJECT, "orders.cpp"
     run = *file, (244, 247)
@@ -1133,6 +1158,7 @@ def references(rows, files, read):
         files[key]["incorrect_exact_edges"] = resolved["metrics"]["incorrect_exact_edges"]
         files[key]["reference_source"] = path
 
+    rows["fyrr/a.c/include"] = c_include(views["a.c"])
     cpp_relationships(rows, views["a.cpp"])
     path, gold = CALLS["a.rs"]
     changed, second, _, edited = build("b", (".rs",))
