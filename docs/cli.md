@@ -305,7 +305,17 @@ pinned Git blob.
 **Full build only, needs v0.3.0.** Pass the exact GitHub blob URI from
 a search hit and a case-sensitive simple or dot-qualified name. Check that
 the URI points to the intended file. Other files can declare the same name.
-For example,
+If you know only the simple name,
+[search for it first](http-search.md#one-code-identifier).
+
+In the [GitHub connector](connectors/github.md) repository rule, set
+`code = true` and make sure a `code_paths` pattern matches the file when it
+is indexed. Without `code_paths`, even an indexed `.py` file is plain text
+and cannot answer. A nonempty `code_paths` replaces the default list of code
+suffixes. Include every code path you want to keep, and only approved files.
+Patterns match the whole case-sensitive path, and `*` also crosses directories.
+
+This example looks up `Cup.brew` in the file at `FILE_URI`.
 
 ```sh
 jq -nc --arg uri "$FILE_URI" '{file_uri:$uri,definition:"Cup.brew"}' | fyrr context read
