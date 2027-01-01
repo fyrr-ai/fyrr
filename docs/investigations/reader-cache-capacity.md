@@ -1,10 +1,12 @@
 # Reader cache capacity at one million rows
 
-Keep the current reader admission rule. With one quarter of the native
-cache, vector and hybrid searches delivered less than a fifth of stock
-throughput in all three runs over one million synthetic rows. Text search
-missed the throughput target twice. The experiment kept the full memory
-reservation, so it cannot establish a safe lower limit for opening a version.
+We recommend keeping the current reader admission rule. The owner decides
+whether the memory savings justify slower searches. With one quarter of the
+native cache, vector and hybrid searches delivered less than a fifth of
+stock throughput in all three runs over one million synthetic rows. Text
+search missed the p95 target once and the throughput target twice. The
+experiment kept the full memory reservation, so it cannot establish a safe
+lower limit for opening a version.
 
 ## What changed
 
@@ -96,7 +98,9 @@ as stock at ANN p95. Stock recorded 66,715, 66,751 and 682
 mirror hits per serial ANN query in block order. Hybrid recorded 989,
 1,133 and 67,058. The first search using vectors did most of the reads.
 ANN and hybrid shared vectors, and concurrent clients repeated serial
-queries. Both reuse and concurrency can affect the result.
+queries. At half capacity, median serial ANN latency and concurrent
+throughput were both lower than stock, but the changing order and reuse
+prevent attributing the faster serial searches to cache size alone.
 
 All 23,490 replies matched the first stock reply for each of 846 search
 and query pairs, including warm-up. We compared 234,900 hits in order by
@@ -107,21 +111,30 @@ publication, current data and no degradation.
 ## Reproduce the comparison
 
 Use commit `f1fa554992062195bfc17d92a2fb4ff8825ae789` for both binaries.
-The run used Rust 1.100.1, Lance 15.0.0, CPython 3.14.4 and NumPy 2.3.5 on Linux
-with an Intel Core i9-12900H and 20 logical CPUs. Store and mirror shared one
-local ext4 device. Save the unmodified binary as `$stock`. In a disposable
-copy of [bench-query](../../scripts/bench-query), set `MAINTAIN_RUNS = 0`
-and make `instance()` return `None` to skip host metadata lookup.
+The run used Rust 1.100.1 and Lance 15.0.0 on Linux with an Intel Core
+i9-12900H and 20 logical CPUs. Store and mirror shared one local ext4 device.
+Run from the repository root with CPython 3.14.4 and NumPy 2.3.5 available
+to `python3`. The measured build also used `--offline` with a populated
+Cargo cache. The wrapper skips explicit maintenance and host metadata
+lookup for this [bench-query](../../scripts/bench-query) load only.
 
 ```sh
+set -e
 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-  scripts/cargo build --locked --offline --release -p fyrr --bin fyrr
-stock="$PWD/target/release/fyrr-stock"
+  scripts/cargo build --locked --release -p fyrr --bin fyrr
+trial="$(mktemp -d "$PWD/target/cache-trial.XXXXXXXX")"
+stock="$trial/fyrr-stock"
 cp target/release/fyrr "$stock"
-new_dir="$(mktemp -d "$PWD/target/cache-trial.XXXXXXXX")/load"
-scripts/bench-query load --dataset synthetic --work "$new_dir" --binary "$stock" \
+new_dir="$trial/load"
+python3 - load --dataset synthetic --work "$new_dir" --binary "$stock" \
   --rows 1000000 --dimensions 1024 --queries 250 --storage local \
-  --write-rows 2000 --write-clients 4 --writer-threads 4
+  --write-rows 2000 --write-clients 4 --writer-threads 4 <<'PY'
+import runpy
+
+main = runpy.run_path("scripts/bench-query")["main"]
+main.__globals__.update(MAINTAIN_RUNS=0, instance=lambda: None)
+main()
+PY
 ```
 
 Seed 1729 generates 64 vector clusters and passages of 24 words from a
@@ -163,11 +176,27 @@ the readiness states above before sending requests.
 | 3 | 50, 25, 100, 10, stock | hybrid, BM25, ANN |
 
 Use `Work` and `Reader` from the script to drive the passes. Generate
-`Synthetic(1024, 282).queries()` (seed 4242) and send each
-`request_body(lane, query, "strong")` with `Reader.query` over loopback
-HTTP. Ask for ten metadata hits for one subject. Use two words for BM25,
-a supplied vector for ANN and both for hybrid. For each search, run the
-following passes in order.
+queries with seed 4242 and convert each NumPy vector to a list for JSON.
+
+```python
+import runpy
+
+bench = runpy.run_path("scripts/bench-query")
+queries = [
+    [qid, text, vector.tolist()]
+    for qid, text, vector in bench["Synthetic"](1024, 282).queries()
+]
+bodies = {
+    lane: [bench["request_body"](lane, query, "strong") for query in queries]
+    for lane in bench["LANES"]
+}
+```
+
+Verify that `queries[:250]` matches the JSON in `$new_dir/queries.json.gz`.
+Send each body with `Reader.query` over loopback HTTP for one subject.
+The requests ask for ten metadata hits using two words for BM25, a supplied
+vector for ANN and both for hybrid. For each search, run the following
+passes in order.
 
 1. Warm up serially with q250 through q281.
 2. Time q0 through q249 serially. Start after connecting and stop after
