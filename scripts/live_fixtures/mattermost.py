@@ -1,4 +1,4 @@
-"""Read two public Mattermost channels as a non-admin account."""
+"""Discover a third public Mattermost channel as a non-admin account."""
 
 import secrets
 from contextlib import contextmanager
@@ -67,12 +67,21 @@ def fixture(work: Path, marker: str):
         private = post("channels", team_id=team, name="staff", display_name="Staff", type="P")["id"]
         post("posts", channel_id=private, message=f"Private {marker}")
         token = post(f"users/{reader}/tokens", description="Index")["token"]
-        session.headers["Authorization"] = "Bearer " + token
         denied = session.get(
-            f"{url}/api/v4/channels/{private}/posts", timeout=15, allow_redirects=False
+            f"{url}/api/v4/channels/{private}/posts",
+            headers={"Authorization": "Bearer " + token},
+            timeout=15,
+            allow_redirects=False,
         )
         if denied.status_code not in (403, 404):
             raise AssertionError("Private channel must be inaccessible")
+
+        def add_channel():
+            new = post("channels", team_id=team, name="plans", display_name="Plans", type="O")["id"]
+            post(f"channels/{new}/members", user_id=reader)
+            post("posts", channel_id=new, message=f"Plans {marker}")
+            return "plans", "mattermost-window"
+
         settings = {"api_endpoint": url, "token": {"env": "FYRR_MATTERMOST_TOKEN"}}
         scope = {"team_id": team, "include": ["*"]}
-        yield settings, scope, {"FYRR_MATTERMOST_TOKEN": token}, None, None, None
+        yield settings, scope, {"FYRR_MATTERMOST_TOKEN": token}, None, None, None, add_channel

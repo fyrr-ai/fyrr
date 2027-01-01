@@ -125,7 +125,9 @@ retrying. A standalone `channel_id` run also fails if its history shifts.
 
 The daily Docker check uses a non-admin account that cannot open a private
 channel. A fixed reader finds a thread reply and a standalone post in two
-different public channels. An outsider finds neither.
+different public channels. The check then creates a third public channel
+and adds the account to it. On the next sync, the reader finds the new
+post and both original results. An outsider finds none of them.
 
 1. Start [Mattermost Docker Preview](https://docs.mattermost.com/deployment-guide/quick-start-evaluation/docker-preview)
    on loopback. Create a team, a public channel and a test account. In the
