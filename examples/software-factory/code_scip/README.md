@@ -134,12 +134,66 @@ SCIP reports `service.retry` for both imports. Only `from service import retry`
 gets a reference. The fallback import from `alternate` and imports through
 this conditional re-export have no confirmed target.
 
+For a cross-file Python value, a bare name needs one source in scope
+and a matching SCIP symbol at an unconditional import. A conditional
+import alone cannot prove a later use, even if the branch always runs.
+In [scopes.py](fixtures/values/scopes.py), `step` can take the builtin
+`anext`. In a class body, only the first iterable of a comprehension or
+generator expression sees the class bindings. In
+[bindings.py](fixtures/values/bindings.py), the lambda default in
+`Direct.pick` sees the class import, while its body sees the module
+import. The final `case` captures `retry` and leaves `work` unchanged.
+The parser can mistake a `match` statement for an annotated assignment
+and read later statements in the case as unconditional. The graph treats
+names in the resulting constrained type as possible writes. From that
+point on, imports cannot prove later values and definitions cannot
+serve as reference targets. This can hide valid references.
+
+In [client.py](fixtures/values/client.py),
+both imports of `work` resolve, but `handler = work` has no exact target.
+The parameter `work` in `pick` still resolves. For `alternate.retry`, the
+receiver must come from a single plain module import and its SCIP symbol
+must own the definition. In `step`, the graph still resolves `direct`
+from before the `match`. It withholds both `anext` and `service.retry`.
+The graph can also omit valid module aliases, re-exports,
+quoted annotations and other cross-file attributes.
+
+Competing writes in one scope can invalidate even a same-file reference.
+In [writes.py](fixtures/values/writes.py), `:=` in a parameter default
+rebinds `changed` in the enclosing scope. The lambda body writes its own
+`stable`. Inside a class, the graph withholds imported values and calls
+when Python can mangle the name. In `K`, binding `__w` also makes an
+explicit use of `_K__w` uncertain. The two module-level imports remain
+distinct. In `_K.items`, the first iterable reads the module imports,
+while the element reads the comprehension's private loop variable.
+Type parameters of generic functions, classes and type aliases can
+also shadow an import within the declaration.
+
+If the Python parser reports an error, the graph keeps syntax coverage
+and can still check explicit import clauses. It withholds later imported
+values and references to definitions in that file. For example, the
+parser misses writes in the valid loop in [recovered.py](fixtures/values/recovered.py).
+
+The graph treats names declared `global` or `nonlocal` conservatively
+throughout the file. It does not simulate control flow or dynamic writes.
+Conditional definitions in the same file and package attributes replaced
+by submodules can still give incorrect targets.
+
+In [stars.py](fixtures/values/stars.py), `before` and `after` both take
+`alternate.retry`. Before a later `import *`, only direct assignments at
+module level can establish such a use. A generator or loop can see a
+different binding later. After the wildcard, an unconditional named
+import can restore the binding for subsequent uses.
+
 To reproduce [py.scip](fixtures/matrix/py.scip), copy the matrix's nine
 `.py` files to an empty directory, preserving `api/`. In that directory,
 use `@sourcegraph/scip-python` 0.6.8 with an empty environment file
 (`env.json` containing `[]`). Run `scip-python index --project-name service
 --project-version 1 --environment env.json --output py.scip`. Normalize
 the SCIP metadata's project root to `file:///workspace` before hashing.
+For [values.scip](fixtures/values/values.scip), repeat in a separate empty
+directory with the eleven [value fixtures](fixtures/values) and change the
+output name to `values.scip`.
 
 The [parity replay](../parity/MATRIX.md) also checks Clang and Go compiler
 excerpts. To reproduce them from the repository root on x86-64 Linux, use

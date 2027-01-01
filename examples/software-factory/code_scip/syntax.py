@@ -1,6 +1,7 @@
 """Compare the pinned grammars' default tags with a walk of the same tree."""
 
-from collections import Counter
+from bisect import bisect_left
+from collections import defaultdict
 from pathlib import Path
 
 import tree_sitter_bash as bash
@@ -83,10 +84,17 @@ _PY_BINDINGS = """
 (class_definition name: (identifier) @bind)
 (aliased_import alias: (identifier) @bind)
 (import_statement name: (dotted_name . (identifier) @bind))
+(module (import_statement name: (dotted_name . (identifier) @plain .)))
+(global_statement (identifier) @escape)
+(nonlocal_statement (identifier) @escape)
 (import_from_statement name: (dotted_name . (identifier) @bind))
 (import_from_statement) @from
 (wildcard_import) @wildcard
 (case_clause (case_pattern) @bind)
+(assignment type: (type (constrained_type) @pattern))
+(function_definition type_parameters: (type_parameter (type) @formal))
+(class_definition type_parameters: (type_parameter (type) @formal))
+(type_alias_statement left: (type (generic_type (type_parameter (type) @formal))))
 (type_alias_statement left: (type [(identifier) @bind (generic_type . (identifier) @bind)]))
 (assignment left: (_) @bind)
 (augmented_assignment left: (_) @bind)
@@ -120,16 +128,81 @@ _BINDINGS = {
     ".js": Query(_TS, _JS_BINDINGS),
     ".jsx": Query(_TSX, _JS_BINDINGS),
 }
+_COMPREHENSIONS = {
+    "list_comprehension",
+    "set_comprehension",
+    "dictionary_comprehension",
+    "generator_expression",
+}
+_GENERIC_DECLARATIONS = {"function_definition", "class_definition", "type_alias_statement"}
 
 
-def _bindings(root, path):
+def _body(node, root):
+    # Parameter names belong to the function, but assignment expressions
+    # in defaults and annotations write in the enclosing scope.
+    walrus = node.parent and node.parent.type == "named_expression"
+    child = None
+    type_parameter = False
+    while node != root:
+        if node.type == "block" and node.parent.type in ("function_definition", "class_definition"):
+            return node
+        if node.type == "parameters" and not walrus:
+            return node.parent.child_by_field_name("body")
+        if node.type == "lambda_parameters" and not walrus:
+            return node.parent
+        if node.type in _COMPREHENSIONS and not walrus:
+            return node
+        if node.type == "type_parameter" and not walrus:
+            type_parameter = True
+        if type_parameter and node.type in _GENERIC_DECLARATIONS:
+            return node
+        if node.type == "lambda" and child == node.child_by_field_name("body"):
+            return node
+        child, node = node, node.parent
+    return root
+
+
+def _private_name(node):
+    text = node.text
+    return text and text.startswith(b"__") and not text.endswith(b"__")
+
+
+def _mangled_name(node, prefixes):
+    # A private binding in K also shadows an explicit _K__name. Cache the
+    # innermost class prefix along shared paths through nested functions.
+    scope = node.parent
+    path = []
+    while scope not in prefixes:
+        if scope.type in ("block", "type_parameter") and scope.parent.type == "class_definition":
+            name = scope.parent.child_by_field_name("name")
+            prefix = name.text.lstrip(b"_") if name and name.text else b""
+            prefixes[scope] = b"_" + prefix if prefix else b""
+            break
+        path.append(scope)
+        scope = scope.parent
+    prefix = prefixes[scope]
+    for parent in path:
+        prefixes[parent] = prefix
+    return prefix + node.text
+
+
+def _bindings(root, path, tree):
     suffix = path.suffix
     if suffix not in _BINDINGS:
-        return set(), {}, {}
+        return set(), {}, {}, {}
     captures = QueryCursor(_BINDINGS[suffix]).captures(root)
+    # A match can silently parse as an annotated assignment. Subsequent
+    # statements can look top-level even when indented under a case.
+    patterns = captures.get("pattern", [])
+    reliable_end = min((n.start_byte for n in patterns), default=root.end_byte)
+    if patterns:
+        tree._recovered_from = reliable_end
     imports = {}
-    clauses = {}
-    for statement in captures.get("from", []):
+    named = {}
+    escaped = {n.text for n in captures.get("escape", [])}
+    value_imports: dict[bytes | None, dict] = {}
+    wildcards = sorted(n.start_byte for n in captures.get("wildcard", []))
+    for statement in sorted(captures.get("from", []), key=lambda n: n.start_byte):
         module = statement.child_by_field_name("module_name")
         if not module:
             continue
@@ -146,22 +219,52 @@ def _bindings(root, path):
                 if n.type == "identifier" and n.text
             ]
             origin = "/".join((*parents, *names)) if parents else ""
+        body = _body(statement, root)
+        module_name = module.text
+        stars = wildcards if body == root else ()
+        pos = bisect_left(stars, statement.start_byte)
+        next_star = stars[pos] if pos < len(stars) else None
         for name in statement.children_by_field_name("name"):
             # SCIP spans the whole "name as alias". A later binding of the
             # same local name must not change this clause's source module.
-            clauses[name.byte_range] = origin
+            tree._import_clauses[name.byte_range] = origin
             local = name.child_by_field_name("alias") or name
+            named[local.byte_range] = local.text
             imports[local.text] = origin
-    if "wildcard" in captures:
-        return None, {}, clauses
+            # A local name may come from different modules in the same scope.
+            # Keep the actual clause so the compiler identities can be compared.
+            bindings = value_imports.setdefault(local.text, {}).setdefault(body, {})
+            imported = name.child_by_field_name("name") or name
+            sites = bindings.setdefault((module_name, imported.text), [])
+            # A conditional import competes with other bindings but may never
+            # run, leaving a builtin or an enclosing name in place.
+            if statement.parent == body and statement.start_byte < reliable_end:
+                sites.append((name.byte_range, next_star))
+    if suffix == ".py" and root.has_error:
+        # A recovered tree can miss writes. Keep explicit import clauses,
+        # but neither infer later uses nor vouch for this file's definitions.
+        tree._recovered_from = 0
+        return None, {}, {}, {}
     pending = captures.get("bind", [])
-    counts: Counter[bytes] = Counter()
+    # Type parameters bind only the name before a bound or constraint.
+    for formal in captures.get("formal", []):
+        while formal.type in ("type", "constrained_type"):
+            formal = formal.named_child(0)
+        pending.append(formal)
+    # Treat every name in the folded pattern as a possible write.
+    while patterns:
+        node = patterns.pop()
+        if node.type == "identifier":
+            pending.append(node)
+        else:
+            patterns.extend(node.named_children)
+    bound: dict[bytes, list] = defaultdict(list)
     while pending:
         node = pending.pop()
         if node.type in ("identifier", "type_identifier", "shorthand_property_identifier_pattern"):
             text = node.text
             if text is not None:
-                counts[text] += 1
+                bound[text].append(node)
         elif node.type in ("default_parameter", "typed_default_parameter"):
             pending.extend(node.children_by_field_name("name"))
         elif node.type in ("assignment_pattern", "object_assignment_pattern"):
@@ -174,7 +277,120 @@ def _bindings(root, path):
             "subscript_expression",
         ):
             pending.extend(node.named_children)
-    return {name for name, count in counts.items() if count > 1}, imports, clauses
+    if suffix == ".py":
+        prefixes = {root: b""}
+        for text, nodes in bound.items():
+            if not _private_name(nodes[0]):
+                continue
+            for node in nodes:
+                # Only record collisions with spellings already in the file.
+                alias = _mangled_name(node, prefixes)
+                if alias != text and alias in bound:
+                    bound[alias].append(node)
+                    if node.parent.type in ("global_statement", "nonlocal_statement"):
+                        escaped.add(alias)
+    rebound = {text for text, sites in bound.items() if len(sites) > 1}
+    if suffix != ".py":
+        return rebound, {}, {}, {}
+
+    # All writes in a scope compete with the imported name. Global and
+    # nonlocal writes can escape their scope, so withhold that name file-wide.
+    for text, nodes in bound.items():
+        if text in escaped:
+            value_imports.pop(text, None)
+            tree._unstable.update(n.byte_range for n in nodes)
+        elif text in rebound or wildcards:
+            writes = defaultdict(list)
+            for node in nodes:
+                # A mangled alias competes with the explicit spelling but
+                # cannot prove a reference to it.
+                if named.get(node.byte_range) != text:
+                    writes[_body(node, root)].append(node.byte_range)
+            for body, spans in writes.items():
+                scopes = value_imports.get(text)
+                if (
+                    len(spans) > 1
+                    or (scopes and body in scopes)
+                    or (body == root and wildcards and spans[0][0] < wildcards[-1])
+                ):
+                    tree._unstable.update(spans)
+                if scopes is not None:
+                    # A shadowing parameter also stops lookup in outer scopes.
+                    scopes[body] = {}
+    if wildcards:
+        return None, {}, value_imports, {}
+    plain = {
+        n.text: n.start_byte
+        for n in captures.get("plain", [])
+        if n.start_byte < reliable_end and n.text not in rebound
+    }
+    return rebound, imports, value_imports, plain
+
+
+def _value_clause(bindings, use, node, root):
+    if len(bindings) != 1:
+        return None
+    (sites,) = bindings.values()
+    pos = bisect_left(sites, use, key=lambda site: site[0])
+    if not pos:
+        return None
+    clause, next_star = sites[pos - 1]
+    # Before a wildcard, prove only immediate module assignments. Other
+    # expressions can run later or more than once.
+    if next_star is not None and (
+        use[0] > next_star or node.type != "assignment" or node.parent.parent != root
+    ):
+        return None
+    return clause
+
+
+def _import_values(node, children, imports, active, tree, in_class):
+    # The walk visits siblings right to left. Keep the enclosing scopes
+    # instead of climbing back to the module for every identifier.
+    while node.start_byte < active[-1][0].start_byte:
+        active.pop()
+    kind = node.type
+    if kind == "lambda":
+        # Defaults are evaluated in the enclosing scope.
+        active.append((node, node.child_by_field_name("parameters")))
+    elif (
+        (kind == "block" and node.parent.type in ("function_definition", "class_definition"))
+        or kind == "type_alias_statement"
+        or (kind in _GENERIC_DECLARATIONS and node.child_by_field_name("type_parameters"))
+    ):
+        active.append((node, None))
+    elif kind in _COMPREHENSIONS:
+        # Only the first iterable is evaluated in the enclosing scope.
+        first = next((c for c in children if c.type == "for_in_clause"), None)
+        active.append((node, first and first.child_by_field_name("right")))
+    if kind in ("dotted_name", "aliased_import"):
+        return
+    for name in children:
+        if name.type != "identifier" or name.text not in imports:
+            continue
+        if in_class and _private_name(name):
+            continue
+        if kind == "attribute" and node.child_by_field_name("attribute") == name:
+            continue
+        if kind == "keyword_argument" and node.child_by_field_name("name") == name:
+            continue
+        scopes = imports[name.text]
+        nested = False
+        for scope, outer in reversed(active):
+            if outer and outer.start_byte <= name.start_byte < outer.end_byte:
+                continue
+            # Nested scopes do not close over a class body.
+            if scope not in scopes or (
+                nested and scope.parent and scope.parent.type == "class_definition"
+            ):
+                # Annotation scopes can see an enclosing class.
+                if scope.type not in _GENERIC_DECLARATIONS:
+                    nested = True
+                continue
+            clause = _value_clause(scopes[scope], name.byte_range, node, active[0][0])
+            if clause is not None:
+                tree._import_values[name.byte_range] = clause
+            break
 
 
 _TS_VALUES = Query(
@@ -314,9 +530,11 @@ def syntax(path, root):
     suffix = path.suffix
     grammar = GRAMMARS[suffix]
     tags = QueryCursor(_TAGS[grammar]).captures(root) if grammar in _TAGS else {}
-    rebound, imports, clauses = _bindings(root, path)
+    result = Syntax({}, {})
+    rebound, imports, value_imports, plain = _bindings(root, path, result)
     stable = not root.has_error and rebound is not None
     imported_calls = {}
+    active = [(root, None)]
     tagged_definitions = {
         # C and C++ tag the declarator inside a function definition.
         (
@@ -335,12 +553,32 @@ def syntax(path, root):
         (node.parent if grammar == _JAVA and node.parent else node).byte_range
         for node in tags.get("reference.send" if grammar == _CS else "reference.call", ())
     }
-    definitions, calls = {}, {}
+    definitions, calls = result.definitions, result.calls
     functions, tagged = set(), set()
-    pending = [root]
+    pending = [(root, False)]
     while pending:
-        node = pending.pop()
-        pending.extend(node.named_children)
+        node, in_class = pending.pop()
+        # Python mangles private names even inside nested method bodies.
+        if grammar == _PYTHON and node.type == "block" and node.parent.type == "class_definition":
+            in_class = True
+        children = node.named_children
+        for child in children:
+            pending.append((child, in_class))
+        if value_imports:
+            _import_values(node, children, value_imports, active, result, in_class)
+        if plain and node.type == "attribute":
+            obj = node.child_by_field_name("object")
+            attr = node.child_by_field_name("attribute")
+            if (
+                obj
+                and attr
+                and obj.type == "identifier"
+                and obj.text in plain
+                and plain[obj.text] < obj.start_byte
+                and not (in_class and (_private_name(obj) or _private_name(attr)))
+            ):
+                # The receiver's SCIP symbol must own the attribute.
+                result._import_clauses[attr.byte_range] = obj.byte_range
         if node.type in (
             "function_item",
             "function_definition",
@@ -372,19 +610,17 @@ def syntax(path, root):
         target, direct = _callee(node, grammar)
         if target:
             direct = direct and stable and target.text not in rebound
+            if direct and in_class and _private_name(target):
+                direct = False
             calls[target.byte_range] = direct
             if direct and target.text in imports:
                 imported_calls[target.byte_range] = imports[target.text]
             if node.byte_range in expressions:
                 tagged.add(target.byte_range)
     # C, C++ and the pinned TypeScript wheels have no call query.
-    result = Syntax(
-        definitions,
-        calls,
-        tagged_definitions,
-        None if grammar not in _TAGS or grammar in (_TS, _TSX, _C, _CPP) else tagged,
-        functions,
-        imported_calls,
-    )
-    result._import_clauses = clauses
+    result.tagged_definitions = tagged_definitions
+    if grammar in _TAGS and grammar not in (_TS, _TSX, _C, _CPP):
+        result.tagged_calls = tagged
+    result.functions = functions
+    result.imported_calls = imported_calls
     return result

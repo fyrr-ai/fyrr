@@ -383,6 +383,101 @@ def test_syntax():
     assert all(e.kind == "possible_invocation" and e.target is None for e in graph.edges)
 
 
+def test_python_import_values():
+    folder = FIX / "values"
+    hashes = json.loads((folder / "sha256.json").read_bytes())
+    sources = {p: (folder / p).read_bytes() for p in hashes if p.endswith(".py")}
+    build = A, hashes, hashes["values.scip"], (folder / "values.scip").read_bytes()
+    graph = view(load(A, sources, parse, artifact=build))
+    # Both aliased imports of work resolve, but neither proves the later value.
+    # The unaliased fallback, conditional re-export and wildcard also stay unknown.
+    service = site(graph, "service/retry().")
+    alternate = site(graph, "alternate/retry().")
+    assert {(e.use[1:], e.target) for e in graph.edges} == {
+        # Lambda defaults see the class, bodies see the module. The fallback
+        # default and both occurrences of the captured retry stay uncertain.
+        (("bindings.py", (20, 25)), service),
+        (("bindings.py", (46, 59)), service),
+        (("bindings.py", (102, 115)), alternate),
+        (("bindings.py", (141, 145)), alternate),  # Direct.pick default
+        (("bindings.py", (155, 159)), service),
+        (("bindings.py", (264, 277)), service),
+        (("bindings.py", (332, 345)), alternate),
+        (("bindings.py", (385, 389)), service),
+        (("bindings.py", (479, 483)), service),  # unrelated work in the case
+        (("client.py", (74, 89)), service),
+        (("client.py", (120, 133)), service),
+        (("client.py", (180, 193)), alternate),
+        (("client.py", (229, 235)), service),  # direct
+        (("client.py", (254, 259)), alternate),  # alternate.retry
+        (("client.py", (289, 293)), site(graph, "client/pick().(work)")),
+        (("client.py", (295, 301)), service),
+        # The parser loses the case indentation. The clause still resolves,
+        # but neither anext nor service.retry has an unconditional import.
+        (("client.py", (355, 360)), None),  # print
+        (("client.py", (470, 484)), service),
+        (("client.py", (500, 506)), service),  # earlier direct
+        (("compat.py", (29, 34)), service),
+        # A generator and a repeated loop body can see the wildcard's binding.
+        (("deferred.py", (22, 27)), alternate),
+        # Only the named imports survive the competing definitions, module
+        # aliases, conditional re-export and quoted annotation.
+        (("proofs.py", (87, 101)), service),
+        (("proofs.py", (126, 141)), service),
+        (("proofs.py", (166, 179)), service),
+        (("proofs.py", (552, 556)), site(graph, "client/pick().")),  # client.hidden stays uncertain
+        # The import clause survives a parse error. Neither the loop's
+        # bindings nor references to recovered.retry can be confirmed.
+        (("recovered.py", (20, 37)), service),
+        # A skipped import can leave the builtin anext or the outer retry.
+        (("scopes.py", (22, 35)), alternate),
+        (("scopes.py", (56, 61)), service),
+        (("scopes.py", (82, 95)), service),
+        (("scopes.py", (172, 186)), service),
+        (("scopes.py", (211, 216)), service),  # default
+        (("scopes.py", (294, 299)), alternate),
+        (("scopes.py", (347, 360)), alternate),
+        # Only the first iterable shares the class body's binding.
+        (("scopes.py", (375, 379)), alternate),  # direct
+        (("scopes.py", (405, 409)), alternate),  # first
+        (("stars.py", (22, 27)), alternate),
+        (("stars.py", (38, 43)), alternate),  # before the wildcard
+        # Neither retry nor direct has a proven source until the named imports.
+        (("stars.py", (201, 206)), alternate),
+        (("stars.py", (241, 256)), service),
+        (("stars.py", (280, 285)), alternate),  # after the re-import
+        (("stars.py", (295, 301)), service),
+        (("stars.py", (339, 344)), site(graph, "stars/local().")),
+        (("writes.py", (39, 53)), alternate),
+        (("writes.py", (102, 114)), service),
+        (("writes.py", (135, 151)), service),
+        (("writes.py", (172, 187)), service),
+        # __w and _K__w collide in K, but stay distinct at module scope.
+        (("writes.py", (239, 251)), service),
+        (("writes.py", (386, 389)), service),
+        (("writes.py", (391, 396)), alternate),
+        # The default writes changed at module scope, the lambda writes a local.
+        (("writes.py", (407, 413)), service),
+        # The first iterable sees the imports. The element reads the loop target.
+        (("writes.py", (481, 487)), service),
+        (("writes.py", (489, 494)), alternate),
+    }
+    assert [e for e in graph.edges if e.kind != "reference"] == [
+        Edge(None, (APP, "client.py", (355, 360)), None, "possible_invocation")
+    ]
+
+    # Keep Python 3.12 syntax out of the Python 3.11 fixture sources.
+    generic = b"""from service import retry as _K__w
+class K:
+    type Alias[__w] = _K__w
+    def pick[__w](self): return _K__w
+    def keep[__z](self): return _K__w
+"""
+    tree = load(A, {"generic.py": generic}, parse).syntax["generic.py"]
+    start = generic.rindex(b"_K__w")
+    assert tree and set(tree._import_values) == {(start, start + 5)}
+
+
 def test_matrix():
     indexes = matrix()
     indexes[SERVICE] = load(
