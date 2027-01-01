@@ -948,7 +948,22 @@ def references(rows, files, read):
     path, gold = CALLS["a.rs"]
     changed, second, _, edited = build("b", (".rs",))
     walks(rows, rust, changed, python, web, views["a.go"])
-    extra = rust.coverage.get((PROJECT, "src/extra.rs"))
+
+    def syntax_only(view, revision):
+        file = PROJECT, "src/extra.rs"
+        extra = view.coverage.get(file)
+        return (
+            extra is not None
+            and extra.revision == revision
+            and extra.source_matches
+            and extra.compiler == "missing"
+            and extra.semantic_coverage is None
+            and extra.syntax_coverage == (1, 1)
+            and not any(site[:2] == file for site in view.definitions)
+            and [e for e in view.edges if e.use[:2] == file]
+            == [graph.Edge(None, (*file, (13, 18)), None, "possible_invocation")]
+        )
+
     original = rust.coverage.get((PROJECT, path))
     try:
         graph.load(index.stamp, edited, parse, artifact=manifest)
@@ -959,11 +974,10 @@ def references(rows, files, read):
     task(
         rows,
         "scip_ingest",
-        partial=extra is not None
-        and extra.compiler == "missing"
-        and extra.semantic_coverage is None
-        and original is not None
-        and original.compiler == "matched",
+        partial=original is not None
+        and original.compiler == "matched"
+        and syntax_only(rust, "a")
+        and syntax_only(changed, "b"),
         stale=rejected and manifest is not None and second.producer is not None,
     )
     old = graph.View({PROJECT: index}, {PROJECT: second.stamp}, lambda *_: True)
