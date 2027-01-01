@@ -634,25 +634,36 @@ def snapshot(fetch, files, revision, version, notebook_version):
     return docs
 
 
-def read(context, binary, **request):
-    data = b""
+def read(context, binary, *, doc=None, **request):
+    if doc is not None:
+        request = {"uri": doc["source_uri"]}
+    parts = []
     first_cursor = None
     for _ in range(64):
         [item] = context(binary, **request)
         assert item["status"] == "ok"
-        data += item["text"].encode()
+        parts.append(item)
         if not item["truncated"]:
-            return data, first_cursor
+            if doc is not None:
+                assert all(p["text"] and p["uri"] == doc["source_uri"] for p in parts)
+                check_records(doc, parts)
+            return b"".join(p["text"].encode() for p in parts), first_cursor
         first_cursor = first_cursor or item["next_cursor"]
         request = {"cursor": item["next_cursor"]}
     raise AssertionError("too many pages")
 
 
-def check_file_pages(context, binary, doc, data):
+def check_records(doc, parts):
     def records(parts):
         for key, group in groupby(parts, lambda p: (p["record_id"], p["revision"])):
             yield key, b"".join(p["text"].encode() for p in group)
 
+    merged = list(records(parts))
+    assert merged == list(records(doc["records"]))
+    return merged
+
+
+def check_file_pages(context, binary, doc, data):
     uri = doc["source_uri"]
     assert doc["connector_map"]["blob_sha"] == blob_sha(data)
     assert context(binary, file_uri=uri) == [{"status": "unavailable"}]
@@ -673,9 +684,8 @@ def check_file_pages(context, binary, doc, data):
             first = item["next_cursor"]
     else:
         raise AssertionError("too many file pages")
-    merged = list(records(parts))
+    merged = check_records(doc, parts)
     assert first and len(merged) > 64 and len(parts) > len(merged)
-    assert merged == list(records(doc["records"]))
     assert b"".join(text for _, text in merged) == data
     return first
 
@@ -684,7 +694,7 @@ def check_cli(context, docs, files, binaries):
     # A URI crosses section boundaries. A citation stops at the end of one record.
     for path, doc in docs.items():
         for binary in binaries:
-            data, _ = read(context, binary, uri=doc["source_uri"])
+            data, _ = read(context, binary, doc=doc)
             assert data == files[path][1].data, path
 
     refs = {}
@@ -772,7 +782,7 @@ def test_producer(tmp_path):
             check_file(doc, file, edited, lang, "ts-7")
             for binary in binaries:
                 assert context(binary, uri=docs[book]["source_uri"]) == [{"status": "unavailable"}]
-                assert read(context, binary, uri=corrected["source_uri"])[0] == files[book][1].data
+                assert read(context, binary, doc=corrected)[0] == files[book][1].data
                 assert context(binary, evidence_ref=refs["inner.py"][0]) == [{"status": "changed"}]
                 assert context(binary, cursor=refs["nested.rs"][1]) == [{"status": "stale_cursor"}]
                 assert context(binary, cursor=page["next_cursor"]) == [{"status": "stale_cursor"}]
