@@ -722,6 +722,12 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
     let clone = sandbox.output().join("clone");
     let id = HANDOFF_ID;
     let save = ["remember", "--id", id];
+    let list = ["remember", "--list"];
+    let empty = json!({"findings":[]});
+    assert_eq!(
+        run(&list, &finding, EXIT_CONFIG)["error"],
+        "configuration_invalid"
+    );
     assert_eq!(
         run(&save, &finding, EXIT_CONFIG)["error"],
         "configuration_invalid"
@@ -734,15 +740,64 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
     assert_eq!(run_at(&linked, &save, &finding, 0), saved);
     let recall = ["recall", id];
     let denied = json!({"error":"withheld"});
+    let first = json!({"findings":[saved]});
+    assert_eq!(run_at(&clone, &list, "", 0), empty);
+    assert_eq!(run(&list, "not JSON", 0), first);
+    assert_eq!(run(&["remember", "--list", "--after", id], "", 0), empty);
+    assert_eq!(
+        run(&["remember", "--list", "--after", "bad"], "", 2)["error"],
+        "invalid_input"
+    );
+    // A misplaced cursor must never turn a page request into an edit.
+    for mode in [
+        &["--withdraw", "1"][..],
+        &["--replace", "1"],
+        &["--inspect"],
+        &[],
+    ] {
+        let out = command(&repo)
+            .args(["remember", "--id", id])
+            .args(mode)
+            .args(["--after", "00000000000000000000000000000000"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+        assert!(out.stdout.is_empty());
+        assert!(text(&out).1.contains("Usage:"));
+    }
+    assert_eq!(run(&list, "", 0), first);
+    for (name, value) in [("FYRR_HANDOFF", ""), ("FYRR_HANDOFF_KEY", "partial")] {
+        let out = command(&repo).env(name, value).args(list).output().unwrap();
+        assert_eq!(out.status.code(), Some(EXIT_CONFIG));
+        assert!(out.stdout.is_empty());
+    }
+    // A project config and a team reader do not select a handoff transport.
+    fs::write(repo.join("fyrr.toml"), "invalid config").unwrap();
+    for dir in [&repo, &repo.join("src")] {
+        let out = command(dir)
+            .env("FYRR_READER", "https://example.invalid")
+            .env("FYRR_CONFIG", "fyrr.toml")
+            .args(list)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", text(&out));
+        assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), first);
+    }
+    assert_eq!(
+        run(&["--config", "fyrr.toml", "remember", "--list"], "", 0),
+        first
+    );
     assert_eq!(run_at(&clone, &recall, "", 1), denied);
     // Only the detached worktree ran init in this repository.
     assert_eq!(run(&recall, "", 0)["text"], "Čaj 📦");
     fs::write(&source, "different in this checkout").unwrap();
+    assert_eq!(run(&list, "", 0), empty);
+    assert_eq!(run_at(&linked, &list, "", 0), first);
     assert_eq!(run(&recall, "", 1), denied);
     assert_eq!(run_at(&linked, &recall, "", 0)["text"], "Čaj 📦");
     fs::write(&source, "evidence").unwrap();
-    // Pause the permission check after startup. The linked worktree must
-    // be able to withdraw before Git returns, and the reader must see it.
+    // Pause recall after startup and listing after candidate selection.
+    // A linked worktree must be able to withdraw before Git returns.
     let paused_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     assert_eq!(
         run(&["remember", "--id", paused_id], &finding, 0)["version"],
@@ -752,7 +807,9 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
         "git",
         r#"#!/bin/sh
 if [ "$3 $4" = "worktree list" ]; then
-    if [ -f "$HOME/first" ]; then
+    read -r left < "$HOME/checks"
+    echo "$((left - 1))" > "$HOME/checks"
+    if [ "$left" = 1 ]; then
         : > "$HOME/paused"
         i=0
         while [ ! -f "$HOME/release" ]; do
@@ -761,7 +818,6 @@ if [ "$3 $4" = "worktree list" ]; then
             sleep 0.02
         done
     fi
-    : > "$HOME/first"
 fi
 PATH=${PATH#*:} exec git "$@"
 "#,
@@ -773,31 +829,45 @@ PATH=${PATH#*:} exec git "$@"
     let path = std::env::var_os("PATH").unwrap();
     let paths =
         std::iter::once(gate.parent().unwrap().to_owned()).chain(std::env::split_paths(&path));
-    let paused = command(&repo)
-        .env("PATH", std::env::join_paths(paths).unwrap())
-        .args(["recall", paused_id])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    common::wait_until(
-        "second Git check",
-        Duration::from_secs(10),
-        Duration::from_millis(10),
-        || {
-            home.join("paused")
-                .exists()
-                .then_some(())
-                .ok_or("still running")
-        },
-    );
+    let path = std::env::join_paths(paths).unwrap();
+    let pause = |args: [&str; 2], checks: &str| {
+        fs::write(home.join("checks"), checks).unwrap();
+        let paused = command(&repo)
+            .env("PATH", &path)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        common::wait_until(
+            "Git check",
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+            || {
+                home.join("paused")
+                    .exists()
+                    .then_some(())
+                    .ok_or("still running")
+            },
+        );
+        fs::remove_file(home.join("paused")).unwrap();
+        paused
+    };
+    let paused = pause(["recall", paused_id], "2\n");
+    let listing = pause(list, "3\n");
     let withdrawn = command(&linked)
         .args(["remember", "--id", paused_id, "--withdraw", "1"])
         .output()
         .unwrap();
     fs::write(home.join("release"), "").unwrap();
     let out = paused.wait_with_output().unwrap();
+    let page = listing.wait_with_output().unwrap();
     assert!(withdrawn.status.success(), "{:?}", text(&withdrawn));
+    assert!(page.status.success(), "{:?}", text(&page));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&page.stdout).unwrap(),
+        first
+    );
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert_eq!(
@@ -835,7 +905,9 @@ PATH=${PATH#*:} exec git "$@"
     assert_eq!(run(&save, &finding, 1)["error"], "stale_edit");
     assert_eq!(run(&recall, "", 0)["text"], "oprava");
     let corrected = fs::read(&database).unwrap();
+    assert_eq!(run(&list, "", 0)["findings"][0]["version"], 2);
     fs::write(&database, original).unwrap();
+    assert_eq!(run(&list, "", 0), empty);
     assert_eq!(run(&recall, "", 1), denied);
     assert_eq!(run(&save, &finding, 1), denied);
     fs::write(&database, &corrected).unwrap();
@@ -848,9 +920,59 @@ PATH=${PATH#*:} exec git "$@"
     assert_eq!(run(&withdraw, "", 0)["status"], "withdrawn");
     fs::write(&source, "evidence").unwrap();
     fs::write(&database, corrected).unwrap();
+    assert_eq!(run(&list, "", 0), empty);
     assert_eq!(run(&recall, "", 1), denied);
     assert_eq!(run(&withdraw, "", 0)["status"], "withdrawn");
     assert_eq!(run(&save, &finding, 1), denied);
+
+    // A whole batch of unavailable IDs must not hide a later page.
+    for i in 1..=41 {
+        let key = format!("{i:032x}");
+        let body = if i <= 32 { finding.as_str() } else { FINDING };
+        run(&["remember", "--id", &key], body, 0);
+    }
+    fs::write(&source, "different").unwrap();
+    let item = |n: u32| json!({"id":format!("{n:032x}"),"version":1,"status":"saved"});
+    assert_eq!(
+        run(&list, "", 0),
+        json!({"findings":(33..=40).map(item).collect::<Vec<_>>()})
+    );
+    assert_eq!(
+        run(
+            &["remember", "--list", "--after", &format!("{:032x}", 40)],
+            "",
+            0
+        ),
+        json!({"findings":[item(41)]})
+    );
+    fs::write(&source, "evidence").unwrap();
+
+    // A page past the deadline retires what it skips. Neither an earlier
+    // clock nor a restored payload may offer those findings again.
+    let payload = fs::read(&database).unwrap();
+    // SQLite counts committed writes in the database header.
+    let commits = || {
+        let guard = fs::read(database.with_file_name("memory.guard")).unwrap();
+        u32::from_be_bytes(guard[24..28].try_into().unwrap())
+    };
+    let before = commits();
+    let out = command(&repo)
+        .env("FYRR_TEST_CLOCK_FILE", sandbox.input("clock", "86400000"))
+        .args(list)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", text(&out));
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), empty);
+    assert_eq!(commits() - before, 2, "one write per batch of 32");
+    for restore in [false, true] {
+        if restore {
+            fs::write(&database, &payload).unwrap();
+        }
+        assert_eq!(run(&list, "", 0), empty);
+        for n in [1, 41] {
+            assert_eq!(run(&["recall", &format!("{n:032x}")], "", 1), denied);
+        }
+    }
 
     // Matching evidence in a replacement clone cannot authorize the
     // previous clone's findings, even before anyone reruns init.
@@ -902,6 +1024,10 @@ async fn handoff_rejects_bad_input_and_configuration_before_connecting() {
                 .output()
                 .unwrap()
         };
+        // A valid runner configuration must never receive local listing requests.
+        let out = run(&["remember", "--list"], Some(&url), Some(SENTINEL));
+        assert_eq!(out.status.code(), Some(EXIT_CONFIG));
+        assert!(out.stdout.is_empty());
         for (endpoint, key) in [
             (None, Some(SENTINEL)),
             (Some("http://example.com"), Some(SENTINEL)),
@@ -951,6 +1077,8 @@ async fn handoff_rejects_bad_input_and_configuration_before_connecting() {
         }
         for args in [
             &["remember", "--inspect"][..],
+            &["remember", "--list", "--id", HANDOFF_ID],
+            &["remember", "--after", HANDOFF_ID],
             &[
                 "remember",
                 "--id",
