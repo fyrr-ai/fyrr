@@ -191,4 +191,5 @@ def fixture(work: Path, marker: str):
         }
         scope = {"include": ["*"], "exclude": defaults}
         env = {"FYRR_ZULIP_API_KEY": bot_key, "REQUESTS_CA_BUNDLE": str(cert)}
-        yield settings, scope, env, f"usr:zulip:{host}:{alice}", revoke, restore
+        control = (f"usr:zulip:{host}:{owner}", (str(stream), "Handbook"), (str(other), "Handbook"))
+        yield settings, scope, env, f"usr:zulip:{host}:{alice}", revoke, restore, control

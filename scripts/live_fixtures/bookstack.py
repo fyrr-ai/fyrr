@@ -126,7 +126,10 @@ def fixture(work: Path, marker: str):
         role = api("POST", "roles", display_name="Reader", permissions=["access-api"])["id"]
         email = "alice@example.invalid"
         api("POST", "users", name="Alice", email=email, roles=[role])
-        settings["profiles"] = [{"user_id": "alice", **token(email, "FYRR_BOOKSTACK_ALICE")}]
+        settings["profiles"] = [
+            {"user_id": "alice", **token(email, "FYRR_BOOKSTACK_ALICE")},
+            {"user_id": "admin", **token("admin@admin.com", "FYRR_BOOKSTACK_ADMIN")},
+        ]
         book = api("POST", "books", name="Handbook")["id"]
         html = f"<p>{escape(marker)}</p>"
         page = api("POST", "pages", book_id=book, name="Test", html=html)["id"]
@@ -152,4 +155,5 @@ def fixture(work: Path, marker: str):
 
         restore()
         scope = {"books": ["*"]}
-        yield settings, scope, env, "usr:profile:live:alice", revoke, restore
+        control = ("usr:profile:live:admin", (str(book), "Test"), (str(private), "Restricted"))
+        yield settings, scope, env, "usr:profile:live:alice", revoke, restore, control

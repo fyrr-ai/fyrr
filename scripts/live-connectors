@@ -16,6 +16,7 @@ import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 import requests
 from live_accounts import confluence_identity
@@ -176,6 +177,12 @@ def check(binary, name, case, credentials, work, endpoint):
     return exercise(binary, name, settings, scope, env, work, endpoint, reader, query, root)
 
 
+class SearchControl(NamedTuple):
+    principal: str
+    shared: tuple[str, str]  # project, title
+    private: tuple[str, str]
+
+
 def exercise(
     binary,
     name,
@@ -189,6 +196,8 @@ def exercise(
     root_id=None,
     revoke=None,
     restore=None,
+    *,
+    control: SearchControl | None = None,
 ):
     env = {
         "HOME": str(work),
@@ -250,7 +259,10 @@ def exercise(
         )
         return process.stdout
 
-    identity("me", readers)
+    if control is not None:
+        identity("control", [control.principal])
+    else:
+        identity("me", readers)
     cli("writer", "namespace", "create")
     if name in GROUPED:
         cli("writer", "sync", "--directory")
@@ -261,6 +273,24 @@ def exercise(
 
     def hits(term=query):
         return json.loads(cli("reader", "search", "--output", "content", term))["hits"]
+
+    if control is not None:
+        # A missing private sibling would otherwise look like a successful access check.
+        found = hits()
+        roots = {
+            (hit["project"], hit["title"]): hit["root_id"]
+            for hit in found
+            if hit["root_id"] and query in (hit["content"] or "")
+        }
+        if (
+            len(found) != 2
+            or set(roots) != {control.shared, control.private}
+            or len(set(roots.values())) != 2
+        ):
+            raise AssertionError("expected both fixture documents")
+        root_id = roots[control.shared]
+        identity("me", readers)
+        cli("writer", "commit")
 
     def visible():
         found = hits()
@@ -276,10 +306,11 @@ def exercise(
                 and {hit["source_type"] for hit in found} == {f"{name}-issue", f"{name}-file"}
                 and all(query in (hit["content"] or "") for hit in found)
             )
-        elif name == "bookstack" and revoke:
+        elif control is not None:
             ok = (
                 len(found) == 1
-                and found[0]["title"] == "Test"
+                and (found[0]["project"], found[0]["title"]) == control.shared
+                and found[0]["root_id"] == root_id
                 and query in (found[0]["content"] or "")
             )
         elif name == "youtrack" and revoke:
@@ -410,7 +441,13 @@ def isolated(binary, name, endpoint):
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         fixture = module.fixture(work, marker, name) if static else module.fixture(work, marker)
-        with fixture as (settings, scope, env, reader, revoke, restore):
+        with fixture as case:
+            if name in {"bookstack", "zulip"}:
+                settings, scope, env, reader, revoke, restore, expected = case
+                control = SearchControl(*expected)
+            else:
+                settings, scope, env, reader, revoke, restore = case
+                control = None
             status = exercise(
                 binary,
                 name,
@@ -423,6 +460,7 @@ def isolated(binary, name, endpoint):
                 marker,
                 revoke=revoke,
                 restore=restore,
+                control=control,
             )
     return status.replace("PASS", "SIMULATED") if simulated else status
 
