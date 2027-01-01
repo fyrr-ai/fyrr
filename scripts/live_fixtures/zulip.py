@@ -1,4 +1,4 @@
-"""Two private Zulip channels with the same search term. Alice can join only the first."""
+"""Two private channels and a later public one the indexing bot never joins."""
 
 import json
 import os
@@ -137,22 +137,37 @@ def fixture(work: Path, marker: str):
             response.raise_for_status()
             return response.json()
 
-        def private_channel(name):
+        def channel(name, *, private):
             stream = api(
                 "POST",
                 "channels/create",
                 name=name,
-                invite_only="true",
+                invite_only=json.dumps(private),
                 history_public_to_subscribers="true",
-                subscribers=json.dumps([int(owner), int(bot)]),
+                subscribers=json.dumps([int(owner), int(bot)] if private else [int(owner)]),
             )["id"]
             api("POST", "messages", type="stream", to=stream, topic="Handbook", content=marker)
             return stream
 
         # Dense search can return unrelated welcome messages after revocation.
         defaults = [str(c["stream_id"]) for c in api("GET", "streams")["streams"]]
-        stream = private_channel("Private")
-        other = private_channel("Staff")
+        stream = channel("Private", private=True)
+        other = channel("Staff", private=True)
+        news = None
+
+        def check_public():
+            if news is None or api("GET", f"streams/{news}")["stream"]["invite_only"] is not False:
+                raise AssertionError("Expected a public Zulip channel")
+            # Sync grants go to active human subscribers. Only the control should
+            # find this topic, even though the bot can read it without joining.
+            if api("GET", f"streams/{news}/members")["subscribers"] != [int(owner)]:
+                raise AssertionError("Expected only the owner subscribed to News")
+
+        def add_public_channel():
+            nonlocal news
+            news = channel("News", private=False)
+            check_public()
+            return str(news), "Handbook"
 
         def check_membership(subscribed):
             ids = api("GET", f"streams/{stream}/members")["subscribers"]
@@ -191,5 +206,11 @@ def fixture(work: Path, marker: str):
         }
         scope = {"include": ["*"], "exclude": defaults}
         env = {"FYRR_ZULIP_API_KEY": bot_key, "REQUESTS_CA_BUNDLE": str(cert)}
-        control = (f"usr:zulip:{host}:{owner}", (str(stream), "Handbook"), (str(other), "Handbook"))
+        control = (
+            f"usr:zulip:{host}:{owner}",
+            (str(stream), "Handbook"),
+            (str(other), "Handbook"),
+            add_public_channel,
+        )
         yield settings, scope, env, f"usr:zulip:{host}:{alice}", revoke, restore, control
+        check_public()

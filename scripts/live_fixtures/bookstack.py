@@ -1,4 +1,4 @@
-"""Two books, only one with a page the reader can open."""
+"""Discover a new book, exclude one by slug and grant Alice only the shared page."""
 
 import base64
 import json
@@ -76,7 +76,7 @@ def fixture(work: Path, marker: str):
             APP_KEY="base64:" + base64.b64encode(secrets.token_bytes(32)).decode(),
             APP_URL="http://127.0.0.1",
             DISABLE_EXTERNAL_SERVICES="true",
-            API_MAX_ITEM_COUNT="1",  # Force both lists across a server-imposed boundary.
+            API_MAX_ITEM_COUNT="2",  # Force both lists across a server-imposed boundary.
             DB_HOST="db",
             DB_DATABASE="bookstack",
             DB_USERNAME="book",
@@ -134,8 +134,24 @@ def fixture(work: Path, marker: str):
         html = f"<p>{escape(marker)}</p>"
         page = api("POST", "pages", book_id=book, name="Test", html=html)["id"]
 
+        excluded = api("POST", "books", name="Archive")
+        archived = api("POST", "pages", book_id=excluded["id"], name="Archived", html=html)
+        # Prove the excluded page is published and readable by the indexing account.
+        detail = api("GET", f"pages/{archived['id']}")
+        if (
+            detail["draft"]
+            or detail["book_id"] != excluded["id"]
+            or marker not in detail["raw_html"]
+        ):
+            raise AssertionError("expected a readable archived page")
+
         private = api("POST", "books", name="Private")["id"]
         api("POST", "pages", book_id=private, name="Restricted", html=html)
+
+        def add_book():
+            later = api("POST", "books", name="News")["id"]
+            api("POST", "pages", book_id=later, name="Update", html=html)
+            return str(later), "Update"
 
         def grant(view):
             rights = {
@@ -154,6 +170,11 @@ def fixture(work: Path, marker: str):
             grant(True)
 
         restore()
-        scope = {"books": ["*"]}
-        control = ("usr:profile:live:admin", (str(book), "Test"), (str(private), "Restricted"))
+        scope = {"books": ["*"], "exclude": [excluded["slug"]]}
+        control = (
+            "usr:profile:live:admin",
+            (str(book), "Test"),
+            (str(private), "Restricted"),
+            add_book,
+        )
         yield settings, scope, env, "usr:profile:live:alice", revoke, restore, control
