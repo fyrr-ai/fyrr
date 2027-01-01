@@ -26,7 +26,7 @@ use host::Host;
 
 pub(crate) use failure_code::FailureCode;
 pub(crate) use host::StartError;
-pub(crate) use prepared::served_identity;
+pub(crate) use prepared::{check_git_snapshot, served_identity, sync_git_snapshot};
 
 /// Starts a provider host and reads the metadata of the provider of `source`
 /// in it ([`checked_provider`]). The host is the worker's spare one: the first

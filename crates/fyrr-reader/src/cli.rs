@@ -4,10 +4,11 @@ pub mod context;
 pub mod handoff;
 
 use crate::error::*;
+use crate::search::PreparedReader;
 use clap::{Args, Subcommand};
 use fyrr_core::config::{LoadedConfig, ProcessEnvironment, Severity};
 use fyrr_core::exit;
-use fyrr_core::http_api::Object;
+use fyrr_core::http_api::{Object, QueryRequest};
 use fyrr_core::mcp::{OutputMode, SearchHit, SearchOutput};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
@@ -84,6 +85,90 @@ pub struct SearchArgs {
     /// Text per hit.
     #[arg(long, default_value = "excerpt", value_parser = output_mode())]
     output: OutputMode,
+}
+
+impl SearchArgs {
+    /// Convert a non-interactive CLI query to the reader's request format.
+    pub fn request(&self) -> Result<QueryRequest> {
+        let query = self.query.as_ref().ok_or(InvalidArgument)?;
+        serde_json::from_value(serde_json::json!({
+            "query": query, "limit": self.limit, "output": self.output,
+        }))
+        .map_err(|_| InvalidArgument)
+    }
+
+    /// Whether `--limit` is one that [`Self::request`] can pass to a search.
+    #[cfg(feature = "writer-support")]
+    pub fn limit_in_range(&self) -> bool {
+        (1..=fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize).contains(&self.limit)
+    }
+
+    /// Keep a private one-shot answer buffered until the caller checks the
+    /// source files and the reader rechecks the publication and its grants.
+    /// The answer reports `skipped` files that the request already filters out.
+    #[cfg(feature = "writer-support")]
+    pub async fn checked_search(
+        &self,
+        reader: &mut PreparedReader,
+        mut request: QueryRequest,
+        skipped: usize,
+        authorize: impl FnOnce(&mut [SearchHit]) -> bool,
+    ) -> Result<String> {
+        let observed = reader.head.clone();
+        let publication = reader.manifest.publication_id.clone();
+        let terminal = std::io::stdout().is_terminal();
+        if terminal && !self.json && self.output == OutputMode::Excerpt {
+            // Only local terminal excerpts need the analyzer's record-relative offsets.
+            request.members.fields.get_or_insert_default().highlights = true;
+        }
+        let mut output = one_search(reader, &request).await?;
+        if output.metadata.stale_version
+            || output.metadata.publication_id != publication
+            || reader.head != observed
+        {
+            return Err(PublicationUnavailable);
+        }
+        if !authorize(&mut output.hits) {
+            return Err(AuthorizationUnavailable);
+        }
+        let text = if skipped == 0 {
+            search_text(&output, terminal, self.json)?
+        } else if !terminal || self.json {
+            // Only this local answer can be partial. Keep the shared schema.
+            #[derive(serde::Serialize)]
+            struct Partial<'a> {
+                #[serde(flatten)]
+                output: &'a SearchOutput,
+                skipped_files: usize,
+            }
+            serde_json::to_string(&Partial {
+                output: &output,
+                skipped_files: skipped,
+            })
+            .map_err(|_| StorageUnavailable)?
+        } else {
+            let unit = if skipped == 1 { "file" } else { "files" };
+            format!(
+                "{}\n\nSkipped {skipped} {unit} missing or changed since the commit.",
+                search_text(&output, terminal, self.json)?
+            )
+        };
+        if reader.fresh_head().await? != observed {
+            return Err(AuthorizationUnavailable);
+        }
+        reader.authorization()?;
+        Ok(text)
+    }
+}
+
+async fn one_search(reader: &mut PreparedReader, args: &QueryRequest) -> Result<SearchOutput> {
+    let mut output = reader.search(args).await?;
+    crate::serve::fit_search(
+        &mut output,
+        reader.namespace.config.reader.max_response_bytes,
+        crate::response_budget::Sent::Json,
+    )?;
+    Ok(output)
 }
 
 /// Whether someone can type a query and see its results.
@@ -199,33 +284,18 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
             }
             ReaderCommand::Serve if serving_http => crate::http::serve(reader, None).await,
             ReaderCommand::Serve => crate::serve::serve_stdio(reader).await,
-            ReaderCommand::Search(SearchArgs {
-                query,
-                limit,
-                json,
-                output,
-            }) => {
-                let output = if let Some(query) = query {
-                    let args = serde_json::from_value(
-                        serde_json::json!({"query": query, "limit": limit, "output": output}),
-                    )
-                    .map_err(|_| InvalidArgument)?;
-                    let mut output = reader.search(&args).await?;
-                    crate::serve::fit_search(
-                        &mut output,
-                        reader.namespace.config.reader.max_response_bytes,
-                        crate::response_budget::Sent::Json,
-                    )?;
-                    output
+            ReaderCommand::Search(args) => {
+                let output = if args.query.is_some() {
+                    one_search(&mut reader, &args.request()?).await?
                 } else {
-                    match crate::serve::search_as_you_type(reader, *limit, *output).await? {
+                    match crate::serve::search_as_you_type(reader, args.limit, args.output).await? {
                         Some(output) => output,
                         None => return Ok(()),
                     }
                 };
                 println!(
                     "{}",
-                    search_text(&output, std::io::stdout().is_terminal(), *json)?
+                    search_text(&output, std::io::stdout().is_terminal(), args.json)?
                 );
                 Ok(())
             }

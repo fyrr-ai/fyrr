@@ -1,6 +1,9 @@
-//! Syntax in a single authorized GitHub file already delivered by the reader.
+//! Syntax for authorized Git blobs and one GitHub file delivered by the reader.
 //! Neither the connector map nor an indexed commit attests to the current branch.
+mod sections;
 mod syntax;
+
+pub(crate) use sections::extract;
 
 use fyrr_core::connector::Location;
 use fyrr_core::limits::{
@@ -13,6 +16,7 @@ use fyrr_reader::cli::context::{Lookup, MAX_SOURCE};
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use serde::Serialize;
 use serde_json::{Value, json};
+use tree_sitter::Language;
 
 /// The `status` of a lookup item. Never a writer error code.
 #[derive(Serialize)]
@@ -26,13 +30,28 @@ enum Status {
     Unavailable,
 }
 
+/// The language of a file extension and the grammar that parses it.
+fn language(extension: &str) -> Option<(&'static str, Language)> {
+    let (language, grammar) = match extension {
+        "rs" => ("rust", tree_sitter_rust::LANGUAGE),
+        "py" | "pyi" | "pyw" => ("python", tree_sitter_python::LANGUAGE),
+        "ts" => ("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+        "tsx" => ("tsx", tree_sitter_typescript::LANGUAGE_TSX),
+        "js" | "mjs" | "cjs" => ("javascript", tree_sitter_javascript::LANGUAGE),
+        "jsx" => ("jsx", tree_sitter_javascript::LANGUAGE),
+        "go" => ("go", tree_sitter_go::LANGUAGE),
+        _ => return None,
+    };
+    Some((language, grammar.into()))
+}
+
 struct File {
     uri: String,
     project: String,
     commit: String,
     path: String,
     language: &'static str,
-    grammar: tree_sitter::Language,
+    grammar: Language,
     pages: u64,
 }
 
@@ -90,23 +109,14 @@ pub fn definition(uri: &str, name: String, pages: u8) -> Option<Lookup> {
         return None;
     }
     let path = decode_path(parts.next()?)?;
-    let (language, grammar) = match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
-        "rs" => ("rust", tree_sitter_rust::LANGUAGE),
-        "py" | "pyi" | "pyw" => ("python", tree_sitter_python::LANGUAGE),
-        "ts" => ("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
-        "tsx" => ("tsx", tree_sitter_typescript::LANGUAGE_TSX),
-        "js" | "mjs" | "cjs" => ("javascript", tree_sitter_javascript::LANGUAGE),
-        "jsx" => ("jsx", tree_sitter_javascript::LANGUAGE),
-        "go" => ("go", tree_sitter_go::LANGUAGE),
-        _ => return None,
-    };
+    let (language, grammar) = language(&path.rsplit_once('.')?.1.to_ascii_lowercase())?;
     let file = File {
         uri: uri.into(),
         project: format!("{owner}/{repo}"),
         commit: commit.into(),
         path,
         language,
-        grammar: grammar.into(),
+        grammar,
         pages: pages.into(),
     };
     Some(Box::new(move |output| {

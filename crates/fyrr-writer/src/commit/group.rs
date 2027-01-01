@@ -40,21 +40,39 @@ pub(crate) async fn commit_one(
     envelopes: Vec<PreparedEnvelope>,
     outcome: &mut Outcome,
 ) -> Result<u64> {
-    commit_as(config, true, stage_timings, lease, envelopes, outcome, None).await
+    commit_as(
+        config,
+        CommitMode::Configure,
+        stage_timings,
+        lease,
+        envelopes,
+        outcome,
+        None,
+    )
+    .await
 }
 
-/// [`commit_one`]; unless it `configures`, the identity and the policy stay as they are
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CommitMode {
+    Configure,
+    Preserve,
+    /// Keep published rights and require every root of one complete tree.
+    Snapshot(usize),
+}
+
+/// [`commit_one`]; unless the mode is `Configure`, the identity and the policy stay as they are
 /// published, whatever the configuration of this process is. `writer serve` configures only
 /// while its file names the rights it loaded.
 pub(crate) async fn commit_as(
     config: &Config,
-    configures: bool,
+    mode: CommitMode,
     stage_timings: bool,
     lease: &LeaseGuard,
     envelopes: Vec<PreparedEnvelope>,
     outcome: &mut Outcome,
     api: Option<direct::ApiGroup<'_>>,
 ) -> Result<u64> {
+    let configures = matches!(mode, CommitMode::Configure);
     let preparation_start = std::time::Instant::now();
     if configures {
         crate::serve::file::unchanged()?;
@@ -184,6 +202,13 @@ pub(crate) async fn commit_as(
         deferred.as_mut(),
     )
     .await?;
+    // A connector can normally skip a conflicting root and apply its siblings.
+    // A tree must never publish that partial result, even after a restart.
+    if let CommitMode::Snapshot(expected) = mode
+        && work.written.rows.len() + work.written.deleted.len() != expected
+    {
+        return Err(WriterError::ChangedRowsInvalid);
+    }
     if !work.written.stale.is_empty() {
         outcome.stale = std::mem::take(&mut work.written.stale);
         envelopes.retain(|e| !outcome.stale.contains(&e.envelope_id));

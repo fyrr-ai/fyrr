@@ -758,7 +758,7 @@ async fn publish_groups(
                 .collect();
             let result = Box::pin(commit_as(
                 config,
-                true,
+                CommitMode::Configure,
                 false,
                 lease,
                 group,

@@ -1,0 +1,110 @@
+# `fyrr init` and `fyrr search` in a Git worktree without a configuration.
+# One result is asked for, so a file left out after ranking would leave none.
+storage = ["local"]
+snapshot = false
+
+[fixture]
+documents = 0
+sources = false
+namespace = "folder"          # the name of a worktree's index
+
+[fixture.git]
+"čaj.py" = "# 🍵\ndef sip():\n    return 'cranberry cranberry cranberry'\n"
+"cup.py" = "# 🍵\ndef cup():\n    return 'cranberry cranberry with some water'\n"
+"many/pot.py" = "# 🍵\ndef pot():\n    return 'cranberry with a lot of water, milk, honey and sugar'\n"
+
+[[step]]
+name = "init"
+host = "git"
+run = ["init"]
+want = 0
+
+[[step]]
+name = "search"
+host = "git"
+run = ["search", "cranberry", "--limit", "1", "--json"]
+want = { base = 78, head = 0 }
+
+[[step]]
+name = "repeat"
+host = "git"
+run = ["search", "cranberry", "--limit", "1", "--json"]
+want = { base = 78, head = 0 }
+
+# The same number of bytes.
+[[step]]
+name = "edited"
+host = "git"
+files = { "git/čaj.py" = "# 🫖\ndef sip():\n    return 'cranberry cranberry cranberry'\n" }
+run = ["search", "cranberry", "--limit", "1", "--json"]
+want = { base = 78, head = 0 }
+
+[[step]]
+name = "deleted"
+host = "git"
+files = { "git/cup.py" = false }
+run = ["search", "cranberry", "--limit", "1", "--json"]
+want = { base = 78, head = 0 }
+
+# Main only binds the worktree and refuses a search without a configuration.
+# A write in any search is not declared, so it fails the run. Every total by kind
+# is exact, or has a bound below. Only with that is a line per object allowed.
+[[expect]]
+match = '^(search|repeat|edited|deleted) \| (exit: 78 -> 0|messages: - -> \[\]|messages\[0\]: "error: configuration_invalid" -> -|report: \[\] -> -)$'
+why = "main needs a configuration"
+required = true
+
+[[expect]]
+match = '^init \| report\[1\]: - -> "Commit \{hex\} \(3 files\)\."$'
+why = "init indexes the commit"
+required = true
+
+[[expect]]
+match = '^init \| report\[[02-5]\]: '
+why = "the rest of the summary"
+
+[[expect]]
+match = '^(search|repeat) \| report\[0\]: - -> \{"hits": \[\{[^{}]*"excerpt": \{[^{}]*\}[^{}]*"root_id": "\\u010daj\.py"([^{}]|\{hex\})*\}\], "metadata": \{.*"stale_version": false, "telemetry": .*"unindexed_rows_scanned": 0\}\}\}$'
+why = "the best match of the clean commit, nothing skipped"
+required = true
+
+[[expect]]
+match = '^edited \| report\[0\]: - -> \{"hits": \[\{[^{}]*"excerpt": \{[^{}]*\}[^{}]*"root_id": "cup\.py"([^{}]|\{hex\})*\}\], "metadata": \{.*"stale_version": false, "telemetry": .*"unindexed_rows_scanned": 0\}\}, "skipped_files": 1\}$'
+why = "the edited file leaves its place to the next match"
+required = true
+
+[[expect]]
+match = '^deleted \| report\[0\]: - -> \{"hits": \[\{[^{}]*"excerpt": \{[^{}]*\}[^{}]*"root_id": "many/pot\.py"([^{}]|\{hex\})*\}\], "metadata": \{.*"stale_version": false, "telemetry": .*"unindexed_rows_scanned": 0\}\}, "skipped_files": 2\}$'
+why = "and so does the deleted one"
+required = true
+
+[[expect]]
+match = '^init \| requests by kind (GET (cursors: 0 -> 3|dataset\.lance: 0 -> 91|envelopes: 0 -> 1|head\.json: 0 -> 11|identity: 0 -> 1|policy: 0 -> 2|publications: 0 -> 1|\{unresolved\}: 0 -> 3)|HEAD (dataset\.lance: 0 -> 26|\{unresolved\}: 0 -> 18)|LIST (dataset\.lance: 0 -> 2|envelopes: 0 -> 3|namespaces: 0 -> 1)|PUT (cursors: 0 -> 3|dataset\.lance: 0 -> 59|envelopes: 0 -> 1|head\.json: 0 -> 4|identity: 0 -> 1|policy: 0 -> 1|publications: 0 -> 1))$'
+why = "the first publication"
+required = true
+
+[[expect]]
+match = '^init \| request (GET|HEAD|LIST|PUT) '
+why = "its objects, counted above"
+
+[[expect]]
+match = '^(search|repeat|edited|deleted) \| requests by kind (GET (cursors: 0 -> 2|head\.json: 0 -> 8|identity: 0 -> 2|policy: 0 -> 1|publications: 0 -> 3)|HEAD (dataset\.lance|\{unresolved\}): 0 -> 1)$'
+why = "the checks of every search"
+required = true
+
+[[expect]]
+match = '^(repeat|deleted) \| requests by kind GET dataset\.lance: 0 -> 7$'
+why = "a warm search"
+required = true
+
+# The reader fetches small lookup files with equal bytes once. Lance writes
+# their metadata in any order, so two files that could be equal can differ:
+# three such pairs in the first search, and one in the first with a filter.
+[[expect]]
+match = '^(search \| requests by kind GET dataset\.lance: 0 -> 2[6-9]|edited \| requests by kind GET dataset\.lance: 0 -> [89])$'
+why = "the first read of the index, and of the filter's"
+required = true
+
+[[expect]]
+match = '^(search|repeat|edited|deleted) \| request (GET|HEAD) '
+why = "their objects, counted above"

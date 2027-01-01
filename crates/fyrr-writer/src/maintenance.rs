@@ -96,7 +96,11 @@ async fn command_recover(
     let outcome = &mut Default::default();
     commit::commit_as(
         config,
-        !run.swept,
+        if run.swept {
+            commit::CommitMode::Preserve
+        } else {
+            commit::CommitMode::Configure
+        },
         false,
         lease,
         Vec::new(),
@@ -123,6 +127,9 @@ pub(crate) struct Run {
     /// of the fragments there are then.
     join: bool,
     joins: Option<u64>,
+    /// The publication that the caller verified while it excludes every other process from this
+    /// namespace until the run ends.
+    exclusive: Option<String>,
     /// Whether a full maintenance run (not just a crowded-index / missing-index
     /// step) has been started for this incarnation. Sticky across turns so
     /// clearing `_deletions/` mid-run does not downgrade the run to step-only.
@@ -390,8 +397,23 @@ pub(crate) enum Outcome {
 /// `fyrr writer maintain`: the turns of one run, with a gap between them for a process that
 /// waits for the lease.
 pub(crate) async fn maintain(config: &Config) -> Result<serde_json::Value> {
+    maintain_as(config, None).await
+}
+
+/// [`maintain`] of a namespace that no other process can read or write until it returns, if it
+/// still serves `publication_id`. It also removes at once what Lance otherwise keeps for a week
+/// as maybe still being written.
+pub(crate) async fn maintain_exclusive(
+    config: &Config,
+    publication_id: String,
+) -> Result<serde_json::Value> {
+    maintain_as(config, Some(publication_id)).await
+}
+
+async fn maintain_as(config: &Config, exclusive: Option<String>) -> Result<serde_json::Value> {
     let mut run = Run {
         full: true,
+        exclusive,
         ..Run::default()
     };
     loop {
@@ -432,6 +454,13 @@ pub(crate) async fn turn(
             let began = tokio::time::Instant::now();
             let head = lease.head().await?;
             let (store, root) = namespace_store(config)?;
+            // Under the lease and before the run writes: nothing replaced what was verified.
+            if run.incarnation.is_empty()
+                && let Some(verified) = &run.exclusive
+                && head.content.as_ref().map(|p| &p.publication_id) != Some(verified)
+            {
+                return Err(WriterError::PublicationUnavailable);
+            }
             // A run is of one namespace: one created again meanwhile is another, which its own
             // publications or a look at the deployment find due.
             if !run.incarnation.is_empty() && run.incarnation != head.incarnation {
@@ -796,6 +825,7 @@ async fn turn_held(
             &head,
             &kept,
             &mut run.chain,
+            run.exclusive.is_some(),
         ))
         .await?;
         run.deleted_files += removed;
