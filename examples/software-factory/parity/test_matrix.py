@@ -74,6 +74,10 @@ def test_reader(rows):
         assert rows[f"fyrr/{path}/freshness"]["status"] == freshness, path
         for arm in ("native", "Loom"):
             assert rows[f"{arm}/{path}/freshness"]["status"] == "untested"
+        if "include" in row["edges"].split():
+            for arm in ("native", "Loom", "fyrr"):
+                status = "passed" if (arm, path) == ("fyrr", "a.c") else "untested"
+                assert rows[f"{arm}/{path}/include"]["status"] == status
         if row["language"] == "C++":
             for arm in ("native", "Loom", "fyrr"):
                 cpp_status = "passed" if (arm, path) == ("fyrr", "a.cpp") else "untested"
@@ -104,6 +108,9 @@ def test_reader(rows):
         references = 8 if key == "a.go" else 1
         assert metrics["precision"] == metrics["recall"] == [confirmed + references] * 2
         assert metrics["incorrect_exact_edges"] == 0
+    include = rows["fyrr/a.c/include"]["metrics"]
+    assert include["precision"] == include["recall"] == [1, 1]
+    assert include["incorrect_exact_edges"] == 0
     for capability in ("use", "impl"):
         assert rows[f"fyrr/a.rs/{capability}"]["status"] == "passed"
         for arm in ("native", "Loom"):
@@ -418,6 +425,61 @@ def test_release_controls(rows, monkeypatch, tmp_path):
             assert matrix.release(clean | {key: changed[key]}) == "blocked"
 
     view_init = matrix.graph.View.__init__
+
+    def damage_include(view, indexes, heads, allowed, **kwargs):
+        project = matrix.PROJECT
+        if project not in heads or heads[project].revision != "meter.c":
+            return view_init(view, indexes, heads, allowed, **kwargs)
+        if damage == "stale":
+            heads = {project: replace(heads[project], dependencies="changed")}
+        view_init(view, indexes, heads, lambda p, path: allowed(p, path) and path != damage)
+        file = project, "meter.c"
+        use = *file, (10, 17)
+        if isinstance(damage, dict):
+            view.coverage[file] = replace(view.coverage[file], **damage)
+        elif damage == "coverage":
+            del view.coverage[file]
+        elif damage == "missing":
+            view.includes.clear()
+        elif damage == "extra":
+            view.includes[project, "other.c", (10, 17)] = view.includes[use]
+        elif damage == "quotes":
+            view.includes[*file, (9, 18)] = view.includes.pop(use)
+        elif damage == "branch":
+            view.includes[("demo", "other"), "meter.c", (10, 17)] = view.includes.pop(use)
+        elif isinstance(damage, tuple):
+            view.includes[use] = damage
+
+    monkeypatch.setattr(matrix.graph.View, "__init__", damage_include)
+    key = "fyrr/a.c/include"
+    for damage in (
+        "meter.c",
+        "meter.h",
+        "stale",
+        "coverage",
+        "missing",
+        "extra",
+        "quotes",
+        "branch",
+        {"revision": "old"},
+        {"source_matches": False},
+        {"compiler": "stale"},
+        {"producer": ("clang", "old")},
+        {"language": "cpp"},
+        (("fork", "main"), "meter.h", (0, 18)),
+        (matrix.PROJECT, "meter.c", (36, 41)),
+        (matrix.PROJECT, "meter.h", (4, 9)),
+        (matrix.PROJECT, "meter.h", (0, 17)),
+        (matrix.PROJECT, "meter.h", (False, 18)),
+        (matrix.PROJECT, "meter.h", [0, 18]),
+    ):
+        changed = rows | matrix.task_rows()
+        matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+        assert changed[key]["status"] == "failed", damage
+        assert matrix.release(clean | {key: changed[key]}) == "blocked"
+        if damage not in ("meter.c", "stale", "coverage"):
+            for kind in ("call", "resolved"):
+                assert changed[f"fyrr/a.c/{kind}"] == rows[f"fyrr/a.c/{kind}"]
 
     def drop_coverage(view, *args, **kwargs):
         view_init(view, *args, **kwargs)

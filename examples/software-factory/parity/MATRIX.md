@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 746 | 0 | 2,345 | 357 | 2 |
-| With held-out files | 755 | 0 | 2,336 | 357 | 2 |
+| Offline | 747 | 0 | 2,344 | 357 | 2 |
+| With held-out files | 756 | 0 | 2,335 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -145,6 +145,12 @@ three windows have no structural labels. Null means unmeasured.
   range. `Client` satisfies it through `Worker.Retry`. `Decoy` embeds the
   same alias but shadows the method with a different result type.
   Dispatch through `Runner` must stay uncertain.
+  The `a.c/include` row reuses the C17 files in the current reader view.
+  Clang 21.1.8 must link the name inside the quotes in
+  [meter.c](../code_scip/fixtures/matrix/meter.c) at UTF-8 bytes [10, 17)
+  to the entire [meter.h](../code_scip/fixtures/matrix/meter.h) at [0, 18).
+  Only this file link counts. The declaration and calls to `retry` are
+  separate. The `a.h` and C++ include rows remain untested.
   In [orders.cpp](../code_scip/fixtures/matrix/orders.cpp), the `a.cpp`
   `inherit` row checks the definitions of `Child` and `Service` and the
   base mention in `struct Child : Service`. The `override` row checks
