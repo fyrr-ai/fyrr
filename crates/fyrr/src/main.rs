@@ -158,22 +158,31 @@ fn main() -> ExitCode {
                     .conflicts_with_all(incompatible),
             )
     });
+    let command = command.mut_subcommand("recall", |command| {
+        command.arg(clap::arg!(--"same-evidence" "Show your local findings that cite the same files and contents, with the file paths (full build only)"))
+    });
     let mut matches = match command.try_get_matches() {
         Ok(matches) => matches,
         Err(error) => return usage_error(&error),
     };
-    if let Some(args) = matches.subcommand_matches("remember")
-        && args.get_flag("list")
-    {
+    let local_only = match matches.subcommand() {
+        Some(("remember", args)) if args.get_flag("list") => {
+            Some((&["list"][..], args.get_one::<String>("after")))
+        }
+        Some(("recall", args)) if args.get_flag("same-evidence") => Some((
+            &["recall", "--same-evidence"][..],
+            args.get_one::<String>("id"),
+        )),
+        _ => None,
+    };
+    if local_only.is_some() {
         #[cfg(feature = "writer")]
         if std::env::var_os("FYRR_HANDOFF").is_none()
             && std::env::var_os("FYRR_HANDOFF_KEY").is_none()
+            && let Some((argv, id)) = local_only
             && let Some(local) = fyrr_writer::memory::open_local()
         {
-            return fyrr_reader::cli::handoff::list(
-                args.get_one::<String>("after").map(String::as_str),
-                local,
-            );
+            return fyrr_reader::cli::handoff::read_local(argv, id.map(String::as_str), local);
         }
         eprintln!("{{\"error\":\"configuration_invalid\"}}");
         return ExitCode::from(exit::CONFIG);
