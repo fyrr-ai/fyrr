@@ -592,7 +592,7 @@ fyrr search charge_once
 On a terminal, the default excerpt shows `path:line`, including in plain
 text files. It is the first line of the passage with your whole query as
 written, such as `charge_once` but not `charge_once_more`. If the passage
-has none, it is the line of the first matching token.
+has none, the line number points to the earliest matching token in it.
 Line numbers start at 1. Without a verified match position, the title
 shows just the path. The link still identifies the file at that commit.
 Use `--json` for the same structured output as a pipe.
@@ -617,8 +617,20 @@ also count as a change. Restore or commit a file to search it again.
 
 If an indexed file is unreadable or replaced by a link or directory, or a
 matching file changes during the search, the command fails without
-displaying cached results. Default [folder exclusions](#fyrr-mcp) apply. Search
-uses local text matching without an embedding model.
+displaying cached results.
+
+Search uses local text matching without an embedding model. Only nonempty
+UTF-8 files without NUL bytes are eligible. The default [folder exclusions](#fyrr-mcp)
+apply. The index also skips links, submodules and paths with a non-UTF-8
+name, a colon or a backslash. A name with leading or trailing whitespace
+or a final dot is skipped too. These exclusions are separate from the
+count of files changed or deleted since the commit.
+
+A text file over 8 MiB stops indexing. Binary files are skipped, but
+their bytes still count toward the 1 GiB limit for scanned trees and files.
+If the first commit has no eligible text, `fyrr init` reports zero files.
+To start searching, commit a nonempty text file and run `fyrr search`
+again. If you later remove every indexed file, searches return no hits.
 
 Renaming a branch or detaching HEAD at the same commit reuses the publication.
 Each record retains its original branch or detached state. The search checks

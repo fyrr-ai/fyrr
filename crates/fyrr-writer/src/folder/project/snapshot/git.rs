@@ -30,12 +30,14 @@ fn git(project: &Project) -> io::Result<Command> {
         .env_clear()
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        // Git before 2.45 rejects --no-lazy-fetch. Deny every transport
+        // even on versions that ignore the environment variable.
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "--no-pager",
             "--no-replace-objects",
-            "--no-lazy-fetch",
             "--no-optional-locks",
             "--git-dir=.git",
             "--work-tree=.",
@@ -60,13 +62,18 @@ fn oid(value: &[u8]) -> io::Result<&str> {
     std::str::from_utf8(value).map_err(|_| INVALID.into())
 }
 
-pub(super) fn matches_oid(id: &str, kind: &str, data: &[u8]) -> bool {
+fn hasher(id: &str, kind: &str, size: usize) -> Context {
     let mut hash = Context::new(if id.len() == 40 {
         &SHA1_FOR_LEGACY_USE_ONLY
     } else {
         &SHA256
     });
-    hash.update(format!("{kind} {}\0", data.len()).as_bytes());
+    hash.update(format!("{kind} {size}\0").as_bytes());
+    hash
+}
+
+pub(super) fn matches_oid(id: &str, kind: &str, data: &[u8]) -> bool {
+    let mut hash = hasher(id, kind, data.len());
     hash.update(data);
     hex::encode(hash.finish().as_ref()) == id
 }
@@ -125,6 +132,40 @@ impl Batch {
             return Err(INVALID.into());
         }
         Ok(data)
+    }
+
+    /// Whether a blob is UTF-8 without NUL bytes. This reads and verifies the
+    /// whole object like `object`, but holds only one chunk of it.
+    fn is_text(&mut self, id: &str, size: usize) -> io::Result<bool> {
+        if self.header("contents", id, "blob")? != size {
+            return Err(INVALID.into());
+        }
+        let mut hash = hasher(id, "blob", size);
+        let mut chunk = vec![0; 64 << 10];
+        let (mut left, mut kept, mut text) = (size, 0, true);
+        while left > 0 {
+            let end = chunk.len().min(kept + left);
+            self.out.read_exact(&mut chunk[kept..end])?;
+            hash.update(&chunk[kept..end]);
+            left -= end - kept;
+            text &= !chunk[..end].contains(&0);
+            // Keep the start of a character that the next chunk continues.
+            let checked = match std::str::from_utf8(&chunk[..end]) {
+                Err(error) if error.error_len().is_none() => error.valid_up_to(),
+                result => {
+                    text &= result.is_ok();
+                    end
+                }
+            };
+            chunk.copy_within(checked..end, 0);
+            kept = end - checked;
+        }
+        let mut end = [0];
+        self.out.read_exact(&mut end)?;
+        if end != *b"\n" || hex::encode(hash.finish().as_ref()) != id {
+            return Err(INVALID.into());
+        }
+        Ok(text && kept == 0)
     }
 
     fn finish(mut self) -> io::Result<()> {
@@ -237,10 +278,21 @@ pub(super) fn scan(
                 continue;
             }
             let size = batch.header("info", &id, "blob")?;
-            if size as u64 > max_document {
-                return Err(io::ErrorKind::FileTooLarge.into());
+            let large = size as u64 > max_document;
+            let error = if large {
+                io::ErrorKind::FileTooLarge
+            } else {
+                INVALID
+            };
+            remaining = remaining.checked_sub(size).ok_or(error)?;
+            // Only text counts as a document. Skip a large binary object, but
+            // verify it like any other.
+            if large {
+                if batch.is_text(&id, size)? {
+                    return Err(error.into());
+                }
+                continue;
             }
-            remaining = remaining.checked_sub(size).ok_or(INVALID)?;
             let bytes = batch.object(&id, "blob", size)?;
             if bytes.len() != size {
                 return Err(INVALID.into());

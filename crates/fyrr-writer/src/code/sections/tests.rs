@@ -96,6 +96,25 @@ fn rust_definitions_cover_original_blob_bytes() {
     assert_eq!(map["sections"][0]["source_span"]["end_byte"], 4095);
     assert_eq!(map["sections"][2]["code_symbol"]["qualified_name"], "brew");
 
+    // Without a newline near byte 4096, the cut keeps the name there whole.
+    let line = "čaj ".repeat(818);
+    for (name, end) in [
+        ("orangenectarine", 4090),
+        ("orange_nectarine", 4090),
+        ("orang_nectarine", 4090),
+        ("orange\u{301}nectarine", 4090),
+        ("žluťoučký", 4090),
+        ("orange nectarine", 4096),
+        ("pe、nectarine", 4095),
+    ] {
+        let map = check(
+            "line.txt",
+            &format!("{line}{name} apple\n"),
+            "text_fallback",
+        );
+        assert_eq!(map["sections"][0]["source_span"]["end_byte"], end, "{name}");
+    }
+
     let sig = "fn brew(\r\n &self\r\n) -> u8;";
     let text = format!("trait Café {{ {sig} }}\r\nfn brew() {{}}");
     let map = check("čaj dir/api.RS", &text, "parsed");

@@ -86,6 +86,10 @@ pub(crate) fn extract(
         Err(reason) => (Vec::new(), Some(reason)),
     };
 
+    // The `simple` tokenizer's word characters, plus `_` and combining accents,
+    // so a cut does not split a name.
+    let name = |c: char| c == '_' || c.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&c);
+
     // Split at declaration starts. An enclosing definition can span many sections.
     // Only the metadata prefix is bounded, never the source text.
     let mut budget = RECORD_BUDGET.saturating_sub(json_len(metadata, Json::Compact));
@@ -99,10 +103,17 @@ pub(crate) fn extract(
         let boundary = symbols.peek().map_or(source.len(), |(at, _)| *at);
         let mut end = boundary;
         if boundary - start > SECTION_BYTES {
-            let mid = start + SECTION_BYTES / 2;
+            let mid = source.ceil_char_boundary(start + SECTION_BYTES / 2);
             end = source.floor_char_boundary(start + SECTION_BYTES);
-            if let Some(i) = data[mid..end].iter().rposition(|&b| b == b'\n') {
+            let tail = &source[mid..end];
+            if let Some(i) = tail.rfind('\n') {
                 end = mid + i + 1;
+            } else if source[end..].starts_with(name) {
+                // Move a cut name to the next section, unless it fills the tail.
+                let kept = tail.trim_end_matches(name).len();
+                if kept > 0 {
+                    end = mid + kept;
+                }
             }
         }
         let text = &source[start..end];

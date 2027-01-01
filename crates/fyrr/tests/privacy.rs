@@ -368,6 +368,43 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         assert!(versions.windows(name.len()).any(|bytes| bytes == name));
     }
     assert_eq!(search(&repo, "novy.rs"), current);
+
+    // A binary asset above the 8 MiB document limit is no document, even if
+    // only its last byte shows that. It must still match its object ID.
+    for (path, last) in [("nul.bin", 0), ("cut.bin", 0xe2)] {
+        let mut asset = vec![b'a'; 8 << 20];
+        asset.push(last);
+        fs::write(repo.join(path), asset).unwrap();
+        run_git(&repo, &["add", path]);
+    }
+    commit(&repo);
+    let setup = init(&repo).output().unwrap();
+    assert!(setup.status.success(), "{:?}", common::text(&setup));
+    assert!(common::text(&setup).0.contains("(2 files)"));
+    let current = search(&repo, "novy.rs");
+    let object = |path: &str| {
+        let id = common::text(&run_git(&repo, &["rev-parse", &format!("HEAD:{path}")])).0;
+        let (directory, name) = id.trim().split_at(2);
+        repo.join(".git/objects").join(directory).join(name)
+    };
+    let (asset, aside) = (object("cut.bin"), home.join("aside"));
+    fs::rename(&asset, &aside).unwrap();
+    fs::copy(object("nul.bin"), &asset).unwrap();
+    unavailable("apricot");
+    fs::rename(&aside, &asset).unwrap();
+    assert_eq!(search(&repo, "novy.rs"), current);
+    // Text of the same size still fails. Its characters cross read boundaries.
+    fs::write(repo.join("large.txt"), "€".repeat(((8 << 20) + 1) / 3)).unwrap();
+    run_git(&repo, &["add", "large.txt"]);
+    commit(&repo);
+    let mut find = command(&repo);
+    find.args(query);
+    for mut refused in [init(&repo), find] {
+        let output = refused.output().unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(common::text(&output).1.contains("envelope_bounds_invalid"));
+    }
+    run_git(&repo, &["rm", "-q", "nul.bin", "cut.bin", "large.txt"]);
     run_git(&repo, &["rm", "-q", "novy.rs", "čaj.mts"]);
     commit(&repo);
     let empty = command(&repo).args(query).output().unwrap();
@@ -407,6 +444,9 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     for n in 0..65 {
         fs::write(many.join(format!("{n}.txt")), "filler\n").unwrap();
     }
+    // The 4096-byte section limit falls inside the long word.
+    let line = "čaj ".repeat(818) + "orangenectarine apple\n";
+    fs::write(many.join("64.txt"), line).unwrap();
     run_git(&repo, &["add", "many"]);
     commit(&repo);
     let output = command(&repo)
@@ -419,6 +459,16 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     for (path, _, body) in files {
         let hit = answer.hits.iter().find(|h| h.root_id == path).unwrap();
         assert_eq!(hit.content.as_ref().unwrap(), &format!("{body}\r\n"));
+    }
+
+    for (term, hits) in [("orangenectarine", 1), ("orange", 0), ("nectarine", 0)] {
+        let output = command(&repo)
+            .args(["search", term, "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", common::text(&output));
+        let answer: fyrr_core::mcp::SearchOutput = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer.hits.len(), hits, "{term}");
     }
 
     // Edited and deleted files leave the candidates before ranking, so the
