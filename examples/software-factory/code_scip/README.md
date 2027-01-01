@@ -200,16 +200,27 @@ In `Codec.first`, the first iterable sees the class method `compile`.
 The dictionary comprehension in `Codec.formats` skips the class
 namespace but runs immediately, so it reads the builtin. The graph
 withholds links to later module writes in comprehensions and lambdas
-in the class body. Even a stored generator like `Codec.saved` can run
-before the write. A method body like `Codec.later` can link to a later
-unconditional definition. The module annotation `max: object` leaves
-`Codec.missing` reading the builtin `max`.
+in the class body. In `collect`, the comprehension runs when the function
+builds `Batch`, before the module defines `sorted`. Even a stored generator
+like `Codec.saved` can run before the write. A method like `Codec.later`
+can link to a later unconditional definition, though a method called
+during class construction can still see an earlier object. The module
+annotation `max: object` leaves `Codec.missing` reading the builtin `max`.
 
 These checks cover names with competing scopes. They do not model
 general execution order. With no class binding for a name, a comprehension
-can still link to a later module definition. A nested generic class can
-also get a wrong link in its bases when its body captures a type parameter
-that shares its name with the class and an earlier enclosing member.
+can still link to a later module definition.
+
+A nested generic class can capture a type parameter in its body or a
+closure. In CPython 3.13 and 3.14 this can make a base expression look
+in the enclosing class first. In `Shelf.Edge`, the annotation leaves
+the earlier value in place. The graph withholds the link from
+`tuple[Edge]` to the parameter but keeps the link from `saved`.
+
+In `Shelf.Item`, the annotation alone creates no value. In `Shelf.Tag`,
+a direct `del` removes the earlier member. Both bases keep their
+parameter links, as does `Shelf.Key` without a capture. Conditional
+deletes and classes inside control flow can still cost valid links.
 
 The graph checks even a single class binding. In `Single`, the annotation
 `len: object` leaves the builtin in place. In `Wrapped`, `((a)): int`
@@ -219,7 +230,9 @@ makes `a` a class local instead. In `Record`, Python stores
 links inside assignment targets and annotations, and to names written
 by `:=` in a class statement that might skip the write.
 
-The same-file checks cover CPython 3.13 and 3.14 with scip-python 0.6.8.
+Separate probes cover CPython 3.13 and 3.14 with scip-python 0.6.8.
+The combined `local.py` fixture includes `x: (__w := 1)` in `annotated`.
+Only 3.13 accepts that annotation, so 3.14 cannot compile the whole file.
 In `Reader.get`, both versions evaluate the default immediately. Python
 3.13 evaluates the annotations at definition time by default. Python 3.14
 can evaluate them after `Reader.Status` exists. The graph keeps the
