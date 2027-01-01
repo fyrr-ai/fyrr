@@ -404,6 +404,7 @@ def test_release_controls(rows, monkeypatch, tmp_path):
     monkeypatch.setattr(matrix.graph.View, "__init__", drop_coverage)
     for path, stage, task, metric in (
         ("src/extra.rs", ("a", "missing"), "scip_ingest", "partial"),
+        ("src/extra.rs", ("b", "missing"), "scip_ingest", "partial"),
         ("src/lib.rs", ("a", "matched"), "scip_ingest", "partial"),
         ("src/lib.rs", ("b", "matched"), "scip_status", "partial"),
         ("src/lib.rs", ("a", "stale"), "scip_status", "stale"),
@@ -418,6 +419,43 @@ def test_release_controls(rows, monkeypatch, tmp_path):
             resolved = changed["fyrr/a.rs/resolved"]
             assert resolved["metrics"]["coverage"] is None
             assert matrix.release(clean | {"fyrr/a.rs/resolved": resolved}) == "blocked"
+
+    def damage_extra(view, *args, **kwargs):
+        view_init(view, *args, **kwargs)
+        file = matrix.PROJECT, "src/extra.rs"
+        record = view.coverage.get(file)
+        if record is None or record.revision != revision or record.compiler != "missing":
+            return
+        if isinstance(extra_fault, dict):
+            view.coverage[file] = replace(record, **extra_fault)
+            return
+        i = next(i for i, e in enumerate(view.edges) if e.use[:2] == file)
+        if extra_fault == "drop":
+            view.edges.pop(i)
+        elif extra_fault == "move":
+            view.edges[i] = replace(view.edges[i], use=(*file, (12, 17)))
+        else:
+            target = matrix.PROJECT, "src/a.rs", (7, 12)
+            view.edges.append(replace(view.edges[i], kind="reference", target=target))
+
+    monkeypatch.setattr(matrix.graph.View, "__init__", damage_extra)
+    for revision in ("a", "b"):
+        for extra_fault in (
+            {"compiler": "matched"},
+            {"semantic_coverage": (0, 1)},
+            {"syntax_coverage": None},
+            "drop",
+            "move",
+            "extra",
+        ):
+            changed = matrix.task_rows()
+            matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+            key = "fyrr/shared/scip_ingest"
+            assert changed[key]["metrics"] == {"partial": False, "stale": True}, (
+                revision,
+                extra_fault,
+            )
+            assert matrix.release(clean | {key: changed[key]}) == "blocked"
 
     def damage_seeds(view, indexes, heads, allowed, **kwargs):
         def visible(p, path):
