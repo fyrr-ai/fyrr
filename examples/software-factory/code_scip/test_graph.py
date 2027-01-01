@@ -635,6 +635,15 @@ def enclosing_class():
         before = a
         (a): int = 1
         after = a
+
+class Codec:
+    formats = {name: compile for name in ("re", "glob")}
+    saved = (compile for _ in (1, 2))
+    def compile(): pass
+    first = [x for x in (compile,)]
+    def later(): return [compile for _ in (1,)]
+    def missing(): return max
+def compile(): pass
 """
     }
     index = load(A, local, parse, artifact=manifest("local", local))
@@ -672,6 +681,9 @@ def enclosing_class():
         ((2504, 2505), site(graph, "local/chain().K#d.")),
         # Only Assigned binds a class local and skips the enclosing function.
         ((2685, 2686), site(graph, "local/a().")),
+        # The first iterable sees the class. The method reads the module.
+        ((2884, 2891), site(graph, "local/Codec#compile().")),
+        ((2920, 2927), site(graph, "local/compile().")),
     }
     # SCIP omits the bound. Like Alias, it can read the later class binding.
     assert index.syntax["local.py"]._local_values[1165, 1170] is None

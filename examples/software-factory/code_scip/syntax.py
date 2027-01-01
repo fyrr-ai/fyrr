@@ -409,19 +409,18 @@ def _scopes(name, active):
             nested = True
 
 
-def _module_target(root, binding, name):
-    # A class inside a function can run on either side of a later module
-    # write. Require an unconditional write in a completed module statement.
+def _module_target(root, binding, name, deferred=False):
     if not binding:
         return None
     statement = root.child_with_descendant(binding)
-    if statement.end_byte > name.start_byte:
+    if not deferred and statement.end_byte > name.start_byte:
         return None
-    return _statement_target(statement, binding, name, None)
+    # Even a deferred read needs a module statement that binds the name.
+    return _statement_target(statement, binding, statement.end_byte, None)
 
 
-def _statement_target(statement, binding, name, earlier):
-    if name.start_byte < statement.start_byte:
+def _statement_target(statement, binding, position, earlier):
+    if position < statement.start_byte:
         return earlier
     if statement.type == "expression_statement":
         statement = statement.named_child(0)
@@ -440,18 +439,16 @@ def _statement_target(statement, binding, name, earlier):
             return earlier
         # The RHS runs before the targets, but a later target can already
         # see an earlier store. An annotation runs after the assignment.
-        if right.start_byte <= name.start_byte < right.end_byte:
+        if right.start_byte <= position < right.end_byte:
             return earlier if right.type != "assignment" else None
         if statement.type == "for_statement":
             body = statement.child_by_field_name("body")
-            return (
-                binding.byte_range if body.start_byte <= name.start_byte < body.end_byte else None
-            )
-        if name.start_byte < statement.end_byte:
+            return binding.byte_range if body.start_byte <= position < body.end_byte else None
+        if position < statement.end_byte:
             return None
     elif statement.type not in _GENERIC_DECLARATIONS:
         return None
-    return earlier if name.start_byte < statement.end_byte else binding.byte_range
+    return earlier if position < statement.end_byte else binding.byte_range
 
 
 def _parenthesized_annotation(binding):
@@ -466,9 +463,9 @@ def _parenthesized_annotation(binding):
     )
 
 
-def _local_target(name, scopes, active):
+def _local_target(name, scopes, active, class_scope):
     root = active[0][0]
-    through_class = False
+    method_body = False
     lazy = False
     for scope in _scopes(name, active):
         if scope.type in ("type", "type_alias_statement"):
@@ -476,20 +473,23 @@ def _local_target(name, scopes, active):
             lazy = True
         if scope.type == "function_definition" and _in_default(name, scope):
             continue
-        class_body = _class_body(scope)
-        through_class = through_class or class_body
+        # Comprehensions skip the class namespace but can run immediately.
+        # Allow a later write in a method body. A function enclosing the
+        # class can build it before the write, and a generator can run early.
+        if class_scope and scope.type == "block" and scope.start_byte > class_scope.start_byte:
+            method_body = True
         if scope not in scopes:
             continue
         binding = scopes[scope]
-        if binding and class_body:
+        if binding and _class_body(scope):
             if _parenthesized_annotation(binding):
                 continue
             # A missing class local skips enclosing functions.
             earlier = None if lazy else _module_target(root, scopes.get(root), name)
             statement = scope.child_with_descendant(binding)
-            return _statement_target(statement, binding, name, earlier)
-        if through_class and scope == root:
-            return _module_target(root, binding, name)
+            return _statement_target(statement, binding, name.start_byte, earlier)
+        if class_scope and scope == root:
+            return _module_target(root, binding, name, deferred=method_body)
         return binding and binding.byte_range
     return None
 
@@ -527,7 +527,9 @@ def _value_uses(node, children, values, active, tree, in_class, local, prefixes)
             continue
         if text in local:
             key = _mangled_name(name, prefixes) if _private_name(name) else text
-            tree._local_values[name.byte_range] = _local_target(name, local.get(key, {}), active)
+            tree._local_values[name.byte_range] = _local_target(
+                name, local.get(key, {}), active, in_class
+            )
         if text not in values or (in_class and _private_name(name)):
             continue
         scopes = values[text]
@@ -702,13 +704,13 @@ def syntax(path, root):
     }
     definitions, calls = result.definitions, result.calls
     functions, tagged = set(), set()
-    pending = [(root, False)]
+    pending = [(root, None)]
     while pending:
         node, in_class = pending.pop()
         # Python mangles private names even inside nested method bodies.
         if grammar == _PYTHON and node.type == "block" and node.parent.type == "class_definition":
             name = node.parent.child_by_field_name("name")
-            in_class = name and name.text
+            in_class = node if name and name.text else None
         children = node.named_children
         for child in children:
             pending.append((child, in_class))

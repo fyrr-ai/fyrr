@@ -196,6 +196,21 @@ on either side of a later write. In `build`, the first call sees the
 builtin `open` and the second sees the module function. The graph
 withholds the link at their shared read site.
 
+In `Codec.first`, the first iterable sees the class method `compile`.
+The dictionary comprehension in `Codec.formats` skips the class
+namespace but runs immediately, so it reads the builtin. The graph
+withholds links to later module writes in comprehensions and lambdas
+in the class body. Even a stored generator like `Codec.saved` can run
+before the write. A method body like `Codec.later` can link to a later
+unconditional definition. The module annotation `max: object` leaves
+`Codec.missing` reading the builtin `max`.
+
+These checks cover names with competing scopes. They do not model
+general execution order. With no class binding for a name, a comprehension
+can still link to a later module definition. A nested generic class can
+also get a wrong link in its bases when its body captures a type parameter
+that shares its name with the class and an earlier enclosing member.
+
 The graph checks even a single class binding. In `Single`, the annotation
 `len: object` leaves the builtin in place. In `Wrapped`, `((a)): int`
 leaves the enclosing function's `a` visible. The assignment in `Assigned`
