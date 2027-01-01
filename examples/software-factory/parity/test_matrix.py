@@ -128,7 +128,11 @@ def test_reader(rows):
         for arm in ("native", "Loom", "fyrr"):
             status = "passed" if (arm, path) == ("fyrr", "a.ts") else "untested"
             assert rows[f"{arm}/{path}/inherit"]["status"] == status
+            assert rows[f"{arm}/{path}/read"]["status"] == status
             assert rows[f"{arm}/{path}/override"]["status"] == "untested"
+    reads = rows["fyrr/a.ts/read"]["metrics"]
+    assert reads["precision"] == reads["recall"] == [5, 5]
+    assert reads["unknown"] == reads["incorrect_exact_edges"] == 0
     for key in (
         "fyrr/a.go/embed",
         "fyrr/a.go/implement",
@@ -662,6 +666,87 @@ def test_release_controls(rows, monkeypatch, tmp_path):
             else:
                 assert changed[key] == rows[key]
         assert changed["fyrr/a.rs/resolved"] == rows["fyrr/a.rs/resolved"]
+
+    key = "fyrr/a.ts/read"
+
+    def edited_palette(source):
+        if "paint.ts" in source:
+            return source | {"paint.ts": source["paint.ts"].replace(b"shade", b"other")}
+        return source
+
+    changed = rows | matrix.task_rows()
+    matrix.references(changed, {k: {} for k in matrix.CALLS}, edited_palette)
+    assert changed[key]["status"] == "failed"
+
+    def damage_reads(view, indexes, heads, allowed, **kwargs):
+        project = matrix.PROJECT
+        if project not in heads or heads[project].revision != "palette":
+            return view_init(view, indexes, heads, allowed, **kwargs)
+        if read_fault in ("revision", "config", "dependencies"):
+            heads = {project: replace(heads[project], **{read_fault: "old"})}
+        view_init(view, indexes, heads, lambda p, path: allowed(p, path) and path != read_fault)
+        if not view.typescript_reads:
+            return
+        reads = view.typescript_reads
+        edge = reads[0]
+        if read_fault == "missing":
+            reads.pop()
+        elif read_fault == "duplicate":
+            reads[-1] = edge
+        elif read_fault == "extra":
+            reads.append(edge)
+        elif isinstance(read_fault, tuple):
+            reads.append(next(e for e in view.edges if e.use[2] == read_fault))
+        elif read_fault == "reference":
+            view.edges.remove(edge)
+        elif read_fault in ("caller", "target"):
+            site = getattr(edge, read_fault)
+            view.definitions[site] = replace(view.definitions[site], symbol="wrong")
+        elif read_fault == "coverage":
+            del view.coverage[edge.caller[:2]]
+        elif read_fault == "producer":
+            file = edge.target[:2]
+            view.coverage[file] = replace(view.coverage[file], producer=("scip-typescript", "old"))
+        elif read_fault == "malformed":
+            reads.append(None)
+        elif read_fault == "absent":
+            del view.typescript_reads
+        elif isinstance(read_fault, dict):
+            reads[0] = replace(edge, **read_fault)
+
+    monkeypatch.setattr(matrix.graph.View, "__init__", damage_reads)
+    for read_fault in (
+        "paint.ts",
+        "colors.ts",
+        "revision",
+        "config",
+        "dependencies",
+        "missing",
+        "duplicate",
+        "extra",
+        (105, 110),  # typeof
+        (215, 218),  # assignment
+        (253, 258),  # compound initializer
+        "reference",
+        "caller",
+        "target",
+        "coverage",
+        "producer",
+        "malformed",
+        "absent",
+        {"caller": (matrix.PROJECT, "paint.ts", (382, 389))},
+        {"use": (matrix.PROJECT, "paint.ts", (199, 204))},
+        {"use": (matrix.PROJECT, "paint.ts", (202.0, 207))},
+        {"target": (("demo", "other"), "colors.ts", (13, 17))},
+        {"target": (matrix.PROJECT, "colors.ts", [13, 17])},
+        {"kind": "confirmed_call"},
+    ):
+        changed = rows | matrix.task_rows()
+        matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+        assert changed[key]["status"] == "failed", read_fault
+        assert matrix.release(clean | {key: changed[key]}) == "blocked"
+        if read_fault in ("duplicate", "extra", "malformed"):
+            assert changed[key]["metrics"]["incorrect_exact_edges"] == 1
 
     def damage_web(view, indexes, heads, allowed, **kwargs):
         project = matrix.PROJECT

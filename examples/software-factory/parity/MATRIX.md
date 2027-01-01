@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 747 | 0 | 2,344 | 357 | 2 |
-| With held-out files | 756 | 0 | 2,335 | 357 | 2 |
+| Offline | 748 | 0 | 2,343 | 357 | 2 |
+| With held-out files | 757 | 0 | 2,334 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -239,6 +239,19 @@ three windows have no structural labels. Null means unmeasured.
   the `Base.retry` group. The interface call `svc.retry` names `Service.retry`.
   Neither call selects a runtime target. Overload selection and overrides
   remain untested.
+- The `a.ts/read` row checks one [palette build](../code_scip/fixtures/ts_values)
+  from scip-typescript 0.6.2. Each reader opens `paint.ts` and `colors.ts`
+  at one additional publication pin (573 bytes, two access checks and two
+  file fetches). Both files must match the build, including the revision,
+  compiler configuration and package manifest.
+  Only a whole variable initializer or a direct element of a returned array
+  qualifies, with at most one property lookup. In `sample`, two uses of
+  `shade` and one of `palette.dusk` reach `dusk`. The object and property in
+  `ink.hue` count separately. Match exactly five cross-file references by
+  project, file, owner, UTF-8 byte ranges and full compiler symbols (5/5
+  precision and recall). Imports, type queries, writes, compound expressions
+  and other unlabelled references earn no credit. This fixture leaves
+  general TypeScript read coverage, other extensions and JavaScript untested.
 - For `callers` and `callees`, walk every definition in both directions,
   including those with no expected calls. Compare the caller, call token
   and target by file and UTF-8 byte range for each direct result. Report

@@ -565,6 +565,97 @@ def rust_dispatch(rows, read, parse):
     )
 
 
+def ts_reads(read, parse):
+    folder = SCIP / "ts_values"
+    pins = json.loads((folder / "sha256.json").read_bytes())
+    build = graph.Stamp("palette", pins["tsconfig.json"], pins["package.json"])
+    stamp = graph.Stamp(
+        "palette",
+        hashlib.sha256((folder / "tsconfig.json").read_bytes()).hexdigest(),
+        hashlib.sha256((folder / "package.json").read_bytes()).hexdigest(),
+    )
+    artifact = build, pins, pins["values.scip"], (folder / "values.scip").read_bytes()
+    sources = read({p: (folder / p).read_bytes() for p in ("paint.ts", "colors.ts")})
+    paint = PROJECT, "paint.ts"
+    colors = PROJECT, "colors.ts"
+    sample = *paint, (128, 134)
+    prefix = "scip-typescript npm palette 1.0.0 "
+    expected = [
+        (graph.Edge(sample, (*paint, use), (*colors, span), "reference"), name)
+        for use, span, name in (
+            ((202, 207), (13, 17), "dusk."),
+            ((312, 317), (13, 17), "dusk."),
+            ((327, 331), (13, 17), "dusk."),
+            ((333, 336), (36, 39), "ink."),
+            ((337, 340), (44, 47), "hue0:"),
+        )
+    ]
+
+    def score(observed):
+        row = check(
+            2238,
+            "Miss a value read or count a write or type query",
+            [e for e, _ in expected],
+            observed,
+        )
+        row["metrics"]["incorrect_exact_edges"] = len(observed) - row["metrics"]["precision"][0]
+        return row
+
+    try:
+        index = graph.load(stamp, sources, parse, artifact=artifact)
+    except ValueError:
+        return score([])
+    view = graph.View({PROJECT: index}, {PROJECT: stamp}, lambda _, path: path in sources)
+
+    if not (
+        isinstance(getattr(view, "coverage", None), dict)
+        and isinstance(getattr(view, "definitions", None), dict)
+        and isinstance(getattr(view, "edges", None), list)
+        and isinstance(getattr(view, "typescript_reads", None), list)
+    ):
+        return score([])
+
+    def current(file):
+        record = view.coverage.get(file)
+        return (
+            isinstance(record, graph.Coverage)
+            and record.revision == "palette"
+            and record.source_matches is True
+            and record.compiler == "matched"
+            and record.producer == ("scip-typescript", "0.6.2")
+            and record.language == "typescript"
+        )
+
+    def defined(site, name):
+        declaration = view.definitions.get(site)
+        return (
+            isinstance(declaration, graph.Occurrence)
+            and declaration.definition is True
+            and declaration.span == site[2]
+            and all(type(n) is int for n in declaration.span)
+            and declaration.symbol == prefix + name
+        )
+
+    fresh = current(paint) and current(colors) and defined(sample, "`paint.ts`/sample().")
+
+    def evidence(edge):
+        # Compare before hashing. Even a malformed or unexpected read counts in precision.
+        for wanted, name in expected:
+            if (
+                edge == wanted
+                and fresh
+                and all(
+                    type(n) is int for site in (edge.caller, edge.use, edge.target) for n in site[2]
+                )
+                and defined(edge.target, "`colors.ts`/" + name)
+                and [e for e in view.edges if getattr(e, "use", None) == edge.use] == [edge]
+            ):
+                return edge
+        return None
+
+    return score([evidence(e) for e in view.typescript_reads])
+
+
 def c_include(view):
     file = PROJECT, "meter.c"
     coverage = view.coverage.get(file)
@@ -1163,6 +1254,7 @@ def references(rows, files, read):
     path, gold = CALLS["a.rs"]
     changed, second, _, edited = build("b", (".rs",))
     walks(rows, rust, changed, python, web, views["a.go"])
+    rows["fyrr/a.ts/read"] = ts_reads(read, parse)
 
     def syntax_only(view, revision, sources):
         file = PROJECT, extra_path
