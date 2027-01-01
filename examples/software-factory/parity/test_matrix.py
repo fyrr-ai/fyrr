@@ -37,6 +37,7 @@ def rows():
     if len(matrix.readers(binary)) == 2:
         assert versions[1].endswith("(reader-only build)")
     for run in report["readers"]:
+        assert run["ts_override_fixture_http"] == 12
         assert run["storage"] and run["http_429"] == run["reader_writes"] == 0
     return report["rows"]
 
@@ -129,7 +130,10 @@ def test_reader(rows):
             status = "passed" if (arm, path) == ("fyrr", "a.ts") else "untested"
             assert rows[f"{arm}/{path}/inherit"]["status"] == status
             assert rows[f"{arm}/{path}/read"]["status"] == status
-            assert rows[f"{arm}/{path}/override"]["status"] == "untested"
+            assert rows[f"{arm}/{path}/override"]["status"] == status
+    override = rows["fyrr/a.ts/override"]["metrics"]
+    assert override["precision"] == override["recall"] == [2, 2]
+    assert override["unknown"] == override["incorrect_exact_edges"] == 0
     reads = rows["fyrr/a.ts/read"]["metrics"]
     assert reads["precision"] == reads["recall"] == [5, 5]
     assert reads["unknown"] == reads["incorrect_exact_edges"] == 0
@@ -277,6 +281,86 @@ def test_reader_paths(monkeypatch, tmp_path):
         monkeypatch.setenv("FYRR_READER_BIN", path)
         with pytest.raises(SystemExit, match="FYRR_READER_BIN is not a file"):
             matrix.readers(full)
+
+
+def test_ts_override(monkeypatch):
+    project = matrix.PROJECT
+    source = project, "caller.ts", (122, 125)
+    target = project, "base.ts", (169, 172)
+    init = matrix.graph.View.__init__
+
+    def damage(view, indexes, heads, allowed):
+        if heads[project].revision == "a":
+            return init(view, indexes, heads, allowed)
+        if fault == "stale":
+            heads = {project: replace(heads[project], revision="a")}
+        init(view, indexes, heads, lambda p, path: path != fault and allowed(p, path))
+        pairs = view.typescript_overrides
+        if fault == "missing":
+            pairs.clear()
+        elif fault == "kind":
+            pairs.clear()
+            view.edges.append(matrix.graph.Edge(None, source, target, "reference"))
+        elif fault == "previous":
+            pairs[source] = project, "base.ts", (94, 97)
+        elif fault == "malformed":
+            pairs[source] = project, "base.ts", (169.0, 172)
+        elif fault in ("static", "overload"):
+            span = (247, 250) if fault == "static" else (326, 329)
+            pairs[project, "caller.ts", span] = target
+        elif fault == "mixed":
+            file = project, "caller.ts"
+            view.coverage[file] = replace(view.coverage[file], revision="a")
+        elif fault == "owner":
+            owner = project, "base.ts", (141, 146)
+            view.definitions[owner] = replace(view.definitions[owner], symbol="other")
+        elif fault == "method":
+            view.definitions[target] = replace(view.definitions[target], enclosing=(94, 125))
+        elif fault == "export":
+            view.edges = [e for e in view.edges if e.use[2] != (276, 284)]
+        elif fault == "call":
+            invocation = next(e for e in view.edges if e.use[2] == (612, 615))
+            view.edges[view.edges.index(invocation)] = replace(
+                invocation, kind="confirmed_call", target=source
+            )
+
+    phases = []
+
+    def read(files):
+        assert set(files) == {"base.ts", "caller.ts"}
+        phases.append(files)
+        if fault == "edited":
+            files["caller.ts"] += b" "
+        if fault == "reused":
+            files["base.ts"] = first["base.ts"]
+        return files
+
+    monkeypatch.setattr(matrix.graph.View, "__init__", damage)
+    fault = None
+    assert matrix.ts_override(read)["status"] == "passed"
+    first, second = phases
+    assert first["caller.ts"] == second["caller.ts"]
+    assert b"Alpha as Selected" in first["base.ts"] and b"Bravo as Selected" in second["base.ts"]
+    for fault in (
+        "edited",
+        "reused",
+        "mixed",
+        "caller.ts",
+        "base.ts",
+        "stale",
+        "missing",
+        "kind",
+        "previous",
+        "malformed",
+        "static",
+        "overload",
+        "owner",
+        "method",
+        "export",
+        "call",
+    ):
+        result = matrix.ts_override(read)
+        assert result["status"] == "failed", fault
 
 
 def test_release_controls(rows, monkeypatch, tmp_path):
@@ -987,6 +1071,9 @@ def test_replay_faults(monkeypatch, fault):
             assert matrix.release(clean | {key: report["rows"][key]}) == "blocked"
         assert report["rows"]["fyrr/a.rs/freshness"]["status"] == "passed"
     if fault == "combined":
+        key = "fyrr/a.ts/override"
+        assert report["rows"][key]["metrics"] == {"source_verified": False}
+        assert matrix.release(clean | {key: report["rows"][key]}) == "blocked"
         assert report["rows"]["fyrr/a.rs/freshness"]["status"] == "failed"
     for name, metric in checks:
         key = "fyrr/shared/" + name
@@ -1013,7 +1100,11 @@ def combined_faults(monkeypatch):
     def mix_fork(repo, user, code, version, path):
         if repo.directory.name == "fork" and path == "a.rs":
             version = status(repo)[0]
-        return fetch(repo, user, code, version, path)
+        page = fetch(repo, user, code, version, path)
+        if repo.directory.name == "fork" and path == "base.ts":
+            # Withdraw Ben after the first file of the direct override fixture.
+            repo.access(code, version.grant + 1, ["usr:ann"], minimum=1)
+        return page
 
     def leak_edit(repo, user, code, version, query):
         if query == "draftonly":

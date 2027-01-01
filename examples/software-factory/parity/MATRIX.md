@@ -1,14 +1,17 @@
 # Context coverage by task
 
-**Release open.** Both local reader builds agree on all 3,448 rows.
+**Release open.** The full and reader-only builds agreed on all 3,448 rows
+in the current offline replay, including the direct TypeScript override
+check. The historical held-out replay predates that check.
+
 The explicitly selected GitHub fixture tree admits all 141 paths. With
 no `code_paths`, the legacy filter still admits only 31. Neither result
 measures parser coverage.
 
-| Replay | Passed | Failed | Untested | Unavailable | Exit |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 748 | 0 | 2,343 | 357 | 2 |
-| With held-out files | 757 | 0 | 2,334 | 357 | 2 |
+| Replay | Passed | Failed | Untested | Unavailable |
+| --- | ---: | ---: | ---: | ---: |
+| Offline (current) | 749 | 0 | 2,342 | 357 |
+| With held-out files (historical) | 757 | 0 | 2,334 | 357 |
 
 ## Reproduce from the repository root
 
@@ -180,8 +183,9 @@ three windows have no structural labels. Null means unmeasured.
   return the source bytes used for scoring. Each file must reopen at the
   publication pin as one complete record matching the expected bytes.
   A refusal or mismatch sets `source_verified` to false and blocks release.
-  The replay marks `a.ts/read` as failed for the palette fixture and
-  `scip_ingest` for other reference fixtures. Checks that could not run
+  The replay marks `a.ts/read` as failed for the palette fixture,
+  `a.ts/override` for the direct method fixture and `scip_ingest` for
+  other reference fixtures. Checks that could not run
   stay untested. The resolved rows include all exact edges, even at
   unexpected sites. Check the project, target file, byte spans and kind,
   including the renamed import in both Rust builds. Every unconfirmed
@@ -242,8 +246,22 @@ three windows have no structural labels. Null means unmeasured.
   uncertain calls and two static SCIP symbols per build by UTF-8 byte range.
   In `start`, the receiver `child` has type `Child` and `child.retry` names
   the `Base.retry` group. The interface call `svc.retry` names `Service.retry`.
-  Neither call selects a runtime target. Overload selection and overrides
-  remain untested.
+  Neither call selects a runtime target.
+- The `a.ts/override` row checks only a direct instance method in
+  [two builds](../code_scip/fixtures/ts_override). For each revision,
+  reopen both `base.ts` and `caller.ts` with Ben’s access and match their
+  bytes to the pinned SCIP and TypeScript checker inputs. Match exactly
+  one override pair per build by project, path, owner, full symbol and
+  UTF-8 byte range. Only the re-export changes. `Derived.run` at [122,125)
+  must move from `Alpha.run` at [94,97) to `Bravo.run` at [169,172).
+  Reject extra pairs, including static methods and overloads. All five
+  invocations must remain unresolved. Overload selection, runtime dispatch
+  and other extensions remain untested by this check.
+  Each reader reports `ts_override_fixture_http` separately. Expect 12
+  fixture requests across both phases (two write keys, two publications,
+  four access checks and four file fetches covering 2,162 bytes).
+  These requests are part of the replay. They do not measure ongoing
+  service costs or add a production storage path.
 - The `a.ts/read` row checks one [palette build](../code_scip/fixtures/ts_values)
   from scip-typescript 0.6.2. Each reader opens `paint.ts` and `colors.ts`
   at one additional publication pin (573 bytes, two access checks and two
