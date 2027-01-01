@@ -8,7 +8,7 @@ use crate::sync_lease::{CursorLease, ScopeError};
 use crate::{Result, WriterError, commit};
 use futures::TryStreamExt;
 use fyrr_core::Contract;
-use fyrr_core::config::{Config, LoadedConfig, PermissionsMode, StorageBackend};
+use fyrr_core::config::{Config, LoadedConfig, PermissionsMode, SourceConfig, StorageBackend};
 use fyrr_core::connector::{
     BatchBody, CONNECTOR_CONTRACT_VERSION, ChangeOp, ConnectorBatch, CursorState, CursorStep,
     DocumentChange, SyncKind,
@@ -21,14 +21,7 @@ use std::collections::BTreeMap;
 const SOURCE: &str = "folder";
 const KIND: SyncKind = SyncKind::Content;
 
-/// Called only by the initialized project for its private worktree index.
-/// The caller must finish and authorize the entire scan before calling, even
-/// for an empty tree. Only this function derives deletes and predecessors.
-pub(crate) async fn sync_git_snapshot(
-    loaded: &LoadedConfig,
-    revision: &str,
-    mut documents: Vec<DocumentChange>,
-) -> Result<()> {
+async fn tree_config(loaded: &LoadedConfig) -> Result<(Config, SourceConfig)> {
     if !matches!(
         loaded.config.storage.backend(),
         Some(StorageBackend::Local { .. })
@@ -52,6 +45,73 @@ pub(crate) async fn sync_git_snapshot(
     {
         return Err(WriterError::SourceInvalid);
     }
+    Ok((config, source))
+}
+
+/// The head this tree would follow, and whether it already serves exactly
+/// this cursor. Checks the live identity and policy first.
+async fn served(config: &Config, revision: &str, end: &str) -> Result<(ServingHead, bool)> {
+    if git_cursor_oid(end).ok() != Some(revision) {
+        return Err(WriterError::BatchInvalid);
+    }
+    let cursor = CursorLease::peek(config, SOURCE, KIND).await?;
+    let head = LeaseGuard::peek(config).await?;
+    let current = cursor
+        .as_ref()
+        .and_then(|state| state.cursor.as_deref())
+        .map(git_cursor_oid)
+        .transpose()?;
+    if current.is_none() && head.content.is_some() {
+        return Err(WriterError::CursorInvalid);
+    }
+    let identity = crate::io::identity(config, &head).await?;
+    let policy = crate::io::policy(config, &head).await?;
+    if *identity != commit::configured_identity(config, head.identity.generation)?
+        || policy.fixed_grants != commit::fixed_grants(config)?
+        || policy.read_only
+        || policy.retired_sources.contains_key(SOURCE)
+    {
+        return Err(WriterError::AuthorizationUnavailable);
+    }
+    // A confirmed cursor alone says nothing about visibility after a crash.
+    // Avoid both leases (and their writes) only for the published tree.
+    if let Some(state) = &cursor
+        && let Some(start) = &state.cursor
+        && current == Some(revision)
+        && published(config, &head, state).await?
+    {
+        // An empty tree has no stored rows against which to check a replay.
+        if start != end {
+            return Err(WriterError::ChangedRowsInvalid);
+        }
+        return Ok((head, true));
+    }
+    Ok((head, false))
+}
+
+/// Accept a tree without its documents only if exactly this cursor is served.
+pub(crate) async fn check_git_snapshot(
+    loaded: &LoadedConfig,
+    revision: &str,
+    end: &str,
+) -> Result<()> {
+    let (config, _) = tree_config(loaded).await?;
+    if !served(&config, revision, end).await?.1 {
+        return Err(WriterError::PublicationUnavailable);
+    }
+    Ok(())
+}
+
+/// Called only by the initialized project for its private worktree index.
+/// The caller must finish and authorize the entire scan before calling, even
+/// for an empty tree. Only this function derives deletes and predecessors.
+/// Returns the published cursor.
+pub(crate) async fn sync_git_snapshot(
+    loaded: &LoadedConfig,
+    revision: &str,
+    mut documents: Vec<DocumentChange>,
+) -> Result<String> {
+    let (config, source) = tree_config(loaded).await?;
     let token = git_revision(revision);
     if documents.iter().any(|d| {
         d.op != ChangeOp::Upsert
@@ -75,40 +135,9 @@ pub(crate) async fn sync_git_snapshot(
         return Err(WriterError::BatchInvalid);
     }
     let end = format!("{token}:{}", digest_json(&documents, Json::Compact));
-    if git_cursor_oid(&end).ok() != Some(revision) {
-        return Err(WriterError::BatchInvalid);
-    }
-    let cursor = CursorLease::peek(&config, SOURCE, KIND).await?;
-    let head = LeaseGuard::peek(&config).await?;
-    let current = cursor
-        .as_ref()
-        .and_then(|state| state.cursor.as_deref())
-        .map(git_cursor_oid)
-        .transpose()?;
-    if current.is_none() && head.content.is_some() {
-        return Err(WriterError::CursorInvalid);
-    }
-    let identity = crate::io::identity(&config, &head).await?;
-    let policy = crate::io::policy(&config, &head).await?;
-    if *identity != commit::configured_identity(&config, head.identity.generation)?
-        || policy.fixed_grants != commit::fixed_grants(&config)?
-        || policy.read_only
-        || policy.retired_sources.contains_key(SOURCE)
-    {
-        return Err(WriterError::AuthorizationUnavailable);
-    }
-    // A confirmed cursor alone says nothing about visibility after a crash.
-    // Avoid both leases (and their writes) only for the published tree.
-    if let Some(state) = &cursor
-        && let Some(start) = &state.cursor
-        && current == Some(revision)
-        && published(&config, &head, state).await?
-    {
-        // An empty tree has no stored rows against which to check a replay.
-        if start != &end {
-            return Err(WriterError::ChangedRowsInvalid);
-        }
-        return Ok(());
+    let (head, done) = served(&config, revision, &end).await?;
+    if done {
+        return Ok(end);
     }
 
     let (config, source) = (&config, &source);
@@ -125,7 +154,10 @@ pub(crate) async fn sync_git_snapshot(
                 credentials: &Default::default(),
                 revision_orders: false,
             };
-            preparation.git_tree(&writer, &token, documents, end).await
+            preparation
+                .git_tree(&writer, &token, documents, end.clone())
+                .await?;
+            Ok(end)
         })
         .await
     })

@@ -11,10 +11,12 @@ use fyrr_core::limits::{Json, digest_json, record_revision, try_json_len};
 use fyrr_core::mcp::SearchHit;
 use reqwest::Url;
 use rustix::fs::{Mode, OFlags, openat};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 
 fn reopen(expected: &Project) -> Result<Project> {
     let current = super::open().map_err(|_| WriterError::AuthorizationUnavailable)?;
@@ -185,22 +187,52 @@ fn document(
     })
 }
 
-struct FileProof {
-    blob: String,
-    unsupported_grammar: bool,
-    // Writer record ID and exclusive end in the original UTF-8 bytes.
-    sections: Vec<(String, usize)>,
-}
-
+/// One complete scan of the commit. Every file was readable and its blob verified.
 pub(super) struct Snapshot {
     worktree: String,
     branch: Option<String>,
+    origin: Option<String>,
     revision: String,
-    files: BTreeMap<String, FileProof>,
+    /// The blob ID and size of each eligible path.
+    files: BTreeMap<String, (String, usize)>,
+}
+
+/// Left after this executable has rendered, published and checked a commit.
+/// The next search repeats every check except rendering the same bytes.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    inputs: String,
+    cursor: String,
+    publication_id: String,
+    rows: u64,
+}
+
+/// Everything besides the Git objects that decides how a commit is rendered.
+fn inputs(project: &Project, config: &Config, origin: Option<&str>) -> Option<String> {
+    // Linux keeps this link on the running file, even after an upgrade
+    // replaces its path. Any change to that file moves ctime, so a different
+    // parser can never match. Without the link, every search renders again.
+    let exe = fs::metadata("/proc/self/exe").ok()?;
+    Some(digest_json(
+        &json!([
+            [exe.dev(), exe.ino(), exe.size()],
+            [exe.mtime(), exe.mtime_nsec(), exe.ctime(), exe.ctime_nsec()],
+            [
+                project.root.to_str()?,
+                project.state.to_str()?,
+                project.shared.to_str()?
+            ],
+            project.worktree_id,
+            project.revision,
+            origin,
+            config,
+        ]),
+        Json::Compact,
+    ))
 }
 
 struct Stage {
-    files: BTreeMap<String, FileProof>,
     changes: Vec<ContentChange>,
     bytes_left: u64,
     rows_left: u64,
@@ -211,7 +243,6 @@ impl Stage {
         &mut self,
         config: &Config,
         source: &SourceConfig,
-        blob: &str,
         document: DocumentChange,
     ) -> io::Result<()> {
         let large = io::ErrorKind::FileTooLarge;
@@ -226,52 +257,14 @@ impl Stage {
         if judged.verdict.is_some() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let doc = &judged.change;
-        let unsupported_grammar = doc
-            .metadata
-            .as_ref()
-            .and_then(|meta| meta.connector_map.as_ref())
-            .is_some_and(|map| {
-                map.get("extraction_status")
-                    .is_some_and(|s| s == "text_fallback")
-                    && map
-                        .get("reason")
-                        .is_some_and(|r| r == "unsupported_grammar")
-            });
-        let mut sections = Vec::with_capacity(doc.sections.len());
-        let mut end = 0;
-        for section in &doc.sections {
-            // The syntax extractor emits located sections of at most 4 KiB.
-            // Match prepare/page.rs exactly, rejecting unexpected chunking.
-            let location = section
-                .location
-                .as_ref()
-                .ok_or(io::ErrorKind::InvalidData)?;
-            if section.text.len() > crate::chunk::MAX_BYTES
+        // The syntax extractor emits located sections of at most 4 KiB.
+        // Match prepare/page.rs exactly, rejecting unexpected chunking.
+        if judged.change.sections.iter().any(|section| {
+            section.location.is_none()
+                || section.text.len() > crate::chunk::MAX_BYTES
                 || section.readers.is_some()
                 || section.vector.is_some()
-            {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            end += section.text.len();
-            let id = digest_json(&json!([doc.root_id, location]), Json::Compact);
-            sections.push((format!("{id}:0"), end));
-        }
-        let proof = try_json_len(&(&doc.root_id, blob, &sections))
-            .map_err(|_| io::ErrorKind::InvalidData)?;
-        self.bytes_left = self.bytes_left.checked_sub(proof as u64).ok_or(large)?;
-        if self
-            .files
-            .insert(
-                doc.root_id.clone(),
-                FileProof {
-                    blob: blob.to_owned(),
-                    unsupported_grammar,
-                    sections,
-                },
-            )
-            .is_some()
-        {
+        }) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         self.changes.push(ContentChange::Write(judged, None));
@@ -279,10 +272,12 @@ impl Stage {
     }
 }
 
+/// Without `render`, only verify the objects and the files. No documents return.
 fn collect(
     project: &Project,
     config: &Config,
     origin: Option<&str>,
+    render: bool,
 ) -> Result<(Snapshot, Vec<DocumentChange>)> {
     let revision = project
         .revision
@@ -290,8 +285,8 @@ fn collect(
         .ok_or(WriterError::SourceInvalid)?;
     let source = source(config)?;
     let limits = crate::batch::Limits::for_source(config, source);
+    let mut files = BTreeMap::new();
     let mut stage = Stage {
-        files: BTreeMap::new(),
         changes: Vec::new(),
         // Count the full serialized list including metadata, brackets and commas.
         bytes_left: limits.max_bytes.saturating_sub(2),
@@ -308,10 +303,16 @@ fn collect(
             // The Git tree supplies the bytes. A file without a current local
             // read grant must never participate in ranking.
             readable(project, path)?;
+            let proof = (blob.to_owned(), data.len());
+            if files.insert(path.to_owned(), proof).is_some() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if !render {
+                return Ok(());
+            }
             stage.push(
                 config,
                 source,
-                blob,
                 document(project, origin, revision, path, blob, data)?,
             )
         },
@@ -335,8 +336,9 @@ fn collect(
         Snapshot {
             worktree: project.worktree_id.clone(),
             branch: project.branch.clone(),
+            origin: origin.map(str::to_owned),
             revision: revision.to_owned(),
-            files: stage.files,
+            files,
         },
         documents,
     ))
@@ -368,13 +370,15 @@ fn readable(project: &Project, path: &str) -> io::Result<File> {
     Ok(dir)
 }
 
-impl FileProof {
-    fn verify(
-        &self,
-        project: &Project,
-        revision: &str,
-        hit: &SearchHit,
-    ) -> io::Result<Option<usize>> {
+impl Snapshot {
+    pub(super) fn revision_and_file_count(&self) -> (&str, usize) {
+        (&self.revision, self.files.len())
+    }
+
+    /// Check one hit against the committed bytes, rendered again. Returns its
+    /// title with a line number when the search located a match.
+    fn verify(&self, project: &Project, hit: &SearchHit) -> io::Result<Option<String>> {
+        let revision = self.revision.as_str();
         let denied = io::ErrorKind::PermissionDenied;
         let path = hit.root_id.as_str();
         if hit.source_id != "folder"
@@ -394,22 +398,24 @@ impl FileProof {
         {
             return Err(denied.into());
         }
-        let size = self.sections.last().ok_or(denied)?.1;
+        let (blob, size) = self.files.get(path).ok_or(denied)?;
+        let size = *size;
         let file = readable(project, path)?;
         if file.metadata()?.len() != size as u64 {
             return Err(denied.into());
         }
         let mut data = Vec::with_capacity(size);
         file.take(size as u64 + 1).read_to_end(&mut data)?;
-        if data.len() != size || !git::matches_oid(&self.blob, "blob", &data) {
+        if data.len() != size || !git::matches_oid(blob, "blob", &data) {
             return Err(denied.into());
         }
+        let doc = document(project, self.origin.as_deref(), revision, path, blob, &data)?;
         let mut start = 0;
-        for (id, end) in &self.sections {
-            if *id == hit.record_id {
-                let text = std::str::from_utf8(data.get(start..*end).ok_or(denied)?)
-                    .map_err(|_| denied)?;
-                if hit.revision != record_revision("folder", path, id, text)
+        for section in &doc.sections {
+            let text = section.text.as_str();
+            let id = digest_json(&json!([path, section.location]), Json::Compact) + ":0";
+            if id == hit.record_id {
+                if hit.revision != record_revision("folder", path, &id, text)
                     || hit.content.as_deref().is_some_and(|s| s != text)
                 {
                     return Err(denied.into());
@@ -438,20 +444,24 @@ impl FileProof {
                             .take(from as usize)
                             .filter(|&c| c == '\n')
                             .count();
-                        return Ok(Some(1 + prefix + within));
+                        let map = doc.metadata.and_then(|meta| meta.connector_map);
+                        // Only a missing grammar sets this reason.
+                        let text_only = map.is_some_and(|m| {
+                            m.get("reason") == Some(&json!("unsupported_grammar"))
+                        });
+                        let suffix = if text_only {
+                            " [text only, no grammar]"
+                        } else {
+                            ""
+                        };
+                        return Ok(Some(format!("{path}:{}{suffix}", 1 + prefix + within)));
                     }
                 }
                 return Ok(None);
             }
-            start = *end;
+            start += text.len();
         }
         Err(denied.into())
-    }
-}
-
-impl Snapshot {
-    pub(super) fn revision_and_file_count(&self) -> (&str, usize) {
-        (&self.revision, self.files.len())
     }
 
     /// All hits must pass before any bytes or counts can be printed.
@@ -466,17 +476,8 @@ impl Snapshot {
         }
         reopen(project)?;
         for hit in hits {
-            let proof = self.files.get(&hit.root_id).ok_or(denied)?;
-            if let Some(line) = proof
-                .verify(project, &self.revision, hit)
-                .map_err(|_| denied)?
-            {
-                let suffix = if proof.unsupported_grammar {
-                    " [text only, no grammar]"
-                } else {
-                    ""
-                };
-                hit.title = Some(format!("{}:{line}{suffix}", hit.root_id));
+            if let Some(title) = self.verify(project, hit).map_err(|_| denied)? {
+                hit.title = Some(title);
             }
         }
         reopen(project)?;
@@ -490,8 +491,42 @@ pub(super) async fn refresh(project: &Project, loaded: &LoadedConfig) -> Result<
     check_config(&current, &loaded.config)?;
     let config = loaded.config.clone();
     let origin = origin(&current, &config).await?;
+    let inputs = inputs(&current, &config, origin.as_deref());
+    let path = project.state.join("snapshot.json");
+    let receipt = fs::read(&path)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Receipt>(&data).ok());
+    // A receipt can only confirm. Anything else is decided by a full scan.
+    if let Some(receipt) = &receipt
+        && inputs.as_ref() == Some(&receipt.inputs)
+        && let Ok((snapshot, _)) =
+            Box::pin(publish(project, loaded, origin.clone(), Some(receipt))).await
+    {
+        return Ok(snapshot);
+    }
+    let (snapshot, mut next) = Box::pin(publish(project, loaded, origin, None)).await?;
+    if let Some(inputs) = inputs {
+        next.inputs = inputs;
+        if receipt.as_ref() != Some(&next) {
+            // Losing the receipt only costs the next search a full scan.
+            let _ = crate::folder::publish(&path, &json!(next).to_string());
+        }
+    }
+    Ok(snapshot)
+}
+
+/// Scan the whole commit and confirm that exactly this tree is served. With a
+/// receipt, confirm its publication instead of rendering and publishing.
+async fn publish(
+    project: &Project,
+    loaded: &LoadedConfig,
+    origin: Option<String>,
+    receipt: Option<&Receipt>,
+) -> Result<(Snapshot, Receipt)> {
+    let (current, config) = (reopen(project)?, loaded.config.clone());
+    let render = receipt.is_none();
     let (snapshot, documents) =
-        tokio::task::spawn_blocking(move || collect(&current, &config, origin.as_deref()))
+        tokio::task::spawn_blocking(move || collect(&current, &config, origin.as_deref(), render))
             .await
             .map_err(|_| WriterError::RuntimeUnavailable)??;
     // A grant may have disappeared while another file was being parsed.
@@ -504,7 +539,14 @@ pub(super) async fn refresh(project: &Project, loaded: &LoadedConfig) -> Result<
     check_config(project, &loaded.config)?;
     // The sync owner binds this exact document set to the OID, finishes
     // reconciliation and confirms the commit before returning success.
-    crate::python::sync_git_snapshot(loaded, &snapshot.revision, documents).await?;
+    let scanned = documents.iter().map(|d| d.sections.len() as u64).sum();
+    let (cursor, rows) = if let Some(receipt) = receipt {
+        crate::python::check_git_snapshot(loaded, &snapshot.revision, &receipt.cursor).await?;
+        (receipt.cursor.clone(), receipt.rows)
+    } else {
+        let end = crate::python::sync_git_snapshot(loaded, &snapshot.revision, documents).await?;
+        (end, scanned)
+    };
     let (store, root) = fyrr_storage::namespace_store(&loaded.config)?;
     let head = fyrr_storage::head_in(store.as_ref(), &root)
         .await?
@@ -514,12 +556,8 @@ pub(super) async fn refresh(project: &Project, loaded: &LoadedConfig) -> Result<
     let manifest = crate::commit::previous_manifest(store.as_ref(), &root, &head)
         .await?
         .ok_or(unavailable)?;
-    let rows = snapshot
-        .files
-        .values()
-        .map(|f| f.sections.len() as u64)
-        .sum::<u64>();
-    if head.namespace != loaded.config.namespace.name
+    if receipt.is_some_and(|receipt| receipt.publication_id != pointer.publication_id)
+        || head.namespace != loaded.config.namespace.name
         || head.recovering
         || manifest.namespace != head.namespace
         || manifest.incarnation != head.incarnation
@@ -554,5 +592,11 @@ pub(super) async fn refresh(project: &Project, loaded: &LoadedConfig) -> Result<
         }
     }
     reopen(project)?;
-    Ok(snapshot)
+    let receipt = Receipt {
+        inputs: String::new(),
+        cursor,
+        publication_id: pointer.publication_id.clone(),
+        rows,
+    };
+    Ok((snapshot, receipt))
 }

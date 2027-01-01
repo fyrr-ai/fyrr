@@ -228,6 +228,49 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         assert_eq!(common::text(&output).0.lines().next(), Some(expected));
     }
     assert_eq!(search(&repo, "platby.rs"), published);
+    // Only a receipt of this executable, tree and publication skips rendering.
+    #[cfg(target_os = "linux")]
+    {
+        let receipt = state.join("snapshot.json");
+        let valid = fs::read_to_string(&receipt).unwrap();
+        let inode = receipt.metadata().unwrap().ino();
+        assert_eq!(search(&repo, "platby.rs"), published);
+        assert_eq!(receipt.metadata().unwrap().ino(), inode);
+        let fields: serde_json::Value = serde_json::from_str(&valid).unwrap();
+        let with = |field: &str, value: serde_json::Value| {
+            let mut changed = fields.clone();
+            changed[field] = value;
+            changed.to_string()
+        };
+        for wrong in [
+            "{".to_owned(),
+            with("inputs", "another parser".into()),
+            with("cursor", "another tree".into()),
+            with("publication_id", "another publication".into()),
+            with("rows", 1.into()),
+            with("rows", 99.into()),
+        ] {
+            fs::write(&receipt, wrong).unwrap();
+            assert_eq!(search(&repo, "platby.rs"), published);
+            assert_eq!(fs::read_to_string(&receipt).unwrap(), valid);
+        }
+        // Stand in for an index from a parser with different output. The one
+        // that made it can search. Any other fails closed after a full scan.
+        let cursor = state.join("index/namespaces/folder/cursors/folder-content.json");
+        let confirmed = fs::read_to_string(&cursor).unwrap();
+        let (_, digest) = fields["cursor"].as_str().unwrap().rsplit_once(':').unwrap();
+        let other = "0".repeat(64);
+        fs::write(&cursor, confirmed.replace(digest, &other)).unwrap();
+        fs::write(&receipt, valid.replace(digest, &other)).unwrap();
+        assert_eq!(search(&repo, "platby.rs"), published);
+        fs::write(&receipt, with("inputs", "another parser".into())).unwrap();
+        let stale = command(&repo).args(query).output().unwrap();
+        assert!(!stale.status.success() && stale.stdout.is_empty());
+        assert!(common::text(&stale).1.contains("changed_rows_invalid"));
+        fs::write(&cursor, confirmed).unwrap();
+        assert_eq!(search(&repo, "platby.rs"), published);
+        assert_eq!(fs::read_to_string(&receipt).unwrap(), valid);
+    }
     fs::remove_file(&source).unwrap();
     let unavailable = command(&repo).args(query).output().unwrap();
     assert!(!unavailable.status.success());

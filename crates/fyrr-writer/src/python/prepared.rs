@@ -26,7 +26,7 @@ mod git;
 mod pre_index;
 mod revisions;
 mod state;
-pub(crate) use git::sync_git_snapshot;
+pub(crate) use git::{check_git_snapshot, sync_git_snapshot};
 pub(super) use state::CommandCache;
 pub(crate) use state::served_identity;
 

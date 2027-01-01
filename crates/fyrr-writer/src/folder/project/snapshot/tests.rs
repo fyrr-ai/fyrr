@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 
 #[test]
-fn charges_proofs_and_checks_the_file_behind_each_record() {
+fn charges_documents_and_checks_the_file_behind_each_record() {
     let dir = TempDir::new("git-proof");
     let revision = "a".repeat(64);
     let mut project = Project {
@@ -60,23 +60,28 @@ fn charges_proofs_and_checks_the_file_behind_each_record() {
     assert_eq!(doc.readers, ["usr:me"]);
     assert_eq!(doc.sections[1].text, text);
     let mut stage = Stage {
-        files: BTreeMap::new(),
         changes: Vec::new(),
-        bytes_left: try_json_len(&doc).unwrap() as u64,
+        bytes_left: try_json_len(&doc).unwrap() as u64 - 1,
         rows_left: 2,
     };
     assert_eq!(
         stage
-            .push(&config, source, &blob, make(&project))
+            .push(&config, source, make(&project))
             .unwrap_err()
             .kind(),
         io::ErrorKind::FileTooLarge
     );
-    assert!(stage.changes.is_empty() && stage.files.is_empty());
-    stage.bytes_left = 1 << 20;
+    assert!(stage.changes.is_empty());
+    stage.bytes_left = try_json_len(&doc).unwrap() as u64;
     stage.rows_left = 2;
-    stage.push(&config, source, &blob, make(&project)).unwrap();
-    let proof = &stage.files[path];
+    stage.push(&config, source, make(&project)).unwrap();
+    let tree = Snapshot {
+        worktree: project.worktree_id.clone(),
+        branch: project.branch.clone(),
+        origin: project.branch.clone(),
+        revision: revision.clone(),
+        files: [(path.to_owned(), (blob.clone(), bytes.len()))].into(),
+    };
     let section = fyrr_reader::embedding::digest(
         json!([path, doc.sections[1].location])
             .to_string()
@@ -92,7 +97,7 @@ fn charges_proofs_and_checks_the_file_behind_each_record() {
     .unwrap();
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, &bytes).unwrap();
-    let verify = |h: &SearchHit| proof.verify(&project, &revision, h);
+    let verify = |h: &SearchHit| tree.verify(&project, h);
     assert_eq!(verify(&hit).unwrap(), None);
     let mut matched = hit.clone();
     let excerpt = matched.excerpt.as_mut().unwrap();
@@ -100,7 +105,10 @@ fn charges_proofs_and_checks_the_file_behind_each_record() {
     excerpt.end = 17;
     excerpt.text = "Žluť\nšálek".into();
     excerpt.highlights = Some(vec![[12, 17]]);
-    assert_eq!(verify(&matched).unwrap(), Some(4));
+    assert_eq!(
+        verify(&matched).unwrap().unwrap(),
+        format!("{path}:4 [text only, no grammar]")
+    );
     for range in [[6, 7], [12, 12], [12, 18]] {
         matched.excerpt.as_mut().unwrap().highlights = Some(vec![range]);
         assert!(verify(&matched).is_err());
