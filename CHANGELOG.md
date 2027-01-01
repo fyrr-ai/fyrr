@@ -35,6 +35,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [context matrix](examples/software-factory/parity/MATRIX.md) checks calls and function references in C, C++, Go, JavaScript and JSX against compiler output. Both reader builds also replay check recovery, private findings, conflicting reviews, decision revalidation, evidence-backed learning, addressed handoffs and deletion of cached copies.
 - [Replay a payment ticket](docs/software-factory.md#what-the-examples-verify) from a lost sandbox through an authorized retry and independent review with one local command (needs v0.3.0).
 - [`fyrr context read`](docs/cli.md#read-the-evidence) opens a cited record or pages through a source URI with fresh permission checks (needs v0.3.0).
+- [`file_uri`](docs/cli.md#read-one-file-in-parts) lets `fyrr context read` return several sections of one file per page, each with its record ID and revision (needs v0.3.0).
 - [`fyrr context`](docs/cli.md#fyrr-context) gives a worker up to 8 KiB of cited evidence from a shared reader (needs v0.3.0).
 - [`fyrr search`](docs/cli.md#fyrr-search), in short `fyrr s`, searches from the command line. Without a query it [searches as you type](docs/cli.md#search-as-you-type) and shows the time of each search (needs v0.3.0).
 - [HTTP upserts with sections](docs/http-write.md#sections-needs-v030) let you search individual passages, restrict their readers and fetch them as one document (needs v0.3.0).

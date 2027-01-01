@@ -755,6 +755,28 @@ fn context_reads_only_visible_evidence_within_the_encoded_budget() {
             }]
         }));
     }
+    // The second root is either visible immediately or starts a new HTTP page.
+    for (uri, count) in [("test://shared", 1), ("test://later", 32)] {
+        for (root, n) in [("a", count), ("b", 1)] {
+            let sections: Vec<_> = (0..n)
+                .map(|i| {
+                    json!({
+                        "text":format!("{root}{i}"), "readers":["grp:testers"],
+                        "location":{"kind":"heading","label":format!("part {i}")}
+                    })
+                })
+                .collect();
+            docs.push(json!({
+                "id":format!("{root}{count}"), "uri":uri, "title":"Parts", "author":"team",
+                "text":"Parts", "readers":["grp:testers"], "sections":sections
+            }));
+        }
+    }
+    let long_uri = format!("https://example.org/{}", "u".repeat(4000));
+    docs.push(json!({
+        "id":"large", "uri":long_uri, "title":"Large", "author":"team",
+        "text":"🦀".repeat(1300), "readers":["grp:testers"],
+    }));
     let review = format!("Launch approved. {}", "ř中🦀\"".repeat(1150));
     let correction = "Correction: cancel launch.";
     docs.push(json!({
@@ -944,6 +966,32 @@ fixture = "{}"
     let stale = json!({"status":"stale_cursor"});
     assert_eq!(read(reference.clone(), 2), unavailable);
     assert_eq!(read(json!({"uri":"test://missing"}), 1), unavailable);
+    for bad in [json!({"file_uri":"x","uri":"x"}), json!({"file_uri":" "})] {
+        assert_eq!(invoke(bad, 1, false, true).status.code(), Some(2));
+    }
+    assert_eq!(
+        read(json!({"file_uri":long_uri}), 1),
+        json!({"status":"incomplete","truncated":true})
+    );
+    let ambiguous = json!({"status":"ambiguous"});
+    assert_eq!(read(json!({"file_uri":"test://shared"}), 1), ambiguous);
+    let mut parts = read(json!({"file_uri":"test://later"}), 1);
+    let mut seen = 0;
+    while parts["status"] == "ok" {
+        for part in parts["parts"].as_array().unwrap() {
+            assert_eq!(part["text"], format!("a{seen}"));
+            seen += 1;
+        }
+        parts = read(json!({"cursor":parts["next_cursor"]}), 1);
+    }
+    assert_eq!(seen, 32);
+    assert_eq!(parts, ambiguous);
+    let file = read(json!({"file_uri":"https://example.org/review"}), 1);
+    assert_eq!(file["uri"], "https://example.org/review");
+    assert_ne!(file["updated_at"], file["committed_at"]);
+    assert!(file["parts"][0]["uri"].is_null());
+    let file_cursor = json!({"cursor":file["next_cursor"]});
+    assert_eq!(read(file_cursor.clone(), 2), stale);
     let first = read(reference.clone(), 1);
     assert_eq!(first["uri"], "https://example.org/review");
     assert_ne!(first["updated_at"], first["committed_at"]);
@@ -1021,6 +1069,7 @@ fixture = "{}"
         assert!(out.status.success(), "{:?}", text(&out));
     }
     assert_eq!(read(saved, 1), stale);
+    assert_eq!(read(file_cursor, 1), stale);
     let result = answer(invoke(batch, 1, false, true));
     assert_eq!(result["items"][0], json!({"status":"changed"}));
     assert_eq!(result["items"][1], unavailable);

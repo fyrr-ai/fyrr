@@ -28,7 +28,7 @@ pub struct ContextArgs {
 
 #[derive(Debug, clap::Subcommand)]
 enum Command {
-    /// Read evidence from stdin JSON with evidence_ref, evidence_refs, uri or cursor.
+    /// Read evidence from stdin JSON with evidence_ref, evidence_refs, uri, file_uri or cursor.
     Read,
 }
 
