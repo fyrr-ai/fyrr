@@ -623,11 +623,12 @@ async fn context_definition_uses_one_complete_file() {
         assert_eq!(find("cup"), json!({"status":"not_found_in_file"}));
     }
     let source = "// č\r\npackage tea\r\ntype Čaj[T any] struct{}\r\ntype (\r\n\tPot interface{ Brew(č T) error }\r\n\
-        \tMug = Čaj[int]\r\n)\r\nfunc (c *Čaj[T]) Brew() { type Leaf int }\r\nfunc (m Mug) pour() {}\r\nfunc Brew() {}\r\n\
-        type // č\r\n/* č */ Box struct{ lid interface{ Shut() } }\r\nfunc (Box) Shut() {}\r\n\
-        type Tap interface{ Open(to interface{ Fill() }); Drip() }\r\ntype /* č */ ( /* č */ Cup int )\r\n";
+        \tMug = Čaj[int]\r\n)\r\nfunc (c (*(Čaj[T]))) Brew() { type Leaf int }\r\nfunc (m Mug) pour() {}\r\nfunc Brew() {}\r\n\
+        type // č\r\n/* č */ Box struct{ lid interface{ Shut() }; rim (interface{ Fill() }) }\r\nfunc (*Box) Shut() {}\r\n\
+        type Tap interface{ Open(to interface{ Fill() }); Drip() }\r\ntype /* č */ ( /* č */ Cup int )\r\n\
+        type Jar ( /* č */ (interface{ Drip(č T) }))\r\n";
     let uri = uri_of("cup.go");
-    let blob = "5087a59a6e70408dfdce9a6e49af028488f13b7b";
+    let blob = "ef5a5e432d5359c457a3ee6f20866e7cb87fea1f";
     let reply = file(&uri, "cup.go", "go", blob, &[(1, source.into())]);
     let go = |name| read(json!({"file_uri":uri,"definition":name}), &reply).1;
     for (name, kind, parent, signature, line) in [
@@ -639,15 +640,23 @@ async fn context_definition_uses_one_complete_file() {
             "Čaj.Brew",
             "method",
             Some("Čaj"),
-            "func (c *Čaj[T]) Brew()",
+            "func (c (*(Čaj[T]))) Brew()",
             8,
         ),
         ("Leaf", "type", Some("Čaj.Brew"), "type Leaf int", 8),
         ("pour", "method", Some("Mug"), "func (m Mug) pour()", 9),
         ("Box", "struct", None, "type // č\r\n/* č */ Box struct", 11),
-        ("Shut", "method", Some("Box"), "func (Box) Shut()", 13),
-        ("Drip", "method", Some("Tap"), "Drip()", 14),
+        ("Shut", "method", Some("Box"), "func (*Box) Shut()", 13),
+        ("Tap.Drip", "method", Some("Tap"), "Drip()", 14),
         ("Cup", "type", None, "Cup int", 15),
+        (
+            "Jar",
+            "interface",
+            None,
+            "type Jar ( /* č */ (interface",
+            16,
+        ),
+        ("Jar.Drip", "method", Some("Jar"), "Drip(č T)", 16),
     ] {
         let item = go(name);
         let start = source.find(signature).unwrap();
@@ -665,10 +674,15 @@ async fn context_definition_uses_one_complete_file() {
         assert_eq!(item["source_span"]["start_byte"], start, "{name}");
         assert_eq!(item["source_span"]["start_line"], line, "{name}");
     }
-    let brew = go("Brew");
-    let rows = brew["candidates"].as_array().unwrap();
-    let names: Vec<_> = rows.iter().map(|s| &s["qualified_name"]).collect();
-    assert_eq!(names, ["Pot.Brew", "Čaj.Brew", "Brew"]);
+    for (name, all) in [
+        ("Brew", &["Pot.Brew", "Čaj.Brew", "Brew"][..]),
+        ("Drip", &["Tap.Drip", "Jar.Drip"]),
+    ] {
+        let found = go(name);
+        let rows = found["candidates"].as_array().unwrap();
+        let names: Vec<_> = rows.iter().map(|s| &s["qualified_name"]).collect();
+        assert_eq!(names, all);
+    }
     // Methods of anonymous interfaces belong to no name.
     assert_eq!(go("Fill"), json!({"status":"not_found_in_file"}));
     for (last, blob) in [
@@ -687,6 +701,10 @@ async fn context_definition_uses_one_complete_file() {
         (
             "func (x A, y ...B) M() {}".to_owned(),
             "b1b61d11d5b5de182a67dd334a7be8edbbd9bb7b",
+        ),
+        (
+            "func (x *(*A)) M() {}".to_owned(),
+            "3ab64c52f2fb3c40a1e06d7e8e1ec2fb67bf2371",
         ),
         (
             format!("type /*{}*/ T int", "x".repeat(760)),

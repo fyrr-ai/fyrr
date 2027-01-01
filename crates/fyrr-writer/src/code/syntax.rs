@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
-use tree_sitter::{Language, Node, ParseOptions, Parser, TreeCursor};
+use tree_sitter::{Language, Node, ParseOptions, Parser};
 
 const PARSE_BYTES: usize = 256 * 1024;
 
@@ -52,13 +53,19 @@ fn kind(node: Node<'_>, javascript: bool) -> Option<&'static str> {
     })
 }
 
-/// Whether the Go interface around this method is the whole type of a declaration.
-/// The methods of an anonymous interface belong to no name.
-fn in_named_interface(method: &TreeCursor<'_>) -> bool {
-    let mut owner = method.clone();
-    owner.goto_parent()
-        && owner.goto_parent()
-        && matches!(owner.node().kind(), "type_spec" | "type_alias")
+/// The Go type inside a pointer or parentheses. A comment can precede it.
+fn inner(target: Node<'_>) -> Option<Node<'_>> {
+    target
+        .named_children(&mut target.walk())
+        .find(|child| !child.is_extra())
+}
+
+/// The Go type without any parentheses around it.
+fn bare(mut target: Node<'_>) -> Option<Node<'_>> {
+    while target.kind() == "parenthesized_type" {
+        target = inner(target)?;
+    }
+    Some(target)
 }
 
 /// The type that a Go method belongs to, also for `*Cup[T]`. The grammar accepts
@@ -74,10 +81,9 @@ fn receiver(method: Node<'_>) -> Option<Node<'_>> {
     if parameter.kind() != "parameter_declaration" || names > 1 || parameters.next().is_some() {
         return None;
     }
-    let mut target = parameter.child_by_field_name("type")?;
+    let mut target = bare(parameter.child_by_field_name("type")?)?;
     if target.kind() == "pointer_type" {
-        // A comment can precede the type.
-        target = target.named_children(&mut target.walk()).last()?;
+        target = bare(inner(target)?)?;
     }
     if target.kind() == "generic_type" {
         target = target.child_by_field_name("type")?;
@@ -126,6 +132,9 @@ pub(super) fn definitions(
     // A standalone Go type includes `type` and any comment after it. One in a
     // group, which opens with a parenthesis, does not.
     let mut standalone = None;
+    // The Go types that a declaration names, also in parentheses. The methods of
+    // an anonymous interface belong to no name.
+    let mut named = HashSet::new();
     'walk: loop {
         if Instant::now() >= deadline {
             return Err(Reason::ParseLimit);
@@ -134,10 +143,17 @@ pub(super) fn definitions(
         match node.kind() {
             "type_declaration" => standalone = Some(node),
             "(" => standalone = None,
+            "type_spec" | "type_alias" => {
+                let target = node.child_by_field_name("type").and_then(bare);
+                named.extend(target.map(|target| target.id()));
+            }
             _ => {}
         }
         if let Some(kind) = kind(node, javascript)
-            && (node.kind() != "method_elem" || in_named_interface(&cursor))
+            && (node.kind() != "method_elem" || {
+                let mut owner = cursor.clone();
+                owner.goto_parent() && named.contains(&owner.node().id())
+            })
         {
             if declarations.len() == 512 {
                 return Err(Reason::ParseLimit);
@@ -178,7 +194,7 @@ pub(super) fn definitions(
                 parent = Some(&source[target.byte_range()]);
             }
             "type_spec" | "type_alias" => {
-                if let Some(target) = node.child_by_field_name("type") {
+                if let Some(target) = node.child_by_field_name("type").and_then(bare) {
                     match target.kind() {
                         "struct_type" => kind = "struct",
                         "interface_type" => kind = "interface",
