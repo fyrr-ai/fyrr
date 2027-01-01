@@ -237,7 +237,9 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   links the person in a local directory snapshot. The sync account signs in like
   the one for Confluence. To check attachments, keep `expected.root_id` set
   to the issue, set `scope.include_attachments` to `true` and use a word found
-  only in an attached file for `expected.query`.
+  only in an attached file for `expected.query`. Look for
+  `Jira Cloud attachment verified` in the Actions log to confirm that the
+  reader lost and regained access to the file.
 - **Salesforce** deletes and creates the share of one private record for a
   read-only user. The entry also needs a `reader` object with that user's
   `user_id` and `username`. The user signs in with the OAuth JWT bearer flow.

@@ -1,7 +1,12 @@
 """Attached files through Jira's content, reconciliation and permission feeds."""
 
+import json
+import runpy
+import subprocess
 import unicodedata
 from dataclasses import asdict, replace
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fake_jira import WorldAdapter, adf
@@ -12,6 +17,28 @@ from fyrr_connectors.arrow import rows_to_json
 
 def downloads(jira):
     return [path for method, path, _ in jira.requests if method == "GET" and "/attachment/" in path]
+
+
+def test_live_jira_attachment_log(monkeypatch, capsys):
+    scripts = Path(__file__).parents[3] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    live = runpy.run_path(str(scripts / "live-connectors"))
+    passed = "PASS (synced, revoked, restored)"
+    enabled = {"include_attachments": True}
+    for name, scope, status, log in [
+        ("jira", {}, passed, ""),
+        ("jira", {"include_attachments": False}, passed, ""),
+        ("jira", enabled, "FAIL (search isolation)", ""),
+        ("jira", enabled, "PASS (fixed)", ""),
+        ("confluence", enabled, passed, ""),
+        ("jira", enabled, passed, "Jira Cloud attachment verified\n"),
+    ]:
+        for key in live["SYNCED"][name]:
+            monkeypatch.setenv(f"FYRR_TEST_CONNECTOR_{name}_{key}".upper(), "synthetic")
+        child = subprocess.CompletedProcess([], 0, json.dumps(status), "private")
+        with patch("subprocess.run", return_value=child):
+            assert live["probe"](None, name, {name: {"scope": scope}}, False, None) == status
+        assert capsys.readouterr() == (log, "")
 
 
 def test_jira_files_change_without_an_issue_edit(jira, jira_index):
