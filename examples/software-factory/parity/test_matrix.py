@@ -120,6 +120,10 @@ def test_reader(rows):
         assert rows[f"fyrr/{path}/import"]["status"] == "passed", path
         for arm in ("native", "Loom"):
             assert rows[f"{arm}/{path}/import"]["status"] == "untested"
+    for path in ("a.py", "a.pyw", "a.ipynb"):
+        for arm in ("native", "Loom", "fyrr"):
+            status = "passed" if (arm, path) == ("fyrr", "a.py") else "untested"
+            assert rows[f"{arm}/{path}/read"]["status"] == status
     imports = rows["fyrr/a.py/import"]["metrics"]
     assert imports["precision"] == imports["recall"] == [9, 9]
     assert imports["incorrect_exact_edges"] == 0
@@ -262,6 +266,101 @@ def test_duplicate_task(tmp_path, monkeypatch):
     monkeypatch.setattr(matrix, "HERE", tmp_path)
     with pytest.raises(ValueError, match="Duplicate task: native/shared/history"):
         matrix.task_rows()
+
+
+def test_python_reads(monkeypatch):
+    init = matrix.graph.View.__init__
+    project = matrix.PROJECT
+    key = "fyrr/a.py/read"
+    phases = []
+
+    def read(source):
+        if "bravo.py" in source:
+            phases.append(source)
+            if len(phases) == 2:
+                if fault == "interrupted":
+                    raise matrix.UnverifiedSource
+                if fault == "partial":
+                    return {"client.py": source["client.py"], "alpha.py": source["alpha.py"]}
+                if fault == "reused":
+                    return phases[0]
+        return source
+
+    def damage(view, indexes, heads, allowed, **kwargs):
+        if project not in heads or heads[project].revision != "bravo":
+            return init(view, indexes, heads, allowed, **kwargs)
+        if fault in ("revision", "config", "dependencies"):
+            heads = {project: replace(heads[project], **{fault: "old"})}
+        init(view, indexes, heads, lambda p, path: path != fault and allowed(p, path))
+        if fault in ("bravo.py", "client.py", "revision", "config", "dependencies"):
+            return
+        index = indexes[project]
+        _, tokens = index.documents["client.py"]
+        if isinstance(fault, tuple):
+            token = next(o for o in tokens if o.span == fault)
+            tokens[tokens.index(token)] = replace(token, reference_roles=12)
+        elif fault == "ambiguous":
+            owner = next(o for o in tokens if o.span == (70, 75))
+            extra = replace(owner, span=(80, 81), symbol="overlap")
+            tokens.append(extra)
+            view.definitions[project, "client.py", extra.span] = extra
+        elif fault == "clause":
+            index.syntax["client.py"]._import_values[161, 167] = (18, 26)
+        elif fault in ("call", "local", "previous", "duplicate", "drop"):
+            span = {"call": (364, 372), "local": (232, 240)}.get(fault, (115, 123))
+            edge = next(e for e in view.edges if e.use[2] == span)
+            if fault == "duplicate":
+                view.edges.append(edge)
+            elif fault == "drop":
+                view.edges.remove(edge)
+            else:
+                file = "alpha.py" if fault == "previous" else "bravo.py"
+                kind = "confirmed_call" if fault == "call" else "reference"
+                view.edges[view.edges.index(edge)] = replace(
+                    edge, target=(project, file, (34, 42)), kind=kind
+                )
+
+    monkeypatch.setattr(matrix.graph.View, "__init__", damage)
+    for fault in (
+        None,
+        "revision",
+        "config",
+        "dependencies",
+        "bravo.py",
+        "client.py",
+        "partial",
+        "interrupted",
+        "reused",
+        "ambiguous",
+        "clause",
+        "call",
+        "local",
+        "previous",
+        "duplicate",
+        "drop",
+        (5, 10),
+        (18, 26),
+        (115, 123),
+        (32, 37),
+        (45, 63),
+        (161, 167),
+    ):
+        phases.clear()
+        changed = {key: matrix.check(2238, "Missing read")} | matrix.task_rows()
+        matrix.references(changed, {k: {} for k in matrix.CALLS}, read)
+        first, second = phases
+        assert first["client.py"].replace(b"from alpha", b"from bravo") == second["client.py"]
+        row = changed[key]
+        if fault is None:
+            assert row["status"] == "passed"
+            assert row["metrics"]["precision"] == row["metrics"]["recall"] == [4, 4]
+            assert row["metrics"]["unknown"] == row["metrics"]["incorrect_exact_edges"] == 0
+        else:
+            assert row["status"] == "failed", fault
+            if fault in ("partial", "interrupted", "reused"):
+                assert row["metrics"] == {"source_verified": False}
+            if fault == "duplicate":
+                assert row["metrics"]["precision"] == [4, 5]
 
 
 def test_reader_paths(monkeypatch, tmp_path):

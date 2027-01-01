@@ -1,8 +1,9 @@
 # Context coverage by task
 
 **Release open.** The full and reader-only builds agreed on all 3,448 rows
-in the current offline replay, including the direct TypeScript override
-check. The historical held-out replay predates that check.
+in the offline replay. Only `fyrr/a.py/read` changed from untested to passed.
+All 141 file reports stayed the same. The historical held-out replay
+predates both the Python receiver and TypeScript override checks.
 
 The explicitly selected GitHub fixture tree admits all 141 paths. With
 no `code_paths`, the legacy filter still admits only 31. Neither result
@@ -10,7 +11,7 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable |
 | --- | ---: | ---: | ---: | ---: |
-| Offline (current) | 749 | 0 | 2,342 | 357 |
+| Offline (current) | 750 | 0 | 2,341 | 357 |
 | With held-out files (historical) | 757 | 0 | 2,334 | 357 |
 
 ## Reproduce from the repository root
@@ -46,8 +47,8 @@ HTTP errors by status.
 
 ## Frozen inputs and integrations
 
-- [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52990629447)
-  from merge group `8162902cd` on main.
+- [fyrr CI binaries for the offline replay](https://github.com/fyrr-ai/fyrr/actions/runs/53124424157)
+  with the matrix at `77ce2b318` as the baseline.
   Full and reader-only 0.2.1, extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
   Each main deployment uses a full writer with background
   maintenance disabled, two synthetic readers and a trusted administrator.
@@ -183,11 +184,11 @@ three windows have no structural labels. Null means unmeasured.
   return the source bytes used for scoring. Each file must reopen at the
   publication pin as one complete record matching the expected bytes.
   A refusal or mismatch sets `source_verified` to false and blocks release.
-  The replay marks `a.ts/read` as failed for the palette fixture,
-  `a.ts/override` for the direct method fixture and `scip_ingest` for
-  other reference fixtures. Checks that could not run
-  stay untested. The resolved rows include all exact edges, even at
-  unexpected sites. Check the project, target file, byte spans and kind,
+  The replay marks `a.py/read` as failed for the settings fixture,
+  `a.ts/read` for the palette fixture, `a.ts/override` for the direct
+  method fixture and `scip_ingest` for other reference fixtures.
+  Skipped checks stay untested. The resolved rows include all exact edges,
+  even at unexpected sites. Check the project, target file, byte spans and kind,
   including the renamed import in both Rust builds. Every unconfirmed
   invocation must stay uncertain. Precision and recall give correct over
   returned and expected exact edges respectively. `unknown` counts missing
@@ -226,6 +227,30 @@ three windows have no structural labels. Null means unmeasured.
   those five may produce a reference. All 12 uncertain calls must stay
   uncertain. This checks only these named imports. It gives no credit
   for plain `import`, star imports or general Python import resolution.
+- The `a.py/read` row checks two imported receivers in [client.py](receivers/client.py).
+  In `batch`, `settings` is the receiver of `settings.max_rows`. In `renamed`,
+  the alias `config` serves the same role. Both must point to `alpha.settings`
+  in the first revision and `bravo.settings` in the second (4/4 precision
+  and recall). Match the visible references by project, path, unique owner,
+  UTF-8 byte ranges and full compiler symbols. Require SCIP ReadAccess on
+  each receiver, import clause and module. The attribute must be returned
+  directly or as a direct tuple element. The local parameter keeps its own
+  target. Annotations, stores, deletes and calls earn no credit. All three
+  invocations per revision stay unresolved. The check does not resolve
+  `max_rows` or establish general Python read coverage.
+
+  Each reader reopens three files (483 bytes) per revision. In total,
+  the evaluator made 16 extra HTTP requests per build (two write keys,
+  two publications, six access checks and six file fetches). We measured
+  52 reader object-store GETs during those requests on each build.
+  Across the entire replay, GETs rose from 6,941 to 6,994 on the full
+  build and from 6,951 to 6,992 on the reader-only build.
+
+  To reproduce the [pinned indexes](receivers/sha256.json), use the three
+  Python files and `env.json` in an empty `/workspace` with scip-python
+  0.6.8. Run `scip-python index --project-name service --project-version 1
+  --environment env.json --output alpha.scip`. Replace both occurrences of
+  `from alpha` with `from bravo` and repeat with output `bravo.scip`.
 - The web `import` rows check two [scip-typescript 0.6.2 builds](../code_scip/README.md)
   of the same eight files. In each build, check both names in the
   [re-export](../code_scip/fixtures/matrix/public.ts), the local import,
