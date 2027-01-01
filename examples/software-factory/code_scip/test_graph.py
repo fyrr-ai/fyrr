@@ -691,6 +691,33 @@ class Annotations:
         def read(self):
             (Shadow): int
             return lambda Shadow: Shadow
+
+class Nested:
+    Twice = int
+    class Twice[Twice](tuple[Twice]):
+        def read(self):
+            class C:
+                (Twice): int
+                ((Twice)): str
+                x = Twice
+    Stored = int
+    class Stored[Stored](tuple[Stored]):
+        def read(self):
+            class C:
+                (Stored): int = bool
+                x = Stored
+    Once = int
+    class Once[Once](tuple[Once]):
+        def read(self):
+            class C:
+                (Once): int
+                x = Once
+    Quiet = int
+    class Quiet[Quiet](tuple[Quiet]):
+        def read(self):
+            class C:
+                (Quiet): int
+                (Quiet): str
 """
     }
     index = load(A, local, parse, artifact=manifest("local", local))
@@ -746,9 +773,30 @@ class Annotations:
         ((3737, 3741), site(graph, "local/Annotations#Idle#")),
         ((3835, 3839), site(graph, "local/Annotations#Bare#")),
         ((3985, 3991), site(graph, "local/Annotations#Shadow#")),
+        # Twice and Once capture their parameters. Only Once keeps its read
+        # in C. Stored writes a class member. Quiet has no read in C.
+        ((4334, 4340), site(graph, "local/Nested#Stored#")),
+        ((4596, 4600), site(graph, "local/Nested#Once#")),
+        ((4646, 4651), site(graph, "local/Nested#Quiet#")),
     }
     # SCIP omits the bound. Like Alias, it can read the later class binding.
     assert index.syntax["local.py"]._local_values[1165, 1170] is None
+
+    # Postponing annotations prevents a capture in a field annotation but
+    # leaves a type alias free to capture the parameter.
+    nested = local["local.py"][local["local.py"].index(b"class Nested:") :]
+    future = b"from __future__ import annotations\n"
+    for prefix, use, captures in (
+        (b"", b"x: Twice", True),
+        (future, b"x: Twice", False),
+        (future, b"type X = Twice", True),
+    ):
+        source = prefix + nested.replace(b"x = Twice", use)
+        param = source.index(b"[Twice]") + 1
+        base = source.index(b"tuple[Twice]") + 6
+        tree = load(A, {"nested.py": source}, parse).syntax["nested.py"]
+        expected = None if captures else (param, param + 5)
+        assert tree and tree._local_values[base, base + 5] == expected
 
 
 def test_matrix():
