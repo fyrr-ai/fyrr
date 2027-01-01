@@ -65,6 +65,25 @@ impl RowSelection {
     }
 }
 
+/// Whether two identities give `subject` the same principal, tokens, groups and
+/// accounts under the same recovery gate. The writer stores an identity again
+/// under its generation when only the inputs it was built from changed, such as
+/// a container grant read again: no reader takes a right from those.
+fn same_rights(a: &IndexedIdentity, b: &IndexedIdentity, subject: &str) -> bool {
+    let (Some(of_a), Some(of_b)) = (
+        a.principal_for_subject(subject),
+        b.principal_for_subject(subject),
+    ) else {
+        return false;
+    };
+    let mut indexes = (of_a.tokens.iter())
+        .chain(&of_a.groups)
+        .chain(of_a.accounts.values().flatten());
+    of_a == of_b
+        && a.recovery == b.recovery
+        && indexes.all(|&i| a.tokens.get(i as usize) == b.tokens.get(i as usize))
+}
+
 impl PreparedReader {
     pub(super) fn unrestricted(&self) -> bool {
         self.current.filter.is_none()
@@ -1157,9 +1176,15 @@ impl PreparedReader {
         // check since, such as the one a strong read waits for, may serve a
         // newer identity: that one alone decides below (the principal, its
         // tokens and its rows). An identity newer than the one served is
-        // refused, as this reader cannot answer for it.
+        // refused, as this reader cannot answer for it. Two objects of one
+        // generation do not say which is newer: they must agree on the rights.
+        let served = &self.head.identity;
         if !subject.identity.as_ref().is_some_and(|admitted| {
-            *admitted == self.head.identity || admitted.generation < self.head.identity.generation
+            admitted == served
+                || admitted.generation < served.generation
+                || (admitted.generation == served.generation
+                    && (subject.admitted.as_deref())
+                        .is_some_and(|held| same_rights(held, &self.identity, &subject.key)))
         }) {
             return Err(AuthorizationUnavailable);
         }

@@ -246,6 +246,7 @@ async fn tool_json_keeps_served_namespace_non_idle_while_in_flight() {
             read_storage: false,
             key: "key:test".into(),
             identity: None,
+            admitted: None,
             api_key: None,
             expires: i64::MAX,
         });

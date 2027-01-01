@@ -959,8 +959,9 @@ async fn admit_call(
             admit().await?;
         }
     } else if needs.principal {
-        let (principal, groups, identity, read) = admit().await?;
+        let (principal, groups, identity, read, admitted) = admit().await?;
         subject.identity = Some(identity);
+        subject.admitted = Some(admitted);
         subject.read_storage = opened || read;
         // Named routes already spent their reader and subject allowances.
         let mcp = named.is_none().then_some(&subject);

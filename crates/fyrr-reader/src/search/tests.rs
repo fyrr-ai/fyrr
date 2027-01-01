@@ -3936,6 +3936,7 @@ impl PreparedReader {
             key: principal.clone(),
             expires: i64::MAX,
             identity: Some(self.head.identity.clone()),
+            admitted: None,
             api_key: None,
             read_storage: false,
         });
