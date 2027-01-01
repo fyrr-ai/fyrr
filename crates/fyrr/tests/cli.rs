@@ -567,8 +567,9 @@ async fn context_definition_uses_one_complete_file() {
     );
     // A dot inside a name is not a scope separator.
     let dotted = uri_of("dots.ts");
-    let source = "class A { .5() {} 1.5() {} [Symbol.iterator]() {} }\nclass B { 5() {} }\n";
-    let blob = "4fb3e1a62d4e2edb703acccadcd6bc39796c7269";
+    let source = "class A { .5() {} 1.5() {} [Symbol.iterator]() {} }\nclass B { 5() {} }\n\
+        function* gen() {}\nconst arrow = () => {};\n";
+    let blob = "cf2d7ac7e151368913dc28e225a4a91a59a0b20e";
     let reply = file(
         &dotted,
         "dots.ts",
@@ -586,9 +587,40 @@ async fn context_definition_uses_one_complete_file() {
         assert_eq!(item["status"], "ok", "{name}: {item}");
         assert_eq!(item["qualified_name"], expected);
     }
-    for name in ["iterator]", "A.5"] {
+    // The last two are declarations in JavaScript files only.
+    for name in ["iterator]", "A.5", "gen", "arrow"] {
         let (_, item) = read(json!({"file_uri":dotted,"definition":name}), &reply);
         assert_eq!(item, json!({"status":"not_found_in_file"}), "{name}");
+    }
+    let source = "// č\r\nclass Čaj { *brew() {} }\r\nfunction* brew() {}\r\n\
+        const pour = (č) => <b>{č}</b>, cup = 1;\r\n";
+    let blob = "272c53759c1540adc94d61d04fa659070f7744bf";
+    for (path, language) in [
+        ("cup.js", "javascript"),
+        ("cup.mjs", "javascript"),
+        ("cup.cjs", "javascript"),
+        ("cup.jsx", "jsx"),
+    ] {
+        let uri = uri_of(path);
+        let reply = file(&uri, path, language, blob, &[(1, source.into())]);
+        let find = |name| read(json!({"file_uri":uri,"definition":name}), &reply).1;
+        assert_eq!(
+            find("pour"),
+            json!({"status":"ok","revision":commit,"language":language,"evidence":"syntax",
+            "kind":"function","qualified_name":"pour","enclosing_symbol":null,
+            "signature":"pour = (č) =>",
+            "source_span":{"start_byte":61,"end_byte":87,"start_line":4,"end_line":4}})
+        );
+        assert_eq!(
+            find("brew")["candidates"],
+            json!([
+                {"kind":"method","qualified_name":"Čaj.brew",
+                "source_span":{"start_byte":20,"end_byte":30,"start_line":2,"end_line":2}},
+                {"kind":"function","qualified_name":"brew",
+                "source_span":{"start_byte":34,"end_byte":53,"start_line":3,"end_line":3}}
+            ])
+        );
+        assert_eq!(find("cup"), json!({"status":"not_found_in_file"}));
     }
     response["next_cursor"] = json!("more");
     assert_eq!(find("Cup", &response), json!({"status":"incomplete"}));

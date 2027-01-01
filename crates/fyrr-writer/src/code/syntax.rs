@@ -13,10 +13,22 @@ pub(super) enum Reason {
     UnsupportedGrammar,
 }
 
-fn kind(node: Node<'_>) -> Option<&'static str> {
+fn kind(node: Node<'_>, javascript: bool) -> Option<&'static str> {
     Some(match node.kind() {
         "class_definition" | "class_declaration" | "abstract_class_declaration" => "class",
         "function_item" | "function_definition" | "function_declaration" | "function_signature" => {
+            "function"
+        }
+        // The connector records these two in JavaScript only, never in TypeScript.
+        "generator_function_declaration" if javascript => "function",
+        "variable_declarator"
+            if javascript
+                && node.child_by_field_name("name")?.kind() == "identifier"
+                && matches!(
+                    node.child_by_field_name("value")?.kind(),
+                    "arrow_function" | "function_expression" | "generator_function"
+                ) =>
+        {
             "function"
         }
         "function_signature_item"
@@ -38,14 +50,18 @@ fn kind(node: Node<'_>) -> Option<&'static str> {
     })
 }
 
-pub(super) fn definitions(source: &str, language: Language) -> Result<Vec<(usize, Value)>, Reason> {
+pub(super) fn definitions(
+    source: &str,
+    language: &Language,
+    javascript: bool,
+) -> Result<Vec<(usize, Value)>, Reason> {
     if source.len() > PARSE_BYTES {
         return Err(Reason::ParseLimit);
     }
     let deadline = Instant::now() + Duration::from_millis(250);
     let mut parser = Parser::new();
     parser
-        .set_language(&language)
+        .set_language(language)
         .map_err(|_| Reason::UnsupportedGrammar)?;
     let mut progress = |_: &tree_sitter::ParseState| {
         if Instant::now() >= deadline {
@@ -77,7 +93,7 @@ pub(super) fn definitions(source: &str, language: Language) -> Result<Vec<(usize
             return Err(Reason::ParseLimit);
         }
         let node = cursor.node();
-        if let Some(kind) = kind(node) {
+        if let Some(kind) = kind(node, javascript) {
             if declarations.len() == 512 {
                 return Err(Reason::ParseLimit);
             }
@@ -105,8 +121,13 @@ pub(super) fn definitions(source: &str, language: Language) -> Result<Vec<(usize
         let field = if kind == "impl" { "type" } else { "name" };
         let name = node.child_by_field_name(field).ok_or(Reason::SymbolLimit)?;
         let local = &source[name.byte_range()];
-        let stop = node
-            .child_by_field_name("body")
+        // A function assigned to a variable keeps its body in the value.
+        let function = match node.kind() {
+            "variable_declarator" => node.child_by_field_name("value"),
+            _ => Some(node),
+        };
+        let stop = function
+            .and_then(|function| function.child_by_field_name("body"))
             .map_or(node.end_byte(), |body| body.start_byte());
         let signature = &source[start..stop];
         if local.len() > 256 || signature.len() > 768 || scopes.len() >= 16 {

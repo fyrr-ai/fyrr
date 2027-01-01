@@ -32,6 +32,7 @@ struct File {
     commit: String,
     path: String,
     language: &'static str,
+    grammar: tree_sitter::Language,
 }
 
 // GitHub's renderer quotes the UTF-8 path, leaving slashes and unreserved bytes.
@@ -87,11 +88,13 @@ pub fn definition(uri: &str, name: String) -> Option<Lookup> {
         return None;
     }
     let path = decode_path(parts.next()?)?;
-    let language = match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
-        "rs" => "rust",
-        "py" | "pyi" | "pyw" => "python",
-        "ts" => "typescript",
-        "tsx" => "tsx",
+    let (language, grammar) = match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "rs" => ("rust", tree_sitter_rust::LANGUAGE),
+        "py" | "pyi" | "pyw" => ("python", tree_sitter_python::LANGUAGE),
+        "ts" => ("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+        "tsx" => ("tsx", tree_sitter_typescript::LANGUAGE_TSX),
+        "js" | "mjs" | "cjs" => ("javascript", tree_sitter_javascript::LANGUAGE),
+        "jsx" => ("jsx", tree_sitter_javascript::LANGUAGE),
         _ => return None,
     };
     let file = File {
@@ -100,6 +103,7 @@ pub fn definition(uri: &str, name: String) -> Option<Lookup> {
         commit: commit.into(),
         path,
         language,
+        grammar: grammar.into(),
     };
     Some(Box::new(move |output| {
         let item = file
@@ -130,13 +134,9 @@ impl File {
             _ => return Err(Status::Ambiguous),
         };
         let text = self.text(doc).ok_or(Status::Incomplete)?;
-        let grammar = match self.language {
-            "rust" => tree_sitter_rust::LANGUAGE,
-            "python" => tree_sitter_python::LANGUAGE,
-            "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-            _ => tree_sitter_typescript::LANGUAGE_TSX,
-        };
-        let symbols = syntax::definitions(&text, grammar.into()).map_err(|_| Status::Incomplete)?;
+        let javascript = matches!(self.language, "javascript" | "jsx");
+        let symbols = syntax::definitions(&text, &self.grammar, javascript)
+            .map_err(|_| Status::Incomplete)?;
         let mut matches: Vec<_> = symbols
             .into_iter()
             .map(|(_, symbol)| symbol)
