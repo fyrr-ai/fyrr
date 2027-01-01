@@ -6,6 +6,7 @@ use crate::{Result, WriterError};
 use fyrr_core::config::{LoadedConfig, Severity};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::http_api::QueryRequest;
+use fyrr_core::mcp::{Comparison, Filter, Op};
 use fyrr_reader::cli::SearchArgs;
 use fyrr_reader::search::PreparedReader;
 use std::fs::File;
@@ -77,7 +78,7 @@ impl Index {
     pub(super) async fn query(
         &self,
         args: &SearchArgs,
-        request: &QueryRequest,
+        mut request: QueryRequest,
     ) -> Result<String, &'static str> {
         let tree = self.refresh().await.map_err(WriterError::as_str)?;
         let config = &self.loaded.config;
@@ -87,7 +88,17 @@ impl Index {
         self.check_publication(&reader)
             .await
             .map_err(WriterError::as_str)?;
-        args.checked_search(&mut reader, request, |hits| {
+        let skipped = tree.skipped();
+        if !skipped.is_empty() {
+            // The reader selects rows by this filter before it ranks them. It
+            // is never parsed from JSON, so the bound on its values does not apply.
+            request.search.filter = Some(Filter::Compare(Comparison {
+                field: "root_id".into(),
+                op: Op::NotIn,
+                value: serde_json::json!(skipped),
+            }));
+        }
+        args.checked_search(&mut reader, request, skipped.len(), |hits| {
             hits.iter().all(|hit| hit.source_id == "folder")
                 && tree.authorize(&self.project, hits).is_ok()
         })

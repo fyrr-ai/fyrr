@@ -591,7 +591,7 @@ fn run(
     };
     // Do not release the directory lock between validation and output.
     let result = match query {
-        Some((args, request)) => runtime.block_on(index.query(args, &request)),
+        Some((args, request)) => runtime.block_on(index.query(args, request)),
         None => runtime
             .block_on(index.refresh())
             .map(|snapshot| {

@@ -13,7 +13,7 @@ use reqwest::Url;
 use rustix::fs::{Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
@@ -212,7 +212,8 @@ fn document(
     })
 }
 
-/// One complete scan of the commit. Every file was readable and its blob verified.
+/// One complete scan of the commit. Every blob was verified and every file was
+/// readable or absent.
 pub(super) struct Snapshot {
     worktree: String,
     branch: Option<String>,
@@ -220,6 +221,8 @@ pub(super) struct Snapshot {
     revision: String,
     /// The blob ID and size of each eligible path.
     files: BTreeMap<String, (String, usize)>,
+    /// Eligible paths whose file is edited or deleted. Never search these.
+    skipped: BTreeSet<String>,
 }
 
 /// Left after this executable has rendered, published and checked a commit.
@@ -311,6 +314,7 @@ fn collect(
     let source = source(config)?;
     let limits = crate::batch::Limits::for_source(config, source);
     let mut files = BTreeMap::new();
+    let mut skipped = BTreeSet::new();
     let mut stage = Stage {
         changes: Vec::new(),
         // Count the full serialized list including metadata, brackets and commas.
@@ -325,9 +329,12 @@ fn collect(
             if data.len() as u64 > stage.bytes_left || stage.rows_left == 0 {
                 return Err(io::ErrorKind::FileTooLarge.into());
             }
-            // The Git tree supplies the bytes. A file without a current local
-            // read grant must never participate in ranking.
-            readable(project, path)?;
+            // The Git tree supplies the indexed bytes. A file that no longer
+            // has them must never participate in ranking. Failing to inspect
+            // a file is not an edit, so it still fails the whole scan.
+            if current(project, path, data.len())?.as_deref() != Some(data) {
+                skipped.insert(path.to_owned());
+            }
             let proof = (blob.to_owned(), data.len());
             if files.insert(path.to_owned(), proof).is_some() {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -364,6 +371,7 @@ fn collect(
             origin,
             revision: revision.to_owned(),
             files,
+            skipped,
         },
         documents,
     ))
@@ -372,11 +380,11 @@ fn collect(
 // Descend only paths already accepted by the committed tree scan.
 fn readable(project: &Project, path: &str) -> io::Result<File> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let mut dir = File::from(rustix::fs::open(
-        &project.root,
-        flags | OFlags::DIRECTORY,
-        Mode::empty(),
-    )?);
+    let mut dir = File::from(
+        rustix::fs::open(&project.root, flags | OFlags::DIRECTORY, Mode::empty())
+            // A missing worktree does not mean that its files were deleted.
+            .map_err(|_| io::ErrorKind::PermissionDenied)?,
+    );
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
         if matches!(part, "" | "." | "..") {
@@ -395,9 +403,28 @@ fn readable(project: &Project, path: &str) -> io::Result<File> {
     Ok(dir)
 }
 
+/// The file's bytes if it still has the committed size, or None if it was
+/// edited or deleted. A denied file, a link or another replacement is an error.
+fn current(project: &Project, path: &str, size: usize) -> io::Result<Option<Vec<u8>>> {
+    let file = match readable(project, path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        file => file?,
+    };
+    if file.metadata()?.len() != size as u64 {
+        return Ok(None);
+    }
+    let mut data = Vec::with_capacity(size);
+    file.take(size as u64 + 1).read_to_end(&mut data)?;
+    Ok((data.len() == size).then_some(data))
+}
+
 impl Snapshot {
     pub(super) fn revision_and_file_count(&self) -> (&str, usize) {
         (&self.revision, self.files.len())
+    }
+
+    pub(super) fn skipped(&self) -> &BTreeSet<String> {
+        &self.skipped
     }
 
     /// Check one hit against the committed bytes, rendered again. Returns its
@@ -424,16 +451,9 @@ impl Snapshot {
             return Err(denied.into());
         }
         let (blob, size) = self.files.get(path).ok_or(denied)?;
-        let size = *size;
-        let file = readable(project, path)?;
-        if file.metadata()?.len() != size as u64 {
-            return Err(denied.into());
-        }
-        let mut data = Vec::with_capacity(size);
-        file.take(size as u64 + 1).read_to_end(&mut data)?;
-        if data.len() != size || !git::matches_oid(blob, "blob", &data) {
-            return Err(denied.into());
-        }
+        let data = current(project, path, *size)?
+            .filter(|data| git::matches_oid(blob, "blob", data))
+            .ok_or(denied)?;
         let doc = document(project, &self.origin, revision, path, blob, &data)?;
         let mut start = 0;
         for section in &doc.sections {
@@ -558,7 +578,12 @@ async fn publish(
     // Reopen every eligible path under the worktree lock, then verify HEAD
     // again immediately before handing the complete tree to the writer.
     for path in snapshot.files.keys() {
-        readable(project, path).map_err(|_| WriterError::AuthorizationUnavailable)?;
+        match readable(project, path) {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && snapshot.skipped.contains(path) => {}
+            Err(_) => return Err(WriterError::AuthorizationUnavailable),
+            Ok(_) => {}
+        }
     }
     reopen(project)?;
     check_config(project, &loaded.config)?;

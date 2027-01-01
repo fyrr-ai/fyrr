@@ -578,9 +578,17 @@ a caller uses.
 
 This mode needs a query and a local HEAD commit. Each search refreshes
 the private worktree index and checks the matching files before printing.
-Uncommitted edits are outside the index. If a matching file has changed
-or a required file is unreadable, the command fails without displaying
-cached results. Default [folder exclusions](#fyrr-mcp) apply. Search
+Uncommitted edits are outside the index. Files that you edited or deleted
+since the commit are left out before ranking, and the rest stays searchable.
+The terminal then ends with a line such as
+`Skipped 2 files missing or changed since the commit.` JSON adds
+`"skipped_files": 2`. Neither appears when nothing was skipped.
+The comparison is byte for byte, so line endings converted at checkout
+also count as a change. Restore or commit a file to search it again.
+
+If an indexed file is unreadable or replaced by a link or directory, or a
+matching file changes during the search, the command fails without
+displaying cached results. Default [folder exclusions](#fyrr-mcp) apply. Search
 uses local text matching without an embedding model.
 
 Renaming a branch or detaching HEAD at the same commit reuses the publication.

@@ -99,17 +99,18 @@ impl SearchArgs {
 
     /// Keep a private one-shot answer buffered until the caller checks the
     /// source files and the reader rechecks the publication and its grants.
+    /// The answer reports `skipped` files that the request already filters out.
     #[cfg(feature = "writer-support")]
     pub async fn checked_search(
         &self,
         reader: &mut PreparedReader,
-        request: &QueryRequest,
+        mut request: QueryRequest,
+        skipped: usize,
         authorize: impl FnOnce(&mut [SearchHit]) -> bool,
     ) -> Result<String> {
         let observed = reader.head.clone();
         let publication = reader.manifest.publication_id.clone();
         let terminal = std::io::stdout().is_terminal();
-        let mut request = request.clone();
         if terminal && !self.json && self.output == OutputMode::Excerpt {
             // Only local terminal excerpts need the analyzer's record-relative offsets.
             request.members.fields.get_or_insert_default().highlights = true;
@@ -124,7 +125,28 @@ impl SearchArgs {
         if !authorize(&mut output.hits) {
             return Err(AuthorizationUnavailable);
         }
-        let text = search_text(&output, terminal, self.json)?;
+        let text = if skipped == 0 {
+            search_text(&output, terminal, self.json)?
+        } else if !terminal || self.json {
+            // Only this local answer can be partial. Keep the shared schema.
+            #[derive(serde::Serialize)]
+            struct Partial<'a> {
+                #[serde(flatten)]
+                output: &'a SearchOutput,
+                skipped_files: usize,
+            }
+            serde_json::to_string(&Partial {
+                output: &output,
+                skipped_files: skipped,
+            })
+            .map_err(|_| StorageUnavailable)?
+        } else {
+            let unit = if skipped == 1 { "file" } else { "files" };
+            format!(
+                "{}\n\nSkipped {skipped} {unit} missing or changed since the commit.",
+                search_text(&output, terminal, self.json)?
+            )
+        };
         if reader.fresh_head().await? != observed {
             return Err(AuthorizationUnavailable);
         }

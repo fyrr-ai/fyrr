@@ -87,6 +87,7 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
         },
         revision: revision.clone(),
         files: [(path.to_owned(), (blob.clone(), bytes.len()))].into(),
+        skipped: BTreeSet::new(),
     };
     let section = fyrr_reader::embedding::digest(
         json!([path, doc.sections[1].location])

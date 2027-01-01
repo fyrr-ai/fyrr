@@ -203,10 +203,7 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     };
     let published = search(&subdir, "platby.rs");
     #[cfg(target_os = "linux")]
-    for (term, expected) in [
-        ("apricot", "1. platby.rs:3 (folder)"),
-        ("bergamot", "1. čaj.mts:2 [text only, no grammar] (folder)"),
-    ] {
+    let terminal = |term: &str| {
         // A pipe selects JSON. Exercise the default display on a terminal.
         let output = Command::new("script")
             .env_clear()
@@ -225,7 +222,16 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
             .unwrap();
         assert_clean(&sentinels, &output, &sandbox, "local Git citation");
         assert!(output.status.success(), "{:?}", common::text(&output));
-        assert_eq!(common::text(&output).0.lines().next(), Some(expected));
+        common::text(&output).0
+    };
+    #[cfg(target_os = "linux")]
+    for (term, expected) in [
+        ("apricot", "1. platby.rs:3 (folder)"),
+        ("bergamot", "1. čaj.mts:2 [text only, no grammar] (folder)"),
+    ] {
+        let text = terminal(term);
+        assert_eq!(text.lines().next(), Some(expected));
+        assert!(!text.contains("Skipped"));
     }
     assert_eq!(search(&repo, "platby.rs"), published);
     // Only a receipt of this executable, tree and publication skips rendering.
@@ -277,12 +283,17 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         assert_eq!(search(&repo, "platby.rs"), published);
         assert_eq!(fs::read_to_string(&receipt).unwrap(), valid);
     }
-    fs::remove_file(&source).unwrap();
-    let unavailable = command(&repo).args(query).output().unwrap();
-    assert!(!unavailable.status.success());
-    assert!(unavailable.stdout.is_empty());
-    assert_clean(&sentinels, &unavailable, &sandbox, "withdrawn Git file");
-    run_git(&repo, &["restore", "platby.rs"]);
+    // Losing access to any file is not an edit, even if nothing matches it.
+    let unavailable = |term: &str| {
+        let output = command(&repo).args(["search", term]).output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_clean(&sentinels, &output, &sandbox, "withdrawn Git file");
+    };
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).unwrap();
+    unavailable("apricot");
+    unavailable("bergamot");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(search(&repo, "platby.rs"), published);
 
     // A ref change preserves the original publication. A different commit
@@ -332,6 +343,13 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         fs::write(repo.join(path), format!("{comment}\r\n{body}\r\n")).unwrap();
         run_git(&repo, &["add", path]);
     }
+    // More files than the 64 values a filter in a request may hold.
+    let many = repo.join("many");
+    fs::create_dir(&many).unwrap();
+    for n in 0..65 {
+        fs::write(many.join(format!("{n}.txt")), "filler\n").unwrap();
+    }
+    run_git(&repo, &["add", "many"]);
     commit(&repo);
     let output = command(&repo)
         .args(["search", "cranberry", "--json", "--output", "content"])
@@ -344,6 +362,54 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         let hit = answer.hits.iter().find(|h| h.root_id == path).unwrap();
         assert_eq!(hit.content.as_ref().unwrap(), &format!("{body}\r\n"));
     }
+
+    // Edited and deleted files leave the candidates before ranking, so the
+    // next match takes the only place. Nothing new is published for an edit.
+    let top = || {
+        let output = command(&repo)
+            .args(["search", "cranberry", "--limit", "1"])
+            .output()
+            .unwrap();
+        assert_clean(&sentinels, &output, &sandbox, "partial Git search");
+        assert!(output.status.success(), "{:?}", common::text(&output));
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let skipped = json.get("skipped_files").cloned();
+        let answer: fyrr_core::mcp::SearchOutput = serde_json::from_value(json).unwrap();
+        let hit = answer.hits.into_iter().next().map(|hit| hit.root_id);
+        (hit, skipped, answer.metadata.publication_id)
+    };
+    let clean = top();
+    assert_eq!(clean.1, None);
+    let first = repo.join(clean.0.as_ref().unwrap());
+    let original = fs::read_to_string(&first).unwrap();
+    let edited = original.replace("🍵", "🫖");
+    assert!(edited != original && edited.len() == original.len());
+    fs::write(&first, &edited).unwrap();
+    let partial = top();
+    assert!(partial.0.is_some() && partial.0 != clean.0);
+    assert_eq!((&partial.1, &partial.2), (&Some(1.into()), &clean.2));
+    #[cfg(target_os = "linux")]
+    assert!(
+        terminal("cranberry")
+            .trim_end()
+            .ends_with("Skipped 1 file missing or changed since the commit.")
+    );
+    // A denied or replaced file fails, whether or not its text was edited.
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o000)).unwrap();
+    unavailable("cranberry");
+    fs::remove_file(&first).unwrap();
+    assert_eq!(top(), partial);
+    symlink(many.join("0.txt"), &first).unwrap();
+    unavailable("cranberry");
+    fs::remove_file(&first).unwrap();
+    fs::remove_dir_all(&many).unwrap();
+    for (path, _, _) in files {
+        fs::write(repo.join(path), "cranberry").unwrap();
+    }
+    let skipped = (files.len() + 65).into();
+    assert_eq!(top(), (None, Some(skipped), clean.2.clone()));
+    run_git(&repo, &["restore", "."]);
+    assert_eq!(top(), clean);
 
     run_git(&repo, &["checkout", "-q", "renamed"]);
     search(&repo, "platby.rs");
