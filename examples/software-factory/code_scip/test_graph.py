@@ -344,7 +344,7 @@ def test_python_import_values():
         (("bindings.py", (264, 277)), service),
         (("bindings.py", (332, 345)), alternate),
         (("bindings.py", (385, 389)), service),
-        (("bindings.py", (474, 478)), service),  # unrelated work in the case
+        (("bindings.py", (479, 483)), service),  # unrelated work in the case
         (("client.py", (74, 89)), service),
         (("client.py", (120, 133)), service),
         (("client.py", (180, 193)), alternate),

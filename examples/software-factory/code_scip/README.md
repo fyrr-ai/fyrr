@@ -117,6 +117,9 @@ generator expression sees the class bindings. In
 [bindings.py](fixtures/values/bindings.py), the lambda default in
 `Direct.pick` sees the class import, while its body sees the module
 import. The final `case` captures `retry` and leaves `work` unchanged.
+At the end of a file the parser can mistake a `match` statement for an
+annotated assignment. The graph treats every name in the resulting
+constrained type as a possible write, which can hide valid references.
 
 In [client.py](fixtures/values/client.py),
 both imports of `work` resolve, but `handler = work` has no exact target.

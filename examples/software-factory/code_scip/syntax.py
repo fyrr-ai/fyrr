@@ -91,10 +91,7 @@ _PY_BINDINGS = """
 (import_from_statement) @from
 (wildcard_import) @wildcard
 (case_clause (case_pattern) @bind)
-((assignment left: (subscript value: (identifier) @subject)
-             type: (type (constrained_type . (type (_ (identifier) @keyword (_) @pattern)))))
- (#eq? @subject "match")
- (#eq? @keyword "case"))
+(assignment type: (type (constrained_type) @pattern))
 (type_alias_statement left: (type [(identifier) @bind (generic_type . (identifier) @bind)]))
 (assignment left: (_) @bind)
 (augmented_assignment left: (_) @bind)
@@ -193,9 +190,9 @@ def _bindings(root, path, tree):
             if statement.parent == body:
                 sites.append((name.byte_range, next_star))
     pending = captures.get("bind", [])
-    # At EOF the Python grammar can parse "match [1]: case [*x]: ..."
-    # as a subscript annotation. Only the pattern can introduce captures,
-    # including a name spelled "case". Descend through its type wrappers.
+    # At EOF the grammar can fold a match pattern and body into an
+    # assignment's constrained type. Treat every name there as a possible
+    # write, even unrelated names. A slice inside an annotation is deeper.
     patterns = captures.get("pattern", [])
     while patterns:
         node = patterns.pop()

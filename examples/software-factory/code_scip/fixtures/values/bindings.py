@@ -18,6 +18,6 @@ class Fallback:
     pick = lambda value=work: (value, work)  # noqa: E731
 
 
-match [1]:
+match [[1]][0]:
     case [*retry]:  # noqa: F811
         saved = retry, work
