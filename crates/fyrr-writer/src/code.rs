@@ -179,6 +179,9 @@ impl File {
         let branch = map.get("branch")?.as_str()?;
         let blob = map.get("blob_sha")?.as_str()?;
         let spans = map.get("sections")?.as_array()?;
+        // A full map lists only the first records. All of them are still checked below.
+        let prefix = map.get("extraction_status").is_some_and(|s| s == "partial")
+            && map.get("reason").is_some_and(|r| r == "metadata_limit");
         check_id("source", &doc.source_id).ok()?;
         let root = format!(
             "github:repo:{repo}:file:{}:{}",
@@ -200,14 +203,16 @@ impl File {
             || map.get("revision")? != &self.commit
             || map.get("language")? != self.language
             || blob.len() != self.commit.len()
-            || spans.len() != doc.records.len()
-            || !(1..=FETCH_MAX_RECORDS as usize).contains(&spans.len())
+            || spans.is_empty()
+            || spans.len() > doc.records.len()
+            || (spans.len() < doc.records.len() && !prefix)
+            || doc.records.len() > FETCH_MAX_RECORDS as usize
         {
             return None;
         }
         let mut text = String::new();
         let mut line = 1u32;
-        for (row, span) in doc.records.iter().zip(spans) {
+        for (index, row) in doc.records.iter().enumerate() {
             let start = text.len();
             let end = start + row.text.len();
             if end > FETCH_MAX_CONTENT_BYTES as usize
@@ -226,9 +231,11 @@ impl File {
             let next = line + u32::try_from(row.text.matches('\n').count()).ok()?;
             if row.record_id != format!("{id}:0")
                 || row.revision != record_revision(&doc.source_id, &root, &row.record_id, &row.text)
-                || span.get("source_span")?
-                    != &json!({"start_byte":start,"end_byte":end,"start_line":line,
-                    "end_line":next-u32::from(row.text.ends_with('\n'))})
+                || spans.get(index).is_some_and(|span| {
+                    span.get("source_span")
+                        != Some(&json!({"start_byte":start,"end_byte":end,"start_line":line,
+                        "end_line":next-u32::from(row.text.ends_with('\n'))}))
+                })
             {
                 return None;
             }

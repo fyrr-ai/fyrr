@@ -305,7 +305,17 @@ pinned Git blob.
 **Full build only, needs v0.3.0.** Pass the exact GitHub blob URI from
 a search hit and a case-sensitive simple or dot-qualified name. Check that
 the URI points to the intended file. Other files can declare the same name.
-For example,
+If you know only the simple name,
+[search for it first](http-search.md#one-code-identifier).
+
+In the [GitHub connector](connectors/github.md) repository rule, set
+`code = true` and make sure a `code_paths` pattern matches the file when it
+is indexed. Without `code_paths`, even an indexed `.py` file is plain text
+and cannot answer. A nonempty `code_paths` replaces the default list of code
+suffixes. Include every code path you want to keep, and only approved files.
+Patterns match the whole case-sensitive path, and `*` also crosses directories.
+
+This example looks up `Cup.brew` in the file at `FILE_URI`.
 
 ```sh
 jq -nc --arg uri "$FILE_URI" '{file_uri:$uri,definition:"Cup.brew"}' | fyrr context read
@@ -315,7 +325,8 @@ This makes the same single strong file request. The name stays on the client.
 The client checks the complete delivered text against the indexed Git blob
 and parses Rust, Python, TypeScript, TSX, JavaScript (`.js`, `.mjs`, `.cjs`),
 JSX or Go. It needs the GitHub connector's code locations, but not its `code`
-extra. It never follows a cursor. The first response must fit in
+extra. When their list stops at its size limit, the client still checks every
+delivered record. It never follows a cursor. The first response must fit in
 32 records and 64 KiB of text.
 
 An `ok` item gives `evidence` of `syntax` at the indexed commit (`revision`),
@@ -396,8 +407,9 @@ originating worktree, branch or detached state and commit. It belongs to
 your OS account. Keep secrets out of the input. The stored record must
 fit in 16 KiB. It expires 24 hours after creation, including across edits
 and retries. Expiry is enforced on access, which retires the record for
-good even if the clock later moves back. Withdrawal clears the record and
-keeps its ID retired.
+good even if the clock later moves back. A command that is interrupted or
+reports `unavailable` may not have retired it yet. Withdrawal clears the
+record and keeps its ID retired.
 
 To restore a local backup, stop all clients and replace only
 `memory.sqlite` in the same private repository directory. Leave the live

@@ -71,10 +71,13 @@ mod test_clock {
 
     thread_local! {
         static VIRTUAL_NOW: Cell<Option<DateTime<Utc>>> = const { Cell::new(None) };
+        static TICK: Cell<TimeDelta> = const { Cell::new(TimeDelta::zero()) };
     }
 
     pub(super) fn virtual_now() -> Option<DateTime<Utc>> {
-        VIRTUAL_NOW.with(Cell::get)
+        let at = VIRTUAL_NOW.get()?;
+        VIRTUAL_NOW.set(Some(at + TICK.get()));
+        Some(at)
     }
 
     /// Thread-local virtual wall clock for deterministic in-process tests.
@@ -105,6 +108,11 @@ mod test_clock {
             VIRTUAL_NOW.with(|cell| cell.set(Some(at)));
         }
 
+        /// Advance after every reading, so a deadline can pass between two checks.
+        pub fn tick(&self, delta: TimeDelta) {
+            TICK.set(delta);
+        }
+
         pub fn advance(&self, delta: TimeDelta) {
             VIRTUAL_NOW.with(|cell| {
                 if let Some(current) = cell.get() {
@@ -117,6 +125,7 @@ mod test_clock {
     impl Drop for VirtualClock {
         fn drop(&mut self) {
             VIRTUAL_NOW.with(|cell| cell.set(self.previous));
+            TICK.set(TimeDelta::zero());
         }
     }
 

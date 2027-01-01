@@ -27,7 +27,7 @@ cases = [
 ]
 
 [[step]]
-want = { base = 2, head = 78 }
+want = 78
 
 [step.matrix]
 routes = [{ name = "full" }, { name = "reader", bin = "reader" }]
@@ -36,13 +36,3 @@ cases = [
     { name = "page", run = ["remember", "--list", "--after", "0123456789abcdef0123456789abcdef"] },
     { name = "remote list", run = ["remember", "--list"], env = { FYRR_HANDOFF = "" } },
 ]
-
-[[expect]]
-match = '^(full|reader): (list|page|remote list) \| exit: 2 -> 78$'
-why = "The new listing flags require initialized local state in the full build."
-required = true
-
-[[expect]]
-match = '^(full|reader): (list|page|remote list) \| messages\[[0-4]\]: '
-why = "Listing now reports configuration_invalid instead of usage for an unknown flag."
-required = true

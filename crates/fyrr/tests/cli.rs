@@ -627,10 +627,10 @@ async fn context_definition_uses_one_complete_file() {
         type // č\r\n/* č */ Box struct{ lid interface{ Shut() }; rim (interface{ Fill() }) }\r\nfunc (*Box) Shut() {}\r\n\
         type Tap interface{ Open(to interface{ Fill() }); Drip() }\r\ntype /* č */ ( /* č */ Cup int )\r\n\
         type Jar ( /* č */ (interface{ Drip(č T) }))\r\n";
-    let uri = uri_of("cup.go");
+    let tea = uri_of("cup.go");
     let blob = "ef5a5e432d5359c457a3ee6f20866e7cb87fea1f";
-    let reply = file(&uri, "cup.go", "go", blob, &[(1, source.into())]);
-    let go = |name| read(json!({"file_uri":uri,"definition":name}), &reply).1;
+    let reply = file(&tea, "cup.go", "go", blob, &[(1, source.into())]);
+    let go = |name| read(json!({"file_uri":tea,"definition":name}), &reply).1;
     for (name, kind, parent, signature, line) in [
         ("Čaj", "struct", None, "type Čaj[T any] struct", 3),
         ("Pot", "interface", None, "Pot interface", 5),
@@ -712,15 +712,68 @@ async fn context_definition_uses_one_complete_file() {
         ),
     ] {
         let source = format!("package tea\nfunc Brew() {{}}\n{last}");
-        let broken = file(&uri, "cup.go", "go", blob, &[(1, source)]);
-        let (_, item) = read(json!({"file_uri":uri,"definition":"Brew"}), &broken);
+        let broken = file(&tea, "cup.go", "go", blob, &[(1, source)]);
+        let (_, item) = read(json!({"file_uri":tea,"definition":"Brew"}), &broken);
         assert_eq!(item, json!({"status":"incomplete"}), "{last}");
     }
-    response["next_cursor"] = json!("more");
-    assert_eq!(find("Cup", &response), json!({"status":"incomplete"}));
+    // A full connector map lists only the first records. The reply still has them all.
+    let prefix = |mut reply: Value| {
+        let map = &mut reply["documents"][0]["connector_map"];
+        map["sections"].as_array_mut().unwrap().pop();
+        map["extraction_status"] = json!("partial");
+        map["reason"] = json!("metadata_limit");
+        reply
+    };
     response["next_cursor"] = Value::Null;
-    response["documents"][0]["connector_map"]["blob_sha"] = json!("0".repeat(40));
-    assert_eq!(find("Cup", &response), json!({"status":"incomplete"}));
+    let marked = prefix(response.clone());
+    assert_eq!(find("Cup.café", &marked), hit);
+    let id = marked["documents"][0]["records"][0]["record_id"].clone();
+    for (field, value) in [
+        ("/next_cursor", json!("more")),
+        ("/metadata/omitted_bytes", json!(1)),
+        ("/documents/0/records/1/text", json!("struct Cup;")),
+        ("/documents/0/records/1/revision", json!("r")),
+        ("/documents/0/records/1/record_id", id),
+        ("/documents/0/records", json!([])),
+        ("/documents/0/connector_map/blob_sha", json!("0".repeat(40))),
+        ("/documents/0/connector_map/extraction_status", Value::Null),
+        (
+            "/documents/0/connector_map/extraction_status",
+            json!("text_fallback"),
+        ),
+        ("/documents/0/connector_map/reason", Value::Null),
+        (
+            "/documents/0/connector_map/reason",
+            json!("incomplete_parse"),
+        ),
+        ("/documents/0/connector_map/sections", Value::Null),
+        ("/documents/0/connector_map/sections", json!([])),
+        ("/documents/0/connector_map/sections/0", json!({})),
+        (
+            "/documents/0/connector_map/sections/0/source_span/end_line",
+            json!(2),
+        ),
+    ] {
+        let mut reply = marked.clone();
+        *reply.pointer_mut(field).unwrap() = value.clone();
+        let item = find("Cup.café", &reply);
+        assert_eq!(item, json!({"status":"incomplete"}), "{field} {value}");
+    }
+    // Beyond the map only the record ID fixes a position. 32 records are the limit.
+    let complete = "0123be4d2028d76f24f39bb3bb942d5d09c697a3";
+    let over = "428f5af5ab83271321fe80b68ab83a3c8c61151e";
+    for (count, shift, blob, status) in [
+        (32, 0, complete, "ok"),
+        (32, 1, complete, "incomplete"),
+        (33, 0, over, "incomplete"),
+    ] {
+        let mut parts: Vec<_> = (0..count)
+            .map(|n| (n + 1, format!("fn f{n}() {{}}\n")))
+            .collect();
+        parts.last_mut().unwrap().0 += shift;
+        let reply = prefix(file(&uri, "č.rs", "rust", blob, &parts));
+        assert_eq!(find("f31", &reply)["status"], status, "{count} {shift}");
+    }
     response["documents"] = json!([]);
     assert_eq!(find("Cup", &response), json!({"status":"unavailable"}));
 }
