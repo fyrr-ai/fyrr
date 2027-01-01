@@ -342,6 +342,13 @@ def test_python_import_values():
         (("client.py", (289, 293)), site(graph, "client/pick().(work)")),
         (("client.py", (295, 301)), service),
         (("compat.py", (29, 34)), service),
+        # A generator and a repeated loop body can see the wildcard's binding.
+        (("deferred.py", (22, 27)), alternate),
+        # Only the named imports survive the competing definitions, module
+        # aliases, conditional re-export and quoted annotation.
+        (("proofs.py", (73, 87)), service),
+        (("proofs.py", (112, 127)), service),
+        (("proofs.py", (152, 165)), service),
         (("stars.py", (22, 27)), alternate),
         (("stars.py", (38, 43)), alternate),  # before the wildcard
         # Neither retry nor direct has a proven source until the named imports.

@@ -108,14 +108,22 @@ SCIP reports `service.retry` for both imports. Only `from service import retry`
 gets a reference. The fallback import from `alternate` and imports through
 this conditional re-export have no confirmed target.
 
-Taking an imported value also needs one source in scope and a matching
-SCIP symbol at the import. In [client.py](fixtures/values/client.py),
+For a cross-file Python value, a bare name needs one source in scope
+and a matching SCIP symbol at the import. In [client.py](fixtures/values/client.py),
 both imports of `work` resolve, but `handler = work` has no exact target.
-The parameter `work` in `pick` still resolves. In [stars.py](fixtures/values/stars.py),
-`before` and `after` both take `alternate.retry`. Between `import *` and
-the next unconditional named import, `handler` has no confirmed target.
-A later import cannot prove an earlier use. This check does not track
-arbitrary assignments.
+The parameter `work` in `pick` still resolves. For `alternate.retry`, the
+receiver must come from a single plain module import and its SCIP symbol
+must own the definition. This can omit valid module aliases, re-exports,
+quoted annotations and other cross-file attributes.
+
+Competing writes in one scope can invalidate even a same-file reference.
+The graph treats names declared `global` or `nonlocal` conservatively
+throughout the file. It does not simulate control flow or dynamic writes.
+In [stars.py](fixtures/values/stars.py), `before` and `after` both take
+`alternate.retry`. Before a later `import *`, only direct assignments at
+module level can establish such a use. A generator or loop can see a
+different binding later. After the wildcard, an unconditional named
+import can restore the binding for subsequent uses.
 
 To reproduce [py.scip](fixtures/matrix/py.scip), copy the matrix's nine
 `.py` files to an empty directory, preserving `api/`. In that directory,
@@ -124,7 +132,7 @@ use `@sourcegraph/scip-python` 0.6.8 with an empty environment file
 --project-version 1 --environment env.json --output py.scip`. Normalize
 the SCIP metadata's project root to `file:///workspace` before hashing.
 For [values.scip](fixtures/values/values.scip), repeat in a separate empty
-directory with the five [value fixtures](fixtures/values) and change the
+directory with the seven [value fixtures](fixtures/values) and change the
 output name to `values.scip`.
 
 The [parity replay](../parity/MATRIX.md) also checks Clang and Go compiler

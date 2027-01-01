@@ -28,7 +28,8 @@ class Syntax:
     # Callee token -> absolute import token or relative module path.
     imported_calls: dict[Span, Span | str] = field(default_factory=dict)
     _import_clauses: dict[Span, Span | str] = field(default_factory=dict, init=False)
-    _import_values: dict[Span, Span | None] = field(default_factory=dict, init=False)
+    _import_values: dict[Span, Span] = field(default_factory=dict, init=False)
+    _unstable: set[Span] = field(default_factory=set, init=False)
 
 
 @dataclass
@@ -208,18 +209,21 @@ class View:
                         continue
                 elif source.language != target_coverage.language:
                     continue
-                # scip-python can reuse one symbol across fallback imports.
-                # Check bare imported values against their own clause. A local
-                # definition (such as a shadowing parameter) needs no import.
+                # scip-python can reuse the first binding's identity even for
+                # a later definition. Require evidence for each foreign value.
                 if o.span in calls:
                     module = tree.imported_calls.get(o.span)
-                elif o.span in tree._import_values and target[:2] != use[:2]:
-                    clause = tree._import_values[o.span]
+                elif target[2] in visible[target[:2]][0]._unstable:
+                    continue
+                elif o.span in tree._import_clauses:
+                    module = tree._import_clauses[o.span]
+                elif source.language == "python" and target[:2] != use[:2]:
+                    clause = tree._import_values.get(o.span)
                     if clause is None or by_span.get(clause) != o.symbol:
                         continue
                     module = tree._import_clauses[clause]
                 else:
-                    module = tree._import_clauses.get(o.span)
+                    module = None
                 if isinstance(module, str):
                     paths = (module + ".py", module + "/__init__.py")
                     if not module or target[0] != project or target[1] not in paths:
