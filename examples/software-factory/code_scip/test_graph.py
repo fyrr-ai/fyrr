@@ -8,7 +8,7 @@ import pytest
 from . import excerpts
 from .excerpts import EXCERPTS, MATRIX, companion, load_excerpt
 from .graph import Edge, Stamp, View, load
-from .syntax import GRAMMARS, parse
+from .syntax import GRAMMARS, parse, ts_values
 from .wire import LIMIT, _positions, decode
 
 FIX = Path(__file__).parent / "fixtures"
@@ -152,6 +152,12 @@ def test_typescript():
 
 
 def test_typescript_reads():
+    # Only the file name can mark this initializer as a declaration.
+    root = parse("paint.ts", b"export enum Ink { Blue }\nexport const tone = Ink.Blue;")
+    assert ts_values("art.d.css/paint.ts", root)
+    assert not ts_values("paint.d.css.ts", root)
+    assert not ts_values("paint.d.a.b.ts", root)
+
     folder = FIX / "ts_values"
     pins = json.loads((folder / "sha256.json").read_bytes())
     sources = {p: (folder / p).read_bytes() for p in ("paint.ts", "colors.ts")}

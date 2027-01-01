@@ -191,7 +191,7 @@ def ts_values(path, root):
     # Match the entire expression. Descending into arbitrary children
     # would include assignment targets, updates and type annotations.
     values: dict[Span, Span | None] = {}
-    if root.has_error or path.endswith(".d.ts"):
+    if root.has_error or ".d." in Path(path).name:
         return values
     captures = QueryCursor(_TS_VALUES).captures(root)
     if "ambient" in captures:

@@ -94,7 +94,9 @@ start on the next line.
 Each token needs a unique compiler binding. For a property, the receiver
 must resolve to the same external file or name its module in SCIP.
 Files with parse errors or ambient declarations and other expression
-forms stay outside this check. Calls and traversal are unchanged.
+forms stay outside this check. TypeScript treats a `.ts` file with
+`.d.` in its name as a declaration file, including `paint.d.css.ts`.
+Directory names do not count. Calls and traversal are unchanged.
 
 To reproduce [values.scip](fixtures/ts_values/values.scip), run
 `scip-typescript index --output values.scip` in [ts_values](fixtures/ts_values)
