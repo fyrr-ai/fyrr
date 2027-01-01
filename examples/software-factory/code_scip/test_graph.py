@@ -663,6 +663,34 @@ def collect():
         values = [sorted for _ in (1,)]
 collect()
 def sorted(): pass
+
+class Annotations:
+    Ref = int
+    class Ref[Ref](tuple[Ref]):
+        def read(self):
+            (Ref): int
+            ((Ref)): str
+            return Ref
+    Value = int
+    class Value[Value](tuple[Value]):
+        def read(self):
+            (Value): int = 1
+            return Value
+    Idle = int
+    class Idle[Idle](tuple[Idle]):
+        def read(self):
+            (Idle): int
+    Bare = int
+    class Bare[Bare](tuple[Bare]):
+        def read(self):
+            Bare: int
+            (Bare): str
+            return Bare
+    Shadow = int
+    class Shadow[Shadow](tuple[Shadow]):
+        def read(self):
+            (Shadow): int
+            return lambda Shadow: Shadow
 """
     }
     index = load(A, local, parse, artifact=manifest("local", local))
@@ -713,6 +741,11 @@ def sorted(): pass
         ((3261, 3264), site(graph, "local/Shelf#Key#")),
         # The comprehension runs inside collect before the module defines sorted.
         ((3373, 3380), site(graph, "local/collect().")),
+        # Only Ref captures the parameter. No annotated target is a read.
+        ((3608, 3613), site(graph, "local/Annotations#Value#")),
+        ((3737, 3741), site(graph, "local/Annotations#Idle#")),
+        ((3835, 3839), site(graph, "local/Annotations#Bare#")),
+        ((3985, 3991), site(graph, "local/Annotations#Shadow#")),
     }
     # SCIP omits the bound. Like Alias, it can read the later class binding.
     assert index.syntax["local.py"]._local_values[1165, 1170] is None

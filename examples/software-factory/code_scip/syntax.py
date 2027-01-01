@@ -366,6 +366,15 @@ def _bindings(root, path, tree, prefixes, competing):
                     key = _mangled_name(node, prefixes) if _private_name(node) else text
                     targets = local_values.setdefault(key, {}) if check_local else candidates
                     uncertain = is_import or body in targets or text in escaped
+                    if body.type == "block" and body.parent.type == "function_definition":
+                        target = _parenthesized_target(node)
+                        if target:
+                            # SCIP can report the whole target as a read, even with a value.
+                            tree._local_values[target.byte_range] = None
+                            # Repeated annotations alone still leave the outer name visible.
+                            previous = targets.get(body)
+                            if previous and _nonbinding_annotation(previous):
+                                uncertain = not _nonbinding_annotation(node)
                     targets[body] = None if uncertain else node
                     if members and (body, key) in members:
                         write = _class_write(node, body)
@@ -493,21 +502,29 @@ def _statement_target(statement, binding, position, earlier):
     return earlier if position < statement.end_byte else binding.byte_range
 
 
-def _parenthesized_annotation(binding):
-    # (a): int leaves an enclosing name visible, unlike bare a: int.
+def _parenthesized_target(binding):
     target = binding
     while target.parent.type == "tuple_pattern":
         target = target.parent
-    return (
+    if (
         target != binding
         and target.parent.type == "assignment"
-        and not target.parent.child_by_field_name("right")
-    )
+        and target.parent.child_by_field_name("type")
+    ):
+        return target
+    return None
+
+
+def _nonbinding_annotation(binding):
+    # (a): int leaves an enclosing name visible. Bare a: int and (a): int = 1 bind.
+    target = _parenthesized_target(binding)
+    return target is not None and not target.parent.child_by_field_name("right")
 
 
 def _local_target(name, scopes, active, class_scope, competing, captured):
     root = active[0][0]
     method_body = False
+    capture_only = False
     lazy = False
     for scope, nested in _scopes(name, active):
         if scope.type in ("type", "type_alias_statement"):
@@ -531,9 +548,17 @@ def _local_target(name, scopes, active, class_scope, competing, captured):
                     captured.add(binding)
             elif scope.child_with_descendant(name) == scope.child_by_field_name("superclasses"):
                 competing[binding].append(name.byte_range)
+        if binding and scope.type == "block" and _nonbinding_annotation(binding):
+            if not _class_body(scope):
+                # The target is not a read. For other uses, look past this
+                # scope only to detect captures, never to confirm a new link.
+                if _nonbinding_annotation(name):
+                    return None
+                capture_only = True
+            continue
+        if capture_only:
+            return None
         if binding and _class_body(scope):
-            if _parenthesized_annotation(binding):
-                continue
             # A missing class local skips enclosing functions.
             earlier = None if lazy else _module_target(root, scopes.get(root), name)
             statement = scope.child_with_descendant(binding)
