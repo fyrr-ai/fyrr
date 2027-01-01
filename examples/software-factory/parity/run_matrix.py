@@ -882,6 +882,8 @@ def references(rows, files, read):
         }
     )
 
+    extra_path, extra_source = "src/extra.rs", b"fn extra() { other(); }"
+
     def build(name, suffixes):
         rust = ".rs" in suffixes
         artifact = (SCIP if rust else matrix) / f"{name}.scip"
@@ -904,14 +906,14 @@ def references(rows, files, read):
             manifest = stamp, digests, hashes[artifact.name], raw
         if rust:
             # The pinned tree includes a source the compiler did not index.
-            source["src/extra.rs"] = b"fn extra() { other(); }"
+            source[extra_path] = extra_source
         fetched = read(source)
         index = graph.load(stamp, fetched, parse, artifact=manifest)
         view = graph.View({PROJECT: index}, {PROJECT: stamp}, lambda *_: True)
         return view, index, manifest, fetched
 
     rust_dispatch(rows, read, parse)
-    rust, index, manifest, _ = build("a", (".rs",))
+    rust, index, manifest, initial = build("a", (".rs",))
     python, api, _, _ = build("py", (".py",))
     web, client, _, sources = build("ts", (".ts", ".tsx", ".js", ".jsx"))
     web_imports(rows, web, sources, read, parse)
@@ -949,11 +951,12 @@ def references(rows, files, read):
     changed, second, _, edited = build("b", (".rs",))
     walks(rows, rust, changed, python, web, views["a.go"])
 
-    def syntax_only(view, revision):
-        file = PROJECT, "src/extra.rs"
+    def syntax_only(view, revision, sources):
+        file = PROJECT, extra_path
         extra = view.coverage.get(file)
         return (
-            extra is not None
+            sources.get(extra_path) == extra_source
+            and extra is not None
             and extra.revision == revision
             and extra.source_matches
             and extra.compiler == "missing"
@@ -976,8 +979,8 @@ def references(rows, files, read):
         "scip_ingest",
         partial=original is not None
         and original.compiler == "matched"
-        and syntax_only(rust, "a")
-        and syntax_only(changed, "b"),
+        and syntax_only(rust, "a", initial)
+        and syntax_only(changed, "b", edited),
         stale=rejected and manifest is not None and second.producer is not None,
     )
     old = graph.View({PROJECT: index}, {PROJECT: second.stamp}, lambda *_: True)
