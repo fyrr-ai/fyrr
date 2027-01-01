@@ -28,6 +28,7 @@ class Syntax:
     # Callee token -> absolute import token or relative module path.
     imported_calls: dict[Span, Span | str] = field(default_factory=dict)
     _import_clauses: dict[Span, Span | str] = field(default_factory=dict, init=False)
+    _import_values: dict[Span, Span | None] = field(default_factory=dict, init=False)
 
 
 @dataclass
@@ -208,9 +209,17 @@ class View:
                 elif source.language != target_coverage.language:
                     continue
                 # scip-python can reuse one symbol across fallback imports.
-                # Check the module for each import as well as each direct call.
-                origins = tree.imported_calls if o.span in calls else tree._import_clauses
-                module = origins.get(o.span)
+                # Check bare imported values against their own clause. A local
+                # definition (such as a shadowing parameter) needs no import.
+                if o.span in calls:
+                    module = tree.imported_calls.get(o.span)
+                elif o.span in tree._import_values and target[:2] != use[:2]:
+                    clause = tree._import_values[o.span]
+                    if clause is None or by_span.get(clause) != o.symbol:
+                        continue
+                    module = tree._import_clauses[clause]
+                else:
+                    module = tree._import_clauses.get(o.span)
                 if isinstance(module, str):
                     paths = (module + ".py", module + "/__init__.py")
                     if not module or target[0] != project or target[1] not in paths:

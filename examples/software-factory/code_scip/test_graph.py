@@ -323,6 +323,37 @@ def test_syntax():
     assert all(e.kind == "possible_invocation" and e.target is None for e in graph.edges)
 
 
+def test_python_import_values():
+    folder = FIX / "values"
+    hashes = json.loads((folder / "sha256.json").read_bytes())
+    sources = {p: (folder / p).read_bytes() for p in hashes if p.endswith(".py")}
+    build = A, hashes, hashes["values.scip"], (folder / "values.scip").read_bytes()
+    graph = view(load(A, sources, parse, artifact=build))
+    # Both aliased imports of work resolve, but neither proves the later value.
+    # The unaliased fallback, conditional re-export and wildcard also stay unknown.
+    service = site(graph, "service/retry().")
+    alternate = site(graph, "alternate/retry().")
+    assert {(e.use[1:], e.target) for e in graph.edges} == {
+        (("client.py", (74, 89)), service),
+        (("client.py", (120, 133)), service),
+        (("client.py", (180, 193)), alternate),
+        (("client.py", (229, 235)), service),  # direct
+        (("client.py", (254, 259)), alternate),  # alternate.retry
+        (("client.py", (289, 293)), site(graph, "client/pick().(work)")),
+        (("client.py", (295, 301)), service),
+        (("compat.py", (29, 34)), service),
+        (("stars.py", (22, 27)), alternate),
+        (("stars.py", (38, 43)), alternate),  # before the wildcard
+        # Neither retry nor direct has a proven source until the named imports.
+        (("stars.py", (201, 206)), alternate),
+        (("stars.py", (241, 256)), service),
+        (("stars.py", (280, 285)), alternate),  # after the re-import
+        (("stars.py", (295, 301)), service),
+        (("stars.py", (339, 344)), site(graph, "stars/local().")),
+    }
+    assert all(e.kind == "reference" for e in graph.edges)
+
+
 def test_matrix():
     indexes = matrix()
     indexes[SERVICE] = load(

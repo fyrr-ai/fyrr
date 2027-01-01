@@ -1,5 +1,6 @@
 """Compare the pinned grammars' default tags with a walk of the same tree."""
 
+from bisect import bisect_left
 from collections import Counter
 from pathlib import Path
 
@@ -125,11 +126,13 @@ _BINDINGS = {
 def _bindings(root, path):
     suffix = path.suffix
     if suffix not in _BINDINGS:
-        return set(), {}, {}
+        return set(), {}, {}, {}
     captures = QueryCursor(_BINDINGS[suffix]).captures(root)
     imports = {}
     clauses = {}
-    for statement in captures.get("from", []):
+    value_imports: dict[bytes | None, dict] = {}
+    wildcards = sorted(n.start_byte for n in captures.get("wildcard", []))
+    for statement in sorted(captures.get("from", []), key=lambda n: n.start_byte):
         module = statement.child_by_field_name("module_name")
         if not module:
             continue
@@ -146,14 +149,30 @@ def _bindings(root, path):
                 if n.type == "identifier" and n.text
             ]
             origin = "/".join((*parents, *names)) if parents else ""
+        scope = statement
+        while scope.parent and scope.type not in ("function_definition", "class_definition"):
+            scope = scope.parent
+        body = root if scope == root else scope.child_by_field_name("body")
+        module_name = module.text
+        stars = wildcards if scope == root else ()
+        pos = bisect_left(stars, statement.start_byte)
+        next_star = stars[pos] if pos < len(stars) else None
         for name in statement.children_by_field_name("name"):
             # SCIP spans the whole "name as alias". A later binding of the
             # same local name must not change this clause's source module.
             clauses[name.byte_range] = origin
             local = name.child_by_field_name("alias") or name
             imports[local.text] = origin
-    if "wildcard" in captures:
-        return None, {}, clauses
+            # A local name may come from different modules in the same scope.
+            # Keep the actual clause so the compiler identities can be compared.
+            bindings = value_imports.setdefault(local.text, {}).setdefault(body, {})
+            imported = name.child_by_field_name("name") or name
+            sites = bindings.setdefault((module_name, imported.text), [])
+            # Only an unconditional import can restore a binding after a wildcard.
+            if not pos or statement.parent == root:
+                sites.append((name.byte_range, next_star))
+    if wildcards:
+        return None, {}, clauses, value_imports
     pending = captures.get("bind", [])
     counts: Counter[bytes] = Counter()
     while pending:
@@ -174,7 +193,52 @@ def _bindings(root, path):
             "subscript_expression",
         ):
             pending.extend(node.named_children)
-    return {name for name, count in counts.items() if count > 1}, imports, clauses
+    return {name for name, count in counts.items() if count > 1}, imports, clauses, value_imports
+
+
+def _value_clause(bindings, use, nested):
+    if len(bindings) != 1:
+        return None
+    (sites,) = bindings.values()
+    pos = bisect_left(sites, use, key=lambda site: site[0])
+    if not pos:
+        return None
+    clause, next_star = sites[pos - 1]
+    # A nested function can run after a wildcard later in the file.
+    if next_star is not None and (nested or use[0] > next_star):
+        return None
+    return clause
+
+
+def _import_values(node, children, imports, active, values):
+    # The walk visits siblings right to left. Keep the enclosing scopes
+    # instead of climbing back to the module for every identifier.
+    while node.start_byte < active[-1].start_byte:
+        active.pop()
+    if node.type == "lambda" or (
+        node.type == "block" and node.parent.type in ("function_definition", "class_definition")
+    ):
+        active.append(node)
+    if node.type in ("dotted_name", "aliased_import"):
+        return
+    for name in children:
+        if name.type != "identifier" or name.text not in imports:
+            continue
+        if node.type == "attribute" and node.child_by_field_name("attribute") == name:
+            continue
+        if node.type == "keyword_argument" and node.child_by_field_name("name") == name:
+            continue
+        scopes = imports[name.text]
+        for scope in reversed(active):
+            if scope not in scopes:
+                continue
+            # A method closes over the outer function or module, not the class body.
+            if scope != active[-1] and scope.parent and scope.parent.type == "class_definition":
+                continue
+            values[name.byte_range] = _value_clause(
+                scopes[scope], name.byte_range, scope != active[-1]
+            )
+            break
 
 
 def parse(path, data):
@@ -276,9 +340,11 @@ def syntax(path, root):
     suffix = path.suffix
     grammar = GRAMMARS[suffix]
     tags = QueryCursor(_TAGS[grammar]).captures(root) if grammar in _TAGS else {}
-    rebound, imports, clauses = _bindings(root, path)
+    rebound, imports, clauses, value_imports = _bindings(root, path)
     stable = not root.has_error and rebound is not None
     imported_calls = {}
+    values: dict[Span, Span | None] = {}
+    active = [root]
     tagged_definitions = {
         # C and C++ tag the declarator inside a function definition.
         (
@@ -302,7 +368,10 @@ def syntax(path, root):
     pending = [root]
     while pending:
         node = pending.pop()
-        pending.extend(node.named_children)
+        children = node.named_children
+        pending.extend(children)
+        if value_imports:
+            _import_values(node, children, value_imports, active, values)
         if node.type in (
             "function_item",
             "function_definition",
@@ -349,4 +418,5 @@ def syntax(path, root):
         imported_calls,
     )
     result._import_clauses = clauses
+    result._import_values = values
     return result

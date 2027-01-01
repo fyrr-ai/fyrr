@@ -108,12 +108,24 @@ SCIP reports `service.retry` for both imports. Only `from service import retry`
 gets a reference. The fallback import from `alternate` and imports through
 this conditional re-export have no confirmed target.
 
+Taking an imported value also needs one source in scope and a matching
+SCIP symbol at the import. In [client.py](fixtures/values/client.py),
+both imports of `work` resolve, but `handler = work` has no exact target.
+The parameter `work` in `pick` still resolves. In [stars.py](fixtures/values/stars.py),
+`before` and `after` both take `alternate.retry`. Between `import *` and
+the next unconditional named import, `handler` has no confirmed target.
+A later import cannot prove an earlier use. This check does not track
+arbitrary assignments.
+
 To reproduce [py.scip](fixtures/matrix/py.scip), copy the matrix's nine
 `.py` files to an empty directory, preserving `api/`. In that directory,
 use `@sourcegraph/scip-python` 0.6.8 with an empty environment file
 (`env.json` containing `[]`). Run `scip-python index --project-name service
 --project-version 1 --environment env.json --output py.scip`. Normalize
 the SCIP metadata's project root to `file:///workspace` before hashing.
+For [values.scip](fixtures/values/values.scip), repeat in a separate empty
+directory with the five [value fixtures](fixtures/values) and change the
+output name to `values.scip`.
 
 The [parity replay](../parity/MATRIX.md) also checks Clang and Go compiler
 excerpts. To reproduce them from the repository root on x86-64 Linux, use
