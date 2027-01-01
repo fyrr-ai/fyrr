@@ -765,6 +765,12 @@ PATH=${PATH#*:} exec git "$@"
     // A page past the deadline retires what it skips. Neither an earlier
     // clock nor a restored payload may offer those findings again.
     let payload = fs::read(&database).unwrap();
+    // SQLite counts committed writes in the database header.
+    let commits = || {
+        let guard = fs::read(database.with_file_name("memory.guard")).unwrap();
+        u32::from_be_bytes(guard[24..28].try_into().unwrap())
+    };
+    let before = commits();
     let out = command(&repo)
         .env("FYRR_TEST_CLOCK_FILE", sandbox.input("clock", "86400000"))
         .args(list)
@@ -772,6 +778,7 @@ PATH=${PATH#*:} exec git "$@"
         .unwrap();
     assert!(out.status.success(), "{:?}", text(&out));
     assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), empty);
+    assert_eq!(commits() - before, 2, "one write per batch of 32");
     for restore in [false, true] {
         if restore {
             fs::write(&database, &payload).unwrap();

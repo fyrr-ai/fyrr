@@ -431,19 +431,21 @@ fn bounds(db: &Connection) -> rusqlite::Result<(String, i64)> {
     )
 }
 
-// Include expired receipts, so the walk retires each one it skips.
+// Include expired receipts with their deadlines, so the walk retires them.
 fn candidates(
     db: &Connection,
     actor: &str,
     after: &str,
     upper: &(String, i64),
-) -> rusqlite::Result<Vec<String>> {
+) -> rusqlite::Result<Vec<(String, i64)>> {
     db.prepare(
-        "SELECT id FROM guard.heads
+        "SELECT id, expires FROM guard.heads
                 WHERE id>? AND id<=? AND rowid<=? AND actor=? AND checksum IS NOT NULL
                 ORDER BY id LIMIT 32",
     )?
-    .query_map(params![after, upper.0, upper.1, actor], |row| row.get(0))?
+    .query_map(params![after, upper.0, upper.1, actor], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?
     .collect()
 }
 
@@ -469,7 +471,10 @@ fn list(
         // can consume a page slot or supply the caller's next cursor.
         let batch = candidates(db, actor, &cursor, &upper)?;
         let exhausted = batch.is_empty();
-        for id in batch {
+        let start = now().timestamp();
+        let expired = batch.iter().filter(|(_, expires)| *expires <= start);
+        retire(db, expired.map(|(id, expires)| (id.as_str(), *expires)))?;
+        for (id, _) in batch {
             cursor = id;
             if valid_id(&cursor) && qualify(db, project, actor, &cursor)?.is_some() {
                 ids.push(cursor.clone());
@@ -515,21 +520,25 @@ fn qualify(
         return Ok(None);
     }
     if now().timestamp() >= *expires {
-        retire(db, id, *expires)?;
+        retire(db, [(id, *expires)])?;
         return Ok(None);
     }
     Ok(checked_hashes(db, project, id, checksum)?.map(|_| observed))
 }
 
-/// Persist an observed expiry on its own, outside any page or file check.
+/// Persist observed expiries in one write, outside any page or file check.
 /// Edits keep the deadline, so a racing correction is retired as well.
-fn retire(db: &Connection, id: &str, expires: i64) -> rusqlite::Result<()> {
+fn retire<'a>(
+    db: &Connection,
+    rows: impl IntoIterator<Item = (&'a str, i64)>,
+) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
-    if head(&tx, id)?.is_some_and(|(_, _, at, checksum)| at == expires && checksum.is_some()) {
-        expire(&tx, id)?;
-        tx.commit()?;
+    for (id, expires) in rows {
+        if head(&tx, id)?.is_some_and(|(_, _, at, checksum)| at == expires && checksum.is_some()) {
+            expire(&tx, id)?;
+        }
     }
-    Ok(())
+    tx.commit()
 }
 
 fn finish_page(
@@ -557,7 +566,7 @@ fn finish_page(
             return Ok(live.iter().map(|(id, head)| saved(id, head.1)).collect());
         }
         for (id, head) in expired {
-            retire(db, &id, head.2)?;
+            retire(db, [(id.as_str(), head.2)])?;
         }
         // Retiring took time. Fence the remaining receipts once more.
         rows = live;
@@ -688,7 +697,7 @@ fn private_scope_and_expiry_survive_reopening() {
             empty
         );
         // An edit keeps the deadline. A withdrawal is already final.
-        retire(&db, &id, expires).unwrap();
+        retire(&db, [(id.as_str(), expires)]).unwrap();
         let retired = head(&db, &id).unwrap().unwrap().2 == 0;
         assert_eq!(retired, matches!(action, Action::Replace(..)));
     }
@@ -720,10 +729,8 @@ fn private_scope_and_expiry_survive_reopening() {
         decide(&mut db, &project, &owner, &late, &save()).unwrap(),
         Some(saved(&late, 1))
     );
-    assert!(!candidates(&db, &owner, "", &upper).unwrap().contains(&late));
-    assert!(
-        candidates(&db, &owner, "", &bounds(&db).unwrap())
-            .unwrap()
-            .contains(&late)
-    );
+    for (upper, found) in [(upper, false), (bounds(&db).unwrap(), true)] {
+        let batch = candidates(&db, &owner, "", &upper).unwrap();
+        assert_eq!(batch.iter().any(|(id, _)| *id == late), found);
+    }
 }

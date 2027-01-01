@@ -345,9 +345,9 @@ only your accessible saved receipts in ascending ID order, each with
 the last returned ID until the array is empty. Each page rechecks the
 current worktree and cited files. When many citations are inaccessible,
 one page can require checking every remaining active finding. The scan
-also retires each expired finding it passes, one at a time, so the first
-page after many expire takes longer. A page skips notes added during its
-scan. Restart from the beginning to pick up new IDs that sort before your
+also retires the expired findings it passes, up to 32 per write, so the
+first page after many expire takes longer. A page skips notes added during
+its scan. Restart from the beginning to pick up new IDs that sort before your
 cursor.
 
 Listing works alongside a configured team reader. It exits with code 78
