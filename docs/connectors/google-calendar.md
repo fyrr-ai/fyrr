@@ -2,13 +2,19 @@
 
 > **In short**
 >
-> - **Reads** the events of one Google calendar, past ones too.
+> - **Reads** one calendar with its history or the primary calendars of a
+>   [Workspace group](#team-calendars-needs-v030) (needs v0.3.0).
 > - **Leaves out** cancelled, private and confidential events, guest lists, conference details and
 >   attachments.
-> - **Needs** a service account (needs v0.3.0) or an OAuth access token with `calendar.events.readonly`.
-> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
+> - **Needs** a delegated service account for a group. One calendar also
+>   accepts a shared service account or an OAuth token with `calendar.events.readonly`.
+> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles)
+>   for one calendar. In a group, only the owner can search each copy.
 
 ## Setup
+
+For one calendar, follow the steps below. For a Workspace group, skip to
+[team calendars](#team-calendars-needs-v030).
 
 1. Turn on the Google Calendar API, and get an OAuth access token with
    [`calendar.events.readonly`](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)
@@ -47,9 +53,75 @@ in `FYRR_GOOGLE_CALENDAR_KEY`. Under `[sources.settings]`, replace `access_token
 `service_account = { env = "FYRR_GOOGLE_CALENDAR_KEY" }`.
 Keep the default API endpoint. The writer renews the token during the scan.
 
+## Team calendars (needs v0.3.0)
+
+Each member searches only their own copy of a meeting. A meeting on eight
+members' calendars gives eight documents. The group itself gets no rights.
+**A live Workspace run is pending.** The [live connector workflow](../../.github/workflows/live-connectors.yml)
+checks sharing on one calendar. Team access has only been tested with a simulated service.
+
+1. Create a Workspace group and add each participating user directly.
+   fyrr skips nested groups, suspended and archived accounts, and entries
+   without an active user status.
+2. Enable the Google Calendar API and Admin SDK Directory API. Have a
+   Workspace administrator authorize the service account's client ID for
+   [domain-wide delegation](https://developers.google.com/identity/protocols/oauth2/service-account)
+   with both scopes below. Put the service account's JSON key in
+   `FYRR_GOOGLE_CALENDAR_KEY` and keep the default API endpoint.
+   - `https://www.googleapis.com/auth/admin.directory.group.member.readonly`
+     lets fyrr [list group members](https://developers.google.com/workspace/admin/directory/reference/rest/v1/members/list)
+     as `admin`. Choose an account allowed to list that group.
+   - `https://www.googleapis.com/auth/calendar.events.readonly`
+     lets fyrr [list events](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)
+     as each member on their primary calendar.
+3. [Set up synchronized rights](access.md#set-it-up) on a new source.
+   Omit `calendar_id`, `profiles`, `access_token` and fixed readers.
+   `fyrr config check` exits with code `78` for a group with `permissions = "fixed"`.
+
+```toml
+[[sources]]
+id = "calendars"
+type = "google-calendar"
+permissions = "sync"
+[sources.intervals]
+permissions = "15m"
+members = "15m"
+[sources.settings]
+service_account = { env = "FYRR_GOOGLE_CALENDAR_KEY" }
+[sources.scope]
+group = "team@example.org"
+admin = "admin@example.org"
+since_days = 90
+```
+
+[Connect](access.md#connect-accounts-to-people) `usr:google-calendar:calendars:<Directory user ID>`
+to the owner. Each run reads the group twice and stops if the lists disagree.
+When someone leaves or their account is suspended or archived, fyrr withdraws
+access after a successful permissions sync and commit.
+
+If Google refuses one member's token, a calendar request fails or an event
+is invalid, fyrr keeps that calendar's documents and continues with the others.
+A successful permissions sync and commit hide the unreadable calendar from
+everyone. Access returns only when both reads of an event match its indexed
+revision and the writer commits the grant.
+
+`since_days` sets a rolling window of 1–365 days back (default 90) with no
+future cutoff. Google filters by event end time, so ongoing events stay in
+scope. Once an event ages out, a successful permissions sync and commit hide it.
+A content sync or reconcile followed by a commit removes it.
+
+**Calculated for 100 people**, with one page per group and calendar, no
+retries and no token renewals. Initial content takes 2 group requests and
+100 calendar requests. Permissions and reconcile each take 2 group requests
+and 200 calendar requests. The members sync takes only 2 group requests. Add 101 OAuth
+exchanges for each run that reads calendars and 1 for members. The first
+sync totals 508 API requests and 304 exchanges, or 812 HTTP requests.
+A content run that must confirm deletions reads the calendars twice.
+
 ## Documents
 
-Each event is one document with the ID `google-calendar:<calendar-id>:<event-id>`. It
+One calendar uses `google-calendar:<calendar-id>:<event-id>`. Team calendars use
+`google-calendar:<Directory user ID>:<event-id>`. Each document
 holds the title, the start and end, the location and the description. The end is
 exclusive, as in Google's API.
 
@@ -83,14 +155,46 @@ and their rights together.
 
 ## Limits
 
-A calendar can have up to 100,000 events, counting the ones that are left out. Google
-Calendar has a [quota for each minute](README.md#what-every-connector-does).
+Allow up to 100,000 events across the source, counting the ones left out.
+A group may have up to 1,000 entries. Each run allows 10,000 API requests
+including retries, excluding OAuth. Google Calendar also has a
+[quota for each minute](README.md#what-every-connector-does).
+
+The complete document ID must fit in 512 bytes. For a 21-digit Directory
+user ID, that leaves 474 bytes for the event ID. The connector never shortens
+IDs. If a team event exceeds the limit or its update time cannot be expressed
+in UTC, the calendar counts as `unreadable` until the event is corrected or
+leaves the window.
+
+The writer holds one member's events in memory until all pages pass validation.
+A failed first read skips the second read for that member. Retries still count
+toward the sync timeout. If a run times out, split the group or shorten the
+window and rerun the sync.
+
+### When a team sync exceeds a limit (needs v0.3.0)
+
+`request_limit` and `document_limit` stop the whole source. **If the
+permissions sync fails, the last published rights stay in force**, even
+for someone who left the group.
+
+1. Reduce `since_days` or split the group into non-overlapping groups.
+   Keep one on the original source. Give each other group a new source ID,
+   keep `permissions = "sync"` and [link owners](access.md#connect-accounts-to-people)
+   using that ID. Restart any running `fyrr writer serve` after changing
+   the configuration.
+2. Retry permissions on the original source and commit. For the example above,
+   run `fyrr writer sync calendars --kind permissions && fyrr writer commit`.
+   Sync and commit each new source too.
+3. In `fyrr writer status`, check the time in your source's `permissions` row.
+   Once the reader has [seen the commit](../security.md#revocation), check that
+   a test account removed from the group can no longer find its events.
 
 ## Synchronized access
 
-Even with a service account, [replace each personal token](../cli.md#replace-a-google-access-token) before it expires.
+For a single calendar, [replace each personal token](../cli.md#replace-a-google-access-token)
+before it expires, even with a service account. Team calendars need no personal tokens.
 
-First [set up `sync`](access.md#set-it-up). Each person needs an OAuth token of their own:
+For one calendar, [set up `sync`](access.md#set-it-up) and add a profile for each reader.
 
 ```toml
 [[sources.settings.profiles]]

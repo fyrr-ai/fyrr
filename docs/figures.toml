@@ -1124,6 +1124,11 @@ text = "for {} requests, about {} seconds in total."
 values = ["1302 + 3 * 602 + 4 * 101", "(1302 + 3 * 602 + 4 * 101) * 0.1"]
 
 [[derived]]
+doc = "docs/connectors/google-calendar.md"
+text = "For a 21-digit Directory user ID, that leaves {} bytes for the event ID."
+values = ["512 - 16 - 21 - 1"]
+
+[[derived]]
 doc = "docs/connectors/outlook.md"
 text = "| Content, permissions and members | {} | {} s |"
 values = ["1202 + 2 * 402 + 3", "(1202 + 2 * 402 + 3) * 0.1"]
@@ -1153,6 +1158,7 @@ values = ["1202 + 3 * 402 + 4", "(1202 + 3 * 402 + 4) * 0.1"]
 "docs/connectors/gitea.md" = ["10 MiB blob limit", "16 MiB download limit"]
 "docs/connectors/gitlab.md" = ["16 MiB download limit"]
 "docs/connectors/gmail.md" = ["header value over 32 KiB", "individual mailbox over 1 KiB", "16 MiB response limit", "16 KiB cursor limit"]
+"docs/connectors/google-calendar.md" = ["The complete document ID must fit in 512 bytes."]
 "docs/connectors/google-drive.md" = ["memberships of the directory together may take 16 MiB as", "each group of rows of a sheet, up to 16 KiB", "Google exports a document of up to 10 MB."]
 "docs/connectors/granola.md" = ["Each response and the combined text are limited to 16 MiB"]
 "docs/connectors/imap.md" = ["header value over 32 KiB", "individual mailbox over 1 KiB", "subject exceeds 32 KiB", "Header values can take up to 4 KiB each and 256 KiB across all parts.", "A message over 16 MiB with its attachments"]

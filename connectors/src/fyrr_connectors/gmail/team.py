@@ -13,7 +13,9 @@ from .._mail import full_cursor, unfinished
 from .._snapshot import Grant
 from .._snapshot_http import client
 from ..arrow import Delete, Upsert, document_changes
+from ..config import Secret
 from ..connector import ContentBatch, ContentBatcher
+from ..consistency import consistent_read
 from ..validate import MAX_CURSOR_BYTES, MAX_ID_BYTES
 from .config import address
 from .connector import Gmail, _document, _ids, _read, _verify
@@ -21,8 +23,8 @@ from .connector import Gmail, _document, _ids, _read, _verify
 _BODY_ONLY = "body:"
 
 
-def _members(api, group: str) -> dict[str, str]:
-    invalid = ValueError("gmail_group_invalid")
+def _members(api, group: str, prefix: str) -> dict[str, str]:
+    invalid = ValueError(f"{prefix}_group_invalid")
     path = f"/admin/directory/v1/groups/{quote(group)}/members"
     params = {"maxResults": "200", "includeDerivedMembership": "false"}
     seen: set[str] = set()
@@ -66,6 +68,18 @@ def _members(api, group: str) -> dict[str, str]:
         params["pageToken"] = token
 
 
+def group_members(
+    key: Secret, group: str, admin: str, *, prefix: str = "gmail"
+) -> tuple[dict[str, str], int]:
+    """Return the agreed Directory IDs and addresses, and requests spent on both lists."""
+    token = ServiceToken(key, ("admin.directory.group.member.readonly",), admin)
+    with client("https://admin.googleapis.com", {}, token=token) as api:
+        accounts = consistent_read(
+            lambda: _members(api, group, prefix), attempts=2, error=f"{prefix}_group_changed"
+        )
+        return accounts, api.pages
+
+
 class Team:
     def __init__(self, gmail: Gmail):
         self.gmail = gmail
@@ -77,12 +91,7 @@ class Team:
         self.prefixes = (self.files, _BODY_ONLY + self.files) if self.files else _BODY_ONLY
         key = self.context.settings.service_account
         assert key and scope.group and scope.admin
-        token = ServiceToken(key, ("admin.directory.group.member.readonly",), scope.admin)
-        with client("https://admin.googleapis.com", {}, token=token) as api:
-            self.accounts = _members(api, scope.group)
-            if self.accounts != _members(api, scope.group):
-                raise ValueError("gmail_group_changed")
-            self.pages = api.pages
+        self.accounts, self.pages = group_members(key, scope.group, scope.admin)
         self.query = f"-in:drafts after:{int(time()) - (scope.since_days or 30) * 86400}"
         self.sessions: dict = {}
 

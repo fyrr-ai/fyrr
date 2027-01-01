@@ -975,6 +975,7 @@ mod tests {
             ("outlook-calendar", "group_id", false),
             ("outlook", "group_id", false),
             ("gmail", "group", false),
+            ("google-calendar", "group", false),
             ("onedrive", "group_id", false),
         ] {
             let source = serde_json::from_value(serde_json::json!({

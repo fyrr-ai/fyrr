@@ -169,7 +169,7 @@ supports `fixed`.
 | --- | --- | --- | --- | --- |
 | [Discord](discord.md) | `discord` | One text channel, or multiple channels with forum posts and public threads (needs v0.3.0) | Accounts you list | Daily |
 | [Gmail](gmail.md) | `gmail` | One label in one mailbox or a Workspace group (team mail needs v0.3.0) | Profiles or mailbox owners | Simulated |
-| [Google Calendar](google-calendar.md) | `google-calendar` | Events on one calendar | Profiles | Daily |
+| [Google Calendar](google-calendar.md) | `google-calendar` | Events on one calendar or the primary calendars of a Workspace group (team calendars need v0.3.0) | Profiles or calendar owners | Daily for one calendar, simulated for groups |
 | [Google Chat](google-chat.md) | `google-chat` | Text messages in one named space | Profiles | Simulated |
 | [Granola](granola.md) (needs v0.3.0) | `granola` | Meeting summaries and transcripts | Fixed readers only | Simulated |
 | [IMAP](imap.md) | `imap` | Messages in one mailbox | Profiles | Daily |

@@ -23,7 +23,7 @@ pub(crate) fn group_listing(source: &fyrr_core::config::SourceConfig) -> bool {
     match source.provider.as_str() {
         "outlook-calendar" => source.scope.contains_key("group_id"),
         "gitlab" | "outlook" => source.scope.contains_key("group_id"),
-        "gmail" => source.scope.contains_key("group"),
+        "gmail" | "google-calendar" => source.scope.contains_key("group"),
         "onedrive" => source.scope.contains_key("group_id"),
         _ => false,
     }

@@ -564,12 +564,17 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     "use the default API with service_account",
                 ));
             }
-            if source.provider == "gmail" {
+            let group_scope = match source.provider.as_str() {
+                "gmail" => Some(("account", "team mail")),
+                "google-calendar" => Some(("calendar_id", "a calendar group")),
+                _ => None,
+            };
+            if let Some((single, name)) = group_scope {
                 let team = source.scope.contains_key("group");
-                if team == source.scope.contains_key("account") {
+                if team == source.scope.contains_key(single) {
                     issues.push(Issue::error(
                         at("scope"),
-                        "set exactly one of account or group",
+                        format!("set exactly one of {single} or group"),
                     ));
                 }
                 if team {
@@ -577,13 +582,16 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                         issues.push(Issue::error(at("scope.admin"), "required with group"));
                     }
                     if !sync {
-                        issues.push(Issue::error(at("permissions"), "team mail requires sync"));
+                        issues.push(Issue::error(
+                            at("permissions"),
+                            format!("{name} requires sync"),
+                        ));
                     }
                     let profiles = source.settings.get("profiles").and_then(Value::as_array);
                     if !account || profiles.is_some_and(|p| !p.is_empty()) {
                         issues.push(Issue::error(
                             at("settings"),
-                            "team mail requires service_account without profiles",
+                            format!("{name} requires service_account without profiles"),
                         ));
                     }
                 } else if source.scope.contains_key("admin")
@@ -1384,13 +1392,11 @@ mod tests {
                 .contains("no installed connector provider")
         );
 
-        let group = json!({"group_id": "id"});
-        let app = json!({"app": {"client_secret": {"env": "KEY"}}});
-        let token = json!({"access_token": {"env": "TOKEN"}});
+        let drive_group = json!({"group_id": "id"});
         for (settings, scope, mode, accepted) in [
-            (&app, &group, "sync", true),
-            (&app, &group, "fixed", false),
-            (&token, &group, "sync", false),
+            (&app, &drive_group, "sync", true),
+            (&app, &drive_group, "fixed", false),
+            (&token, &drive_group, "sync", false),
             (
                 &app,
                 &json!({"drive_id": "drive", "folder_id": "dir"}),
@@ -1400,6 +1406,38 @@ mod tests {
         ] {
             let mut config = source(settings.clone(), scope.clone(), mode);
             config.sources[0].provider = "onedrive".into();
+            let issues = check_use(&config, &found);
+            let error = issues
+                .iter()
+                .any(|i| i.severity == fyrr_core::config::Severity::Error);
+            assert_eq!(!error, accepted, "{scope} {mode} {issues:?}");
+        }
+
+        let key = json!({"service_account": {"env": "KEY"}});
+        let google_single = json!({"calendar_id": "team@example.org"});
+        let google_group = json!({"group": "team@example.org", "admin": "admin@example.org"});
+        let mut profiles = key.clone();
+        profiles["profiles"] = json!([{"user_id": "reader", "access_token": {"env": "TOKEN"}}]);
+        let mut both = google_group.clone();
+        both["calendar_id"] = google_single["calendar_id"].clone();
+        let mut google_window = google_single.clone();
+        google_window["since_days"] = json!(7);
+        let mut admin = google_single.clone();
+        admin["admin"] = google_group["admin"].clone();
+        for (settings, scope, mode, accepted) in [
+            (&token, &google_single, "fixed", true),
+            (&key, &google_group, "sync", true),
+            (&key, &json!({}), "sync", false),
+            (&key, &google_group, "fixed", false),
+            (&key, &json!({"group": "team@example.org"}), "sync", false),
+            (&key, &both, "sync", false),
+            (&token, &google_group, "sync", false),
+            (&profiles, &google_group, "sync", false),
+            (&key, &google_window, "sync", false),
+            (&key, &admin, "sync", false),
+        ] {
+            let mut config = source(settings.clone(), scope.clone(), mode);
+            config.sources[0].provider = "google-calendar".into();
             let issues = check_use(&config, &found);
             let error = issues
                 .iter()
