@@ -22,3 +22,9 @@ class Client:
     first = [x for x in (work,)]  # noqa: RUF012
     later = [x for _ in (1,) for x in (work,)]  # noqa: RUF012
     deferred = (work for _ in (1,))
+
+
+def advance(items):
+    from service import retry as restart
+
+    return anext(items), restart()

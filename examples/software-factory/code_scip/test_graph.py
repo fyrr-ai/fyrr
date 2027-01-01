@@ -393,7 +393,7 @@ def test_python_import_values():
     # The unaliased fallback, conditional re-export and wildcard also stay unknown.
     service = site(graph, "service/retry().")
     alternate = site(graph, "alternate/retry().")
-    assert {(e.use[1:], e.target) for e in graph.edges} == {
+    assert {(e.use[1:], e.target) for e in graph.edges if e.kind == "reference"} == {
         # Lambda defaults see the class, bodies see the module. The fallback
         # default and both occurrences of the captured retry stay uncertain.
         (("bindings.py", (20, 25)), service),
@@ -414,7 +414,6 @@ def test_python_import_values():
         (("client.py", (295, 301)), service),
         # The parser loses the case indentation. The clause still resolves,
         # but neither anext nor service.retry has an unconditional import.
-        (("client.py", (355, 360)), None),  # print
         (("client.py", (470, 484)), service),
         (("client.py", (500, 506)), service),  # earlier direct
         (("compat.py", (29, 34)), service),
@@ -440,6 +439,8 @@ def test_python_import_values():
         # Only the first iterable shares the class body's binding.
         (("scopes.py", (375, 379)), alternate),  # direct
         (("scopes.py", (405, 409)), alternate),  # first
+        (("scopes.py", (574, 590)), service),  # retry as restart
+        (("scopes.py", (609, 614)), site(graph, "scopes/advance().(items)")),
         (("stars.py", (22, 27)), alternate),
         (("stars.py", (38, 43)), alternate),  # before the wildcard
         # Neither retry nor direct has a proven source until the named imports.
@@ -462,8 +463,12 @@ def test_python_import_values():
         (("writes.py", (481, 487)), service),
         (("writes.py", (489, 494)), alternate),
     }
-    assert [e for e in graph.edges if e.kind != "reference"] == [
-        Edge(None, (APP, "client.py", (355, 360)), None, "possible_invocation")
+    advance = site(graph, "scopes/advance().")
+    calls = [e for e in graph.edges if e.kind != "reference"]
+    assert sorted(calls, key=lambda e: e.use) == [
+        Edge(None, (APP, "client.py", (355, 360)), None, "possible_invocation"),  # print
+        Edge(advance, (APP, "scopes.py", (603, 608)), None, "possible_invocation"),
+        Edge(advance, (APP, "scopes.py", (617, 624)), service, "confirmed_call"),
     ]
 
     # Keep Python 3.12 syntax out of the Python 3.11 fixture sources.

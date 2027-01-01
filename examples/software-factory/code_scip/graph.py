@@ -253,9 +253,11 @@ class View:
                 elif source.language != target_coverage.language:
                     continue
                 # scip-python can reuse the first binding's identity even for
-                # a later definition. Require evidence for each foreign value.
+                # a later definition. A foreign callee needs the same scoped
+                # import clause and SCIP identity as a value read.
                 target_tree = visible[target[:2]][0]
-                if o.span in calls:
+                foreign_python = source.language == "python" and target[:2] != use[:2]
+                if o.span in calls and not foreign_python:
                     module = tree.imported_calls.get(o.span)
                 elif target[2] in target_tree._unstable or (
                     target_tree._recovered_from is not None
@@ -264,7 +266,7 @@ class View:
                     continue
                 elif o.span in tree._import_clauses:
                     module = tree._import_clauses[o.span]
-                elif source.language == "python" and target[:2] != use[:2]:
+                elif foreign_python:
                     clause = tree._import_values.get(o.span)
                     if clause is None or by_span.get(clause) != o.symbol:
                         continue

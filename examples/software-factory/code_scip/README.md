@@ -134,11 +134,15 @@ SCIP reports `service.retry` for both imports. Only `from service import retry`
 gets a reference. The fallback import from `alternate` and imports through
 this conditional re-export have no confirmed target.
 
-For a cross-file Python value, a bare name needs one source in scope
-and a matching SCIP symbol at an unconditional import. A conditional
-import alone cannot prove a later use, even if the branch always runs.
-In [scopes.py](fixtures/values/scopes.py), `step` can take the builtin
-`anext`. In a class body, only the first iterable of a comprehension or
+For a cross-file Python value or call, a bare name needs one source in
+scope. An unconditional import must precede the use in the file and have
+the same SCIP symbol. This can miss a valid call in a function defined
+before the import. A conditional import alone cannot prove a later use,
+even if the branch always runs. In [scopes.py](fixtures/values/scopes.py), `step` can take
+the builtin `anext`. The graph keeps `anext(items)` as a possible invocation
+and confirms `restart()` from the import inside `advance`.
+
+In a class body, only the first iterable of a comprehension or
 generator expression sees the class bindings. In
 [bindings.py](fixtures/values/bindings.py), the lambda default in
 `Direct.pick` sees the class import, while its body sees the module
