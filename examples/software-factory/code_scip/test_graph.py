@@ -206,6 +206,69 @@ def test_typescript_reads():
     assert view(index, stamp).typescript_reads == expected[:2]
 
 
+def test_typescript_override():
+    folder = FIX / "ts_override"
+    pins = json.loads((folder / "sha256.json").read_bytes())
+    for path in ("tsconfig.json", "package.json"):
+        assert digest((folder / path).read_bytes()) == pins[path]
+    caller = (folder / "caller.ts").read_bytes()
+    base = (folder / "base.ts").read_bytes()
+    for revision, name, span in (("a", b"Alpha", (94, 97)), ("b", b"Bravo", (169, 172))):
+        sources = {
+            "caller.ts": caller,
+            "base.ts": base.replace(b"Alpha as Selected", name + b" as Selected"),
+        }
+        stamp = Stamp(revision, pins["tsconfig.json"], pins["package.json"])
+        hashes = {**pins, **pins[revision]}
+        build = stamp, hashes, hashes["override.scip"], (folder / f"{revision}.scip").read_bytes()
+        check = (folder / f"{revision}.check").read_bytes()
+        index = excerpts.load_ts_override(stamp, sources, build, check)
+        current = view(index, stamp)
+        # Excludes StaticOnly.run despite its SCIP implementation bit, the
+        # transitive interface, the inherited member and the overloaded group.
+        assert current.typescript_overrides == {
+            (APP, "caller.ts", (122, 125)): (APP, "base.ts", span)
+        }
+        assert [(e.use[2], e.target) for e in current.edges if e.kind == "possible_invocation"] == [
+            ((start, start + 3), None) for start in (612, 623, 634, 645, 658)
+        ]
+        assert not any(e.kind == "confirmed_call" for e in current.edges)
+        assert not view(load(stamp, sources, parse, artifact=build), stamp).typescript_overrides
+        for hidden in sources:
+            limited = View({APP: index}, {APP: stamp}, lambda _, p, deny=hidden: p != deny)
+            assert not limited.typescript_overrides
+        for field in ("revision", "config", "dependencies"):
+            assert not view(index, replace(stamp, **{field: "changed"})).typescript_overrides
+
+        stale = {**sources, "caller.ts": caller.replace(b"x + 4", b"x + 5")}
+        with pytest.raises(ValueError):
+            excerpts.load_ts_override(stamp, stale, build, check)
+        # Even with renewed digests the syntax and the checker must agree.
+        wrong = {**sources, "caller.ts": caller.replace(b"Selected as", b"Contract as")}
+        changed = {**hashes, "caller.ts": digest(wrong["caller.ts"])}
+        with pytest.raises(ValueError):
+            excerpts.load_ts_override(stamp, wrong, (stamp, changed, *build[2:]), check)
+        for location in (b"247,250", b"326,329"):  # Static method and overload signature.
+            invalid = check.replace(b"122,125", location)
+            changed = {**hashes, "override.check": digest(invalid)}
+            with pytest.raises(ValueError):
+                excerpts.load_ts_override(stamp, sources, (stamp, changed, *build[2:]), invalid)
+        for path, token in (
+            ("caller.ts", (31, 37)),
+            ("caller.ts", (89, 95)),
+            ("base.ts", (267, 272)),
+            ("base.ts", (276, 284)),
+        ):
+            language, occurrences = index.documents[path]
+            changed = dict(index.documents)
+            changed[path] = language, [o for o in occurrences if o.span != token]
+            assert not view(replace(index, documents=changed), stamp).typescript_overrides
+        _, occurrences = index.documents["base.ts"]
+        member = next(o for o in occurrences if o.span == span)
+        occurrences.append(replace(member, span=(224, 227)))
+        assert not view(index, stamp).typescript_overrides
+
+
 def chain():
     indexes = {}
     for project, pins in [(APP, {BRIDGE: A}), (BRIDGE, {SERVICE: A}), (SERVICE, {})]:

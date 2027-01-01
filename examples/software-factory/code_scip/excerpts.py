@@ -1,10 +1,11 @@
-"""Read only the pinned, single-file compiler excerpts in the matrix."""
+"""Read pinned offline compiler excerpts for the example graph."""
 
+import json
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
-from .graph import Index
+from .graph import Index, TypeScriptOverride, load
 from .syntax import parse, syntax
 from .wire import LIMIT, Occurrence, Span, require
 
@@ -40,6 +41,124 @@ def companion(path, stamp, hashes, read):
     sources = {p: bounded(p) for p in (path, *dependencies)}
     build = stamp, hashes, hashes[artifact], bounded(artifact)
     return load_excerpt(path, stamp, read(sources), build)
+
+
+def _ts_alias(caller, base):
+    # This project has a single named import and a local export list.
+    (statement,) = [n for n in caller.named_children if n.type == "import_statement"]
+    clause, module = statement.named_children
+    require(clause.type == "import_clause" and module.text in (b'"./base"', b"'./base'"))
+    (names,) = clause.named_children
+    require(names.type == "named_imports")
+    (binding,) = [n for n in names.named_children if n.child_by_field_name("alias")]
+    (exports,) = [
+        n
+        for n in base.named_children
+        if n.type == "export_statement" and not n.child_by_field_name("declaration")
+    ]
+    (clause,) = exports.named_children
+    require(clause.type == "export_clause")
+    (export,) = clause.named_children
+    for node in (statement, binding, exports, export):
+        require(all(c.type != "type" for c in node.children))
+    original, public = export.named_children
+    imported, local = binding.named_children
+    require(all(n.type == "identifier" for n in (original, public, imported, local)))
+    require(public.text == imported.text)
+    return original, public, local
+
+
+def _ts_method(index, roots, path, owner=None):
+    # One concrete member. A static method can also have isImplementation.
+    candidates = []
+    for export in roots[path].named_children:
+        cls = export.child_by_field_name("declaration")
+        if export.type != "export_statement" or not cls or cls.type != "class_declaration":
+            continue
+        label = cls.child_by_field_name("name")
+        if not label or (owner and label.text != owner.text):
+            continue
+        body = cls.child_by_field_name("body")
+        members = [n for n in body.named_children if n.type != "comment"]
+        if len(members) != 1 or members[0].type != "method_definition":
+            continue
+        node = members[0]
+        token = node.child_by_field_name("name")
+        if not token or token.type != "property_identifier" or not node.child_by_field_name("body"):
+            continue
+        prefix = [c.type for c in node.children if c.end_byte <= token.start_byte]
+        if prefix == ([] if owner else ["override_modifier"]):
+            candidates.append((export, cls, label, node, token))
+    ((export, cls, label, node, token),) = candidates
+    symbol = f"scip-typescript npm override-proof 1.0.0 `{path}`/{label.text.decode()}#"
+    definitions = [o for o in index.documents[path][1] if o.definition]
+    (decl,) = [o for o in definitions if o.symbol == symbol]
+    (member,) = [o for o in definitions if o.symbol == symbol + token.text.decode() + "()."]
+    require(decl.span == label.byte_range and decl.enclosing == export.byte_range)
+    require(member.span == token.byte_range and member.enclosing == node.byte_range)
+    return cls, decl, member
+
+
+def load_ts_override(stamp, sources, build, check):
+    """Join the two-file TypeScript checker excerpt to its own SCIP build."""
+    _, hashes, digest, _ = build
+    require(set(sources) == {"base.ts", "caller.ts"})
+    require(stamp.config == hashes.get("tsconfig.json"))
+    require(stamp.dependencies == hashes.get("package.json"))
+    require(digest == hashes.get("override.scip"))
+    require(0 < len(check) <= LIMIT and sha256(check).hexdigest() == hashes.get("override.check"))
+    roots: dict = {}
+
+    def checked(path, data):
+        root = parse(path, data)
+        require(root and not root.has_error)
+        roots[path] = root
+        return root
+
+    index = load(stamp, sources, checked, artifact=build)
+    require(index.producer == ("scip-typescript", "0.6.2") and set(index.documents) == set(sources))
+    original, public, local = _ts_alias(roots["caller.ts"], roots["base.ts"])
+    cls, derived, source = _ts_method(index, roots, "caller.ts")
+    _, base, target = _ts_method(index, roots, "base.ts", original)
+    caller = sources["caller.ts"]
+    require(caller[slice(*source.span)] == sources["base.ts"][slice(*target.span)])
+    (heritage,) = [n for n in cls.named_children if n.type == "class_heritage"]
+    (clause,) = heritage.named_children
+    (parent,) = clause.named_children
+    require(
+        clause.type == "extends_clause"
+        and parent.type == "identifier"
+        and parent.text == local.text
+    )
+    mention, binding = parent.byte_range, local.byte_range
+    exported = original.byte_range, public.byte_range
+    for path, spans in (("caller.ts", (mention, binding)), ("base.ts", exported)):
+        for span in spans:
+            (use,) = [o for o in index.documents[path][1] if o.span == span]
+            require(
+                not use.definition and use.reference_roles in (0, 8) and use.symbol == base.symbol
+            )
+
+    # Canonical rows include complete declaration lists. Extra signatures,
+    # duplicate keys, diagnostics or another build fail closed.
+    labels = {"label": caller[slice(*derived.span)].decode(), "target": original.text.decode()}
+    destination = [["base.ts", *target.span]]
+    rows = [
+        {"rev": stamp.revision, "compiler": "6.0.3", "diagnostics": 0},
+        {
+            **labels,
+            "site": ["caller.ts", *mention],
+            "from": ["caller.ts", *derived.span],
+            "to": [["base.ts", *base.span]],
+            "method": destination,
+        },
+        {**labels, "from": [["caller.ts", *source.span]], "to": destination},
+    ]
+    require(check == b"".join(json.dumps(r, separators=(",", ":")).encode() + b"\n" for r in rows))
+    index.syntax["caller.ts"]._ts_override = TypeScriptOverride(
+        source, ("base.ts", target), derived, base, mention, binding, exported
+    )
+    return index
 
 
 @dataclass(frozen=True)

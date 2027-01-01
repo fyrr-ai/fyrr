@@ -18,6 +18,18 @@ class Stamp:
     dependencies: str  # digest of the resolved dependency closure
 
 
+@dataclass(frozen=True)
+class TypeScriptOverride:
+    # Private to the build. Only the filtered declaration pair can leave it.
+    source: Occurrence
+    target: tuple[str, Occurrence]
+    derived: Occurrence
+    base: Occurrence
+    extends: Span
+    imported: Span
+    exported: tuple[Span, Span]
+
+
 @dataclass
 class Syntax:
     definitions: dict[Span, str]
@@ -27,6 +39,7 @@ class Syntax:
     functions: set[Span] = field(default_factory=set)  # stable function name tokens
     # Callee token -> absolute import token or relative module path.
     imported_calls: dict[Span, Span | str] = field(default_factory=dict)
+    _ts_override: TypeScriptOverride | None = field(default=None, init=False)
     _ts_values: dict[Span, Span | None] = field(default_factory=dict, init=False)
     _import_clauses: dict[Span, Span | str] = field(default_factory=dict, init=False)
     _import_values: dict[Span, Span] = field(default_factory=dict, init=False)
@@ -171,6 +184,7 @@ class View:
         self.edges: list[Edge] = []
         self.includes: dict[Site, Site] = {}
         self.typescript_reads: list[Edge] = []
+        self.typescript_overrides: dict[Site, Site] = {}
         targets: dict[tuple[Project, str], Site | None] = {}
         visible = {}
         grants = {
@@ -303,6 +317,10 @@ class View:
                     Edge(owners.get(span), (project, path, span), None, "possible_invocation")
                 )
 
+        for (project, path), (tree, _) in visible.items():
+            if tree._ts_override and indexes[project].producer == ("scip-typescript", "0.6.2"):
+                self._typescript_override(project, path, tree._ts_override, targets)
+
         if contract is not None:
             client, handler, schema_path, route, method, digest, data = contract
             if not allowed(client[0], schema_path):
@@ -329,6 +347,36 @@ class View:
                 endpoints.append(site)
             origin, destination = endpoints
             self.edges.append(Edge(origin, origin, destination, "service_contract"))
+
+    def _typescript_override(self, project, path, proof: TypeScriptOverride, targets):
+        # Both endpoints and their owners must still be unique and visible.
+        other, target = proof.target
+        caller, origin = (project, path), (project, other)
+        for file, declaration in (
+            (caller, proof.source),
+            (origin, target),
+            (caller, proof.derived),
+            (origin, proof.base),
+        ):
+            site = (*file, declaration.span)
+            if (
+                targets.get((project, declaration.symbol)) != site
+                or self.definitions.get(site) != declaration
+            ):
+                return
+
+        # Reuse filtered references for every hop, including both export tokens.
+        # Declaration pairs stay out of call and reference traversal.
+        parent = (*origin, proof.base.span)
+        chain = {
+            Edge((*caller, proof.derived.span), (*caller, proof.extends), parent, "reference"),
+            Edge(None, (*caller, proof.imported), parent, "reference"),
+            *(Edge(None, (*origin, span), parent, "reference") for span in proof.exported),
+        }
+        uses = {e.use for e in chain}
+        links = [e for e in self.edges if e.use in uses]
+        if len(links) == len(chain) and set(links) == chain:
+            self.typescript_overrides[project, path, proof.source.span] = (*origin, target.span)
 
     def walk(self, start: Site, *, incoming=False, depth=1, limit=20, references=False):
         require(1 <= depth <= 8 and 1 <= limit <= 100)
