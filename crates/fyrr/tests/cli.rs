@@ -622,6 +622,126 @@ async fn context_definition_uses_one_complete_file() {
         );
         assert_eq!(find("cup"), json!({"status":"not_found_in_file"}));
     }
+    let source = "// č\r\npackage tea\r\ntype Čaj[T any] struct{}\r\ntype (\r\n\tPot interface{ Brew(č T) error }\r\n\
+        \tMug = Čaj[int]\r\n)\r\nfunc (c (*(Čaj[T]))) Brew() { type Leaf int }\r\nfunc (m Mug) pour() {}\r\nfunc Brew() {}\r\n\
+        type // č\r\n/* č */ Box struct{ lid interface{ Shut() }; rim (interface{ Fill() }) }\r\nfunc (*Box) Shut() {}\r\n\
+        type Tap interface{ Open(to interface{ Fill() }); Drip() }\r\ntype /* č */ ( /* č */ Cup int )\r\n\
+        type Jar ( /* č */ (interface{ Drip(č T) }))\r\n";
+    let tea = uri_of("cup.go");
+    let blob = "ef5a5e432d5359c457a3ee6f20866e7cb87fea1f";
+    let reply = file(&tea, "cup.go", "go", blob, &[(1, source.into())]);
+    let go = |name| read(json!({"file_uri":tea,"definition":name}), &reply).1;
+    for (name, kind, parent, signature, line) in [
+        ("Čaj", "struct", None, "type Čaj[T any] struct", 3),
+        ("Pot", "interface", None, "Pot interface", 5),
+        ("Pot.Brew", "method", Some("Pot"), "Brew(č T) error", 5),
+        ("Mug", "type", None, "Mug = Čaj[int]", 6),
+        (
+            "Čaj.Brew",
+            "method",
+            Some("Čaj"),
+            "func (c (*(Čaj[T]))) Brew()",
+            8,
+        ),
+        ("Leaf", "type", Some("Čaj.Brew"), "type Leaf int", 8),
+        ("pour", "method", Some("Mug"), "func (m Mug) pour()", 9),
+        ("Box", "struct", None, "type // č\r\n/* č */ Box struct", 11),
+        ("Shut", "method", Some("Box"), "func (*Box) Shut()", 13),
+        ("Tap.Drip", "method", Some("Tap"), "Drip()", 14),
+        ("Cup", "type", None, "Cup int", 15),
+        (
+            "Jar",
+            "interface",
+            None,
+            "type Jar ( /* č */ (interface",
+            16,
+        ),
+        ("Jar.Drip", "method", Some("Jar"), "Drip(č T)", 16),
+    ] {
+        let item = go(name);
+        let start = source.find(signature).unwrap();
+        assert_eq!(
+            [
+                &item["status"],
+                &item["language"],
+                &item["kind"],
+                &item["signature"]
+            ],
+            ["ok", "go", kind, signature],
+            "{name}"
+        );
+        assert_eq!(item["enclosing_symbol"], json!(parent), "{name}");
+        assert_eq!(item["source_span"]["start_byte"], start, "{name}");
+        assert_eq!(item["source_span"]["start_line"], line, "{name}");
+    }
+    for (name, all) in [
+        ("Brew", &["Pot.Brew", "Čaj.Brew", "Brew"][..]),
+        ("Drip", &["Tap.Drip", "Jar.Drip"]),
+    ] {
+        let found = go(name);
+        let rows = found["candidates"].as_array().unwrap();
+        let names: Vec<_> = rows.iter().map(|s| &s["qualified_name"]).collect();
+        assert_eq!(names, all);
+    }
+    // Methods of anonymous interfaces belong to no name.
+    assert_eq!(go("Fill"), json!({"status":"not_found_in_file"}));
+    for (last, blob) in [
+        (
+            "func (".to_owned(),
+            "1ff80e7a04d48af0b0e2819231974fa8b1acdb87",
+        ),
+        (
+            "func (x A, y B) M() {}".to_owned(),
+            "14a01db7a1266bdfd6c140c75cc98551bfd174ec",
+        ),
+        (
+            "func (x, y B) M() {}".to_owned(),
+            "70dba2952dd026da1c7786430e75eac10ace73f9",
+        ),
+        (
+            "func (x A, y ...B) M() {}".to_owned(),
+            "b1b61d11d5b5de182a67dd334a7be8edbbd9bb7b",
+        ),
+        (
+            "func (x *(*A)) M() {}".to_owned(),
+            "3ab64c52f2fb3c40a1e06d7e8e1ec2fb67bf2371",
+        ),
+        (
+            format!("type /*{}*/ T int", "x".repeat(754)),
+            "ffeb9d4fa8e126159037f057e93bc82c7df7847b",
+        ),
+        (
+            "if true { type Brew int }\ntype T int".to_owned(),
+            "ec101c6a5926ce81d7151f12645aebdc44104e6f",
+        ),
+        (
+            "fu\n".to_owned(),
+            "688ff5d834114ca3332a96aff896d40e9815720a",
+        ),
+    ] {
+        let source = format!("package tea\nfunc Brew() {{}}\n{last}");
+        let broken = file(&tea, "cup.go", "go", blob, &[(1, source)]);
+        let (_, item) = read(json!({"file_uri":tea,"definition":"Brew"}), &broken);
+        assert_eq!(item, json!({"status":"incomplete"}), "{last}");
+    }
+    // The end of the file ends a type. The signature of 768 bytes just fits.
+    for (last, blob) in [
+        (
+            "type T struct {}".to_owned(),
+            "3a7aca21b15c58bf98c524044f9ef6658b2d76c4",
+        ),
+        (
+            format!("type /*{}*/ T int", "x".repeat(753)),
+            "6e2cbbbfe1e5305853db96a2eb83341626422f0e",
+        ),
+    ] {
+        let source = format!("package tea\nfunc Brew() {{}}\n{last}");
+        let end = source.len();
+        let whole = file(&tea, "cup.go", "go", blob, &[(1, source)]);
+        let (_, item) = read(json!({"file_uri":tea,"definition":"T"}), &whole);
+        assert_eq!(item["status"], "ok", "{last}");
+        assert_eq!(item["source_span"]["end_byte"], end, "{last}");
+    }
     // A full connector map lists only the first records. The reply still has them all.
     let prefix = |mut reply: Value| {
         let map = &mut reply["documents"][0]["connector_map"];

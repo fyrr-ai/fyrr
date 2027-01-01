@@ -95,6 +95,7 @@ pub fn definition(uri: &str, name: String) -> Option<Lookup> {
         "tsx" => ("tsx", tree_sitter_typescript::LANGUAGE_TSX),
         "js" | "mjs" | "cjs" => ("javascript", tree_sitter_javascript::LANGUAGE),
         "jsx" => ("jsx", tree_sitter_javascript::LANGUAGE),
+        "go" => ("go", tree_sitter_go::LANGUAGE),
         _ => return None,
     };
     let file = File {
@@ -134,8 +135,7 @@ impl File {
             _ => return Err(Status::Ambiguous),
         };
         let text = self.text(doc).ok_or(Status::Incomplete)?;
-        let javascript = matches!(self.language, "javascript" | "jsx");
-        let symbols = syntax::definitions(&text, &self.grammar, javascript)
+        let symbols = syntax::definitions(&text, &self.grammar, self.language)
             .map_err(|_| Status::Incomplete)?;
         let mut matches: Vec<_> = symbols
             .into_iter()
