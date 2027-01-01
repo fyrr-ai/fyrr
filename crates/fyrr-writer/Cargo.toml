@@ -54,7 +54,7 @@ ring.workspace = true
 fyrr-core = { workspace = true, features = ["test-clock"] }
 fyrr-storage = { workspace = true, features = ["test-store"] }
 fyrr-test-support.workspace = true
-syn = { version = "=3.0.10", features = ["full", "visit"] }
+syn = { version = "=3.0.12", features = ["full", "visit"] }
 proc-macro2 = "1"
 # `tokio::time::pause` for the test of the write API's deadline.
 tokio = { workspace = true, features = ["test-util"] }
