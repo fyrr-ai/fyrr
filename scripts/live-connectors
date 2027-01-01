@@ -29,6 +29,7 @@ CONFIG = Path.home() / ".config/fyrr"
 # These grant source groups. The members sync names who is in them, and only a
 # source account linked to the local user counts.
 GROUPED = {"jira"}
+SYNCED_PASS = "PASS (synced, revoked, restored)"
 CONFLUENCE_IDENTITY = "confluence-identity"
 OAUTH = {
     "servicenow": (
@@ -394,7 +395,7 @@ def exercise(
         if name == "s3":
             # RustFS policies do not prove AWS IAM behavior.
             return "COMPATIBILITY (RustFS)"
-        return "PASS (synced, revoked, restored)"
+        return SYNCED_PASS
     return "OBSERVED (public search)" if reader else "PASS (fixed)"
 
 
@@ -450,7 +451,7 @@ def probe(binary, name, cases, local, endpoint):
     if name == CONFLUENCE_IDENTITY:
         return confluence_identity.Observation(status).value
     if status not in {
-        "PASS (synced, revoked, restored)",
+        SYNCED_PASS,
         "OBSERVED (public search)",
         "PASS (fixed)",
         "FAIL (provider read)",
@@ -458,6 +459,13 @@ def probe(binary, name, cases, local, endpoint):
         "FAIL (search isolation)",
     }:
         raise ValueError
+    # Jira passes this scope unchanged to exercise(), which requires the file on restore.
+    if (
+        name == "jira"
+        and status == SYNCED_PASS
+        and case["scope"].get("include_attachments") is True
+    ):
+        print("Jira Cloud attachment verified", flush=True)
     return status
 
 
