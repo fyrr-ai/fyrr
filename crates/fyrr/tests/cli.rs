@@ -767,7 +767,12 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
     for dir in [&linked, &clone] {
         assert!(command(dir).arg("init").output().unwrap().status.success());
     }
-    assert_eq!(run(&["recall", "bad"], "", 2)["error"], "invalid_input");
+    for args in [
+        &["recall", "bad"][..],
+        &["recall", "bad", "--same-evidence"],
+    ] {
+        assert_eq!(run(args, "", 2)["error"], "invalid_input");
+    }
     let saved = json!({"id":id,"version":1,"status":"saved"});
     assert_eq!(run_at(&linked, &save, &finding, 0), saved);
     let recall = ["recall", id];
@@ -977,7 +982,52 @@ PATH=${PATH#*:} exec git "$@"
         ),
         json!({"findings":[item(41)]})
     );
+    let note = |n: u32, text: &str| {
+        let mut note = item(n);
+        note["text"] = json!(text);
+        note["reason"] = json!("timeout");
+        note
+    };
+    let group = |dir: &Path, n: u32, code: i32| {
+        let id = format!("{n:032x}");
+        run_at(dir, &["recall", &id, "--same-evidence"], "", code)
+    };
+    assert_eq!(group(&repo, 1, 1), denied);
     fs::write(&source, "evidence").unwrap();
+
+    // The order of the same files does not matter, but the exact set does.
+    // The requested finding comes first. Nothing judges which advice is right.
+    let opposite = json!({
+        "text":"opposite","reason":"timeout","evidence_refs":["src/čaj 1","košík","košík"]
+    });
+    let last = format!("{:032x}", 42);
+    run(&["remember", "--id", &last], &opposite.to_string(), 0);
+    let others = (1..=32).map(|n| note(n, "Čaj 📦"));
+    let findings: Vec<_> = std::iter::once(note(42, "opposite"))
+        .chain(others)
+        .collect();
+    assert_eq!(
+        group(&repo, 42, 0),
+        json!({"evidence_refs":["košík","src/čaj 1"],"truncated":false,"findings":findings})
+    );
+    assert_eq!(run(&["recall", &last], "", 0), note(42, "opposite"));
+    assert_eq!(group(&clone, 42, 1), denied);
+    // A large finding is left out whole, or returned whole when requested.
+    let long = "x".repeat(9000);
+    let edit = json!({"text":long,"reason":"timeout"}).to_string();
+    let large = format!("{:032x}", 41);
+    run(&["remember", "--id", &large, "--replace", "1"], &edit, 0);
+    assert_eq!(
+        group(&repo, 33, 0),
+        json!({
+            "evidence_refs":["košík"],"truncated":true,
+            "findings":(33..=40).map(|n| note(n, "Čaj 📦")).collect::<Vec<_>>()
+        })
+    );
+    let reply = group(&repo, 41, 0);
+    assert_eq!(reply["truncated"], true);
+    assert_eq!(reply["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["findings"][0]["text"], long);
 
     // A page past the deadline retires what it skips. Neither an earlier
     // clock nor a restored payload may offer those findings again.
@@ -1056,10 +1106,15 @@ async fn handoff_rejects_bad_input_and_configuration_before_connecting() {
                 .output()
                 .unwrap()
         };
-        // A valid runner configuration must never receive local listing requests.
-        let out = run(&["remember", "--list"], Some(&url), Some(SENTINEL));
-        assert_eq!(out.status.code(), Some(EXIT_CONFIG));
-        assert!(out.stdout.is_empty());
+        // A valid runner configuration must never receive local-only requests.
+        for args in [
+            &["remember", "--list"][..],
+            &["recall", HANDOFF_ID, "--same-evidence"],
+        ] {
+            let out = run(args, Some(&url), Some(SENTINEL));
+            assert_eq!(out.status.code(), Some(EXIT_CONFIG));
+            assert!(out.stdout.is_empty());
+        }
         for (endpoint, key) in [
             (None, Some(SENTINEL)),
             (Some("http://example.com"), Some(SENTINEL)),

@@ -3,17 +3,21 @@ mod evidence;
 
 use crate::project::Project;
 use fyrr_core::clock::now;
-use fyrr_core::limits::{Json, digest, digest_json};
+use fyrr_core::limits::{Json, digest, digest_json, json_len};
 use fyrr_reader::cli::handoff::{Edit, Finding, valid_id};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const LIFETIME: i64 = 24 * 60 * 60;
+/// Add other findings only while the reply with its newline fits. The requested
+/// finding is returned whole even if it alone is larger.
+const MAX_GROUP: usize = 8 * 1024;
 
 /// Only the full binary resolves a local project. Neither the worktree nor the
 /// worker request supplies an actor, state path or access token.
@@ -32,6 +36,17 @@ struct Record {
     revision: String,
 }
 
+impl Record {
+    /// Each cited path with its content hash, regardless of order.
+    fn evidence(&self) -> Option<BTreeSet<(&str, &str)>> {
+        let refs = &self.note.evidence_refs;
+        (!refs.is_empty() && refs.len() == self.hashes.len()).then(|| {
+            let hashes = self.hashes.iter().map(String::as_str);
+            refs.iter().map(String::as_str).zip(hashes).collect()
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -44,6 +59,7 @@ enum Action {
     Remember(Finding),
     List,
     Recall,
+    SameEvidence,
     Inspect,
     Replace(i64, Edit),
     Withdraw(i64),
@@ -79,6 +95,7 @@ fn parse(request: Value) -> Option<(Option<String>, Action)> {
         _ if id.is_none() => return None,
         ["inspect"] if body.is_null() => Action::Inspect,
         ["recall"] if body.is_null() => Action::Recall,
+        ["recall", "--same-evidence"] if body.is_null() => Action::SameEvidence,
         ["withdraw", v] if body.is_null() => Action::Withdraw(version(v)?),
         ["replace", v] => {
             let edit: Edit = serde_json::from_value(body).ok()?;
@@ -251,7 +268,9 @@ fn answer(
         // Keep to what the clock said, even if it has moved back since.
         let reply = match retire(db, &expired) {
             Err(e) => Err(Stop::Db(e)),
-            Ok(()) if expired.is_empty() || matches!(action, Action::List) => {
+            Ok(())
+                if expired.is_empty() || matches!(action, Action::List | Action::SameEvidence) =>
+            {
                 expired.clear();
                 attempt(db)
             }
@@ -313,13 +332,12 @@ fn checked_hashes(
     id: &str,
     checksum: &str,
 ) -> rusqlite::Result<Option<Vec<String>>> {
-    let Some(record) = record(db, id, checksum)? else {
-        return Ok(None);
-    };
-    Ok(
-        evidence::revisions(&project.root, &record.note.evidence_refs)
-            .filter(|hashes| hashes == &record.hashes),
-    )
+    Ok(record(db, id, checksum)?.and_then(|record| current_hashes(project, &record)))
+}
+
+fn current_hashes(project: &Project, record: &Record) -> Option<Vec<String>> {
+    evidence::revisions(&project.root, &record.note.evidence_refs)
+        .filter(|hashes| hashes == &record.hashes)
 }
 
 fn decide(
@@ -331,6 +349,9 @@ fn decide(
 ) -> Result<Value, Stop> {
     if matches!(action, Action::List) {
         return list(db, project, actor, id);
+    }
+    if matches!(action, Action::SameEvidence) {
+        return same_evidence(db, project, actor, id);
     }
     // All statements are finished before touching a citation. Owners can
     // withdraw without reading any citation or even loading the payload.
@@ -462,9 +483,7 @@ fn apply(
         return Ok(withheld());
     }
     match action {
-        Action::Inspect | Action::Recall => Ok(json!({
-            "id":id,"version":version,"status":"saved","text":note.text,"reason":note.reason
-        })),
+        Action::Inspect | Action::Recall => Ok(finding(id, version, note)),
         Action::Remember(input) if version == 1 && note == input => Ok(saved(id, version)),
         Action::Replace(v, edit) if *v == version => {
             note.text.clone_from(&edit.text);
@@ -509,6 +528,21 @@ fn candidates(
     .collect()
 }
 
+/// The next batch of IDs in order, after retiring the already expired ones.
+fn scan(
+    db: &Connection,
+    actor: &str,
+    after: &str,
+    upper: &(String, i64),
+) -> Result<Vec<String>, Stop> {
+    let batch = candidates(db, actor, after, upper)?;
+    let start = now().timestamp();
+    let expired = batch.iter().filter(|(_, expires)| *expires <= start);
+    let expired: Vec<_> = expired.cloned().collect();
+    retire(db, &expired).map_err(|e| Stop::retiring(e, expired))?;
+    Ok(batch.into_iter().map(|(id, _)| id).collect())
+}
+
 fn list(db: &Connection, project: &Project, actor: &str, after: &str) -> Result<Value, Stop> {
     match (
         db.table_exists(Some("guard"), "heads")?,
@@ -524,13 +558,9 @@ fn list(db: &Connection, project: &Project, actor: &str, after: &str) -> Result<
     loop {
         // Drop the SQLite read before touching any file. Only a live receipt
         // can consume a page slot or supply the caller's next cursor.
-        let batch = candidates(db, actor, &cursor, &upper)?;
+        let batch = scan(db, actor, &cursor, &upper)?;
         let exhausted = batch.is_empty();
-        let start = now().timestamp();
-        let expired = batch.iter().filter(|(_, expires)| *expires <= start);
-        let expired: Vec<_> = expired.cloned().collect();
-        retire(db, &expired).map_err(|e| Stop::retiring(e, expired))?;
-        for (id, _) in batch {
+        for id in batch {
             cursor = id;
             if valid_id(&cursor) && qualify(db, project, actor, &cursor)?.is_some() {
                 ids.push(cursor.clone());
@@ -560,12 +590,124 @@ fn list(db: &Connection, project: &Project, actor: &str, after: &str) -> Result<
     }
 }
 
+/// The caller's unexpired findings that cite the same paths and contents.
+struct Group {
+    paths: Vec<String>,
+    hashes: Vec<String>,
+    /// The requested finding comes first, then the others in ID order.
+    rows: Vec<(String, Head)>,
+    /// The last row does not fit in the reply.
+    truncated: bool,
+}
+
+fn same_evidence(db: &Connection, project: &Project, actor: &str, id: &str) -> Result<Value, Stop> {
+    let Some(group) = group(db, actor, id)? else {
+        return Ok(withheld());
+    };
+    // The scan may have been slow. Check the worktree and files only now.
+    match current_project(project) {
+        Some(current) => finish_group(db, &current, actor, group),
+        None => Ok(withheld()),
+    }
+}
+
+/// Compare recorded evidence only, without opening any cited file.
+fn group(db: &Connection, actor: &str, id: &str) -> Result<Option<Group>, Stop> {
+    if !db.table_exists(Some("guard"), "heads")? || !db.table_exists(Some("main"), "findings")? {
+        return Ok(None);
+    }
+    let upper = bounds(db)?;
+    let Some((observed, requested)) = live(db, actor, id)? else {
+        return Ok(None);
+    };
+    let Some(evidence) = requested.evidence() else {
+        return Ok(None);
+    };
+    let (paths, hashes): (Vec<_>, Vec<_>) = evidence
+        .iter()
+        .map(|(path, hash)| ((*path).to_owned(), (*hash).to_owned()))
+        .unzip();
+    let first = vec![finding(id, observed.1, &requested.note)];
+    let mut size = json_len(&together(&paths, &first, false), Json::Compact) + 1;
+    let mut group = Group {
+        paths,
+        hashes,
+        rows: vec![(id.to_owned(), observed)],
+        truncated: false,
+    };
+    let mut cursor = String::new();
+    loop {
+        let batch = scan(db, actor, &cursor, &upper)?;
+        if batch.is_empty() {
+            return Ok(Some(group));
+        }
+        for next in batch {
+            cursor = next;
+            if cursor == id || !valid_id(&cursor) {
+                continue;
+            }
+            let Some((head, record)) = live(db, actor, &cursor)? else {
+                continue;
+            };
+            if record.evidence().as_ref() != Some(&evidence) {
+                continue;
+            }
+            size += json_len(&finding(&cursor, head.1, &record.note), Json::Compact) + 1;
+            group.rows.push((cursor.clone(), head));
+            // Keep this row. Only a finding that passes the final check may
+            // reveal that the reply is incomplete.
+            if size > MAX_GROUP {
+                group.truncated = true;
+                return Ok(Some(group));
+            }
+        }
+    }
+}
+
+/// One check of the shared files covers every finding in the group.
+fn finish_group(
+    db: &Connection,
+    project: &Project,
+    actor: &str,
+    group: Group,
+) -> Result<Value, Stop> {
+    if evidence::revisions(&project.root, &group.paths).as_ref() != Some(&group.hashes) {
+        return Ok(withheld());
+    }
+    let count = group.rows.len();
+    let mut rows = fence(db, actor, group.rows)?;
+    // An edit, withdrawal or expiry raced the proof. Group them again.
+    if rows.len() != count {
+        return Err(Stop::Changed);
+    }
+    if group.truncated {
+        rows.pop();
+    }
+    let findings: Vec<_> = rows
+        .iter()
+        .map(|(id, head, note)| finding(id, head.1, note))
+        .collect();
+    Ok(together(&group.paths, &findings, group.truncated))
+}
+
+fn together(paths: &[String], findings: &[Value], truncated: bool) -> Value {
+    json!({"evidence_refs":paths,"truncated":truncated,"findings":findings})
+}
+
 fn qualify(
     db: &Connection,
     project: &Project,
     actor: &str,
     id: &str,
 ) -> Result<Option<Head>, Stop> {
+    Ok(live(db, actor, id)?
+        .filter(|(_, record)| current_hashes(project, record).is_some())
+        .map(|(observed, _)| observed))
+}
+
+/// The caller's own intact finding before its deadline. Cited files are not
+/// checked here.
+fn live(db: &Connection, actor: &str, id: &str) -> Result<Option<(Head, Record)>, Stop> {
     let Some(observed) = head(db, id)? else {
         return Ok(None);
     };
@@ -580,7 +722,7 @@ fn qualify(
         retire(db, &expired).map_err(|e| Stop::retiring(e, expired))?;
         return Ok(None);
     }
-    Ok(checked_hashes(db, project, id, checksum)?.map(|_| observed))
+    Ok(record(db, id, checksum)?.map(|record| (observed, record)))
 }
 
 /// Persist observed expiries in one write, outside any page or file check.
@@ -601,8 +743,18 @@ fn retire(db: &Connection, rows: &[(String, i64)]) -> rusqlite::Result<()> {
 fn finish_page(
     db: &Connection,
     actor: &str,
-    mut rows: Vec<(String, Head)>,
+    rows: Vec<(String, Head)>,
 ) -> Result<Vec<Value>, Stop> {
+    let rows = fence(db, actor, rows)?;
+    Ok(rows.iter().map(|(id, head, _)| saved(id, head.1)).collect())
+}
+
+/// Read the rows that are still current and unexpired in one transaction.
+fn fence(
+    db: &Connection,
+    actor: &str,
+    mut rows: Vec<(String, Head)>,
+) -> Result<Vec<(String, Head, Finding)>, Stop> {
     loop {
         let tx = db.unchecked_transaction()?;
         let mut current = Vec::new();
@@ -610,23 +762,32 @@ fn finish_page(
             if let (owner, _, _, Some(checksum)) = &observed
                 && owner == actor
                 && head(&tx, &id)?.as_ref() == Some(&observed)
-                && record(&tx, &id, checksum)?.is_some()
+                && let Some(record) = record(&tx, &id, checksum)?
             {
-                current.push((id, observed));
+                current.push((id, observed, record.note));
             }
         }
         drop(tx);
         let end = now().timestamp();
         let (live, expired): (Vec<_>, Vec<_>) =
-            current.into_iter().partition(|(_, head)| head.2 > end);
+            current.into_iter().partition(|(_, head, _)| head.2 > end);
         if expired.is_empty() {
-            return Ok(live.iter().map(|(id, head)| saved(id, head.1)).collect());
+            return Ok(live);
         }
-        let expired: Vec<_> = expired.into_iter().map(|(id, head)| (id, head.2)).collect();
+        let expired: Vec<_> = expired
+            .into_iter()
+            .map(|(id, head, _)| (id, head.2))
+            .collect();
         retire(db, &expired).map_err(|e| Stop::retiring(e, expired))?;
         // Retiring took time. Fence the remaining receipts once more.
-        rows = live;
+        rows = live.into_iter().map(|(id, head, _)| (id, head)).collect();
     }
+}
+
+fn finding(id: &str, version: i64, note: &Finding) -> Value {
+    json!({
+        "id":id,"version":version,"status":"saved","text":note.text,"reason":note.reason
+    })
 }
 
 fn saved(id: &str, version: i64) -> Value {
@@ -784,6 +945,69 @@ fn private_scope_and_expiry_survive_reopening() {
         let batch = candidates(&db, &owner, "", &upper).unwrap();
         assert_eq!(batch.iter().any(|(id, _)| *id == late), found);
     }
+
+    // Everything in a group passes the final check, or the reply starts over.
+    fs::write(root.join("shared"), "text").unwrap();
+    let cite = Action::Remember(Finding {
+        text: "private".into(),
+        reason: "test".into(),
+        evidence_refs: vec!["shared".into()],
+    });
+    let [first, foreign, second] = [(); 3].map(|()| crate::random_hex_16().unwrap());
+    decide(&mut db, &project, &owner, &first, &cite).unwrap();
+    decide(&mut db, &project, &other, &foreign, &cite).unwrap();
+    clock.advance(chrono::Duration::seconds(5));
+    decide(&mut db, &project, &owner, &second, &cite).unwrap();
+    let show = |db: &Connection, id: &str, race: &dyn Fn()| -> Result<Value, Stop> {
+        let Some(found) = group(db, &owner, id)? else {
+            return Ok(withheld());
+        };
+        race();
+        finish_group(db, &project, &owner, found)
+    };
+    let shown = |rows: &[(&String, i64, &str)]| {
+        let note = |(id, version, text): &(&String, i64, &str)| {
+            let note = Finding {
+                text: (*text).into(),
+                reason: "test".into(),
+                evidence_refs: Vec::new(),
+            };
+            finding(id, *version, &note)
+        };
+        let findings: Vec<_> = rows.iter().map(note).collect();
+        json!({"evidence_refs":["shared"],"truncated":false,"findings":findings})
+    };
+    let both = shown(&[(&second, 1, "private"), (&first, 1, "private")]);
+    assert_eq!(show(&db, &second, &|| ()).unwrap(), both);
+    assert_eq!(show(&db, &foreign, &|| ()).unwrap(), withheld());
+    let change = || fs::write(root.join("shared"), "changed").unwrap();
+    assert_eq!(show(&db, &second, &change).unwrap(), withheld());
+    fs::write(root.join("shared"), "text").unwrap();
+    let correct = || {
+        let edit = Edit {
+            text: "corrected".into(),
+            reason: "test".into(),
+        };
+        let mut db = open(&path, &guard).unwrap();
+        decide(&mut db, &project, &owner, &first, &Action::Replace(1, edit)).unwrap();
+    };
+    assert!(matches!(show(&db, &second, &correct), Err(Stop::Changed)));
+    let both = shown(&[(&second, 1, "private"), (&first, 2, "corrected")]);
+    assert_eq!(show(&db, &second, &|| ()).unwrap(), both);
+    // The older finding expires after the scan and stays retired.
+    let lapse = || clock.advance(chrono::Duration::seconds(LIFETIME - 5));
+    assert!(matches!(show(&db, &second, &lapse), Err(Stop::Changed)));
+    clock.advance(chrono::Duration::seconds(-10));
+    let alone = shown(&[(&second, 1, "private")]);
+    assert_eq!(show(&db, &second, &|| ()).unwrap(), alone);
+    assert_eq!(show(&db, &first, &|| ()).unwrap(), withheld());
+    // An expiry that a busy database left behind does not withhold the rest.
+    let mut stop = Some(Stop::Expired(vec![(first.clone(), 0)]));
+    let reply = answer(&mut db, &Action::SameEvidence, |db| match stop.take() {
+        Some(stop) => Err(stop),
+        None => show(db, &second, &|| ()),
+    });
+    assert_eq!(reply.unwrap(), alone);
 
     // The deadline passes at a different reading of the clock each time, or
     // only the first reading sees it pass. The ID must stay retired.
