@@ -108,10 +108,15 @@ def test_reader(rows):
         assert rows[f"fyrr/a.rs/{capability}"]["status"] == "passed"
         for arm in ("native", "Loom"):
             assert rows[f"{arm}/a.rs/{capability}"]["status"] == "untested"
-    for path in ("a.ts", "a.tsx", "a.js", "a.jsx"):
+    for path in ("a.py", "a.ts", "a.tsx", "a.js", "a.jsx"):
         assert rows[f"fyrr/{path}/import"]["status"] == "passed", path
         for arm in ("native", "Loom"):
             assert rows[f"{arm}/{path}/import"]["status"] == "untested"
+    imports = rows["fyrr/a.py/import"]["metrics"]
+    assert imports["precision"] == imports["recall"] == [9, 9]
+    assert imports["incorrect_exact_edges"] == 0
+    for path in ("a.pyw", "a.pyi", "py-script", "a.ipynb"):
+        assert rows[f"fyrr/{path}/import"]["status"] == "untested"
     for path in ("a.ts", "a.mts", "a.cts", "a.tsx", "a.js", "a.jsx"):
         for arm in ("native", "Loom", "fyrr"):
             status = "passed" if (arm, path) == ("fyrr", "a.ts") else "untested"
@@ -678,6 +683,53 @@ def test_release_controls(rows, monkeypatch, tmp_path):
                 assert matrix.release(clean | {key: changed[key]}) == "blocked"
             else:
                 assert changed[key] == rows[key]
+
+    def damage_python(view, indexes, heads, allowed, **kwargs):
+        project = matrix.PROJECT
+        if project not in heads or heads[project].revision != "py":
+            return view_init(view, indexes, heads, allowed, **kwargs)
+        if fault == "hidden":
+            return view_init(view, indexes, heads, lambda _, name: name != path, **kwargs)
+        view_init(view, indexes, heads, allowed, **kwargs)
+        use = project, path, span
+        target = project, "service.py", (4, 9)
+        if fault == "invent":
+            view.edges.append(matrix.graph.Edge(None, use, target, "reference"))
+        elif fault == "occurrence":
+            _, occurrences = indexes[project].documents[path]
+            occurrences.remove(next(o for o in occurrences if o.span == span))
+        elif fault == "coverage":
+            del view.coverage[project, path]
+        elif fault == "identity":
+            view.definitions[target] = replace(view.definitions[target], symbol="wrong")
+        else:
+            edge = next(e for e in view.edges if e.use == use)
+            view.edges.remove(edge)
+            if fault == "call":
+                view.edges.append(replace(edge, kind="confirmed_call", target=target))
+            if fault == "retarget":
+                view.edges.append(replace(edge, target=target))
+
+    monkeypatch.setattr(matrix.graph.View, "__init__", damage_python)
+    for path, span, fault in (
+        ("api/m.py", (41, 46), "invent"),
+        ("api/service.py", (183, 188), "invent"),
+        ("compat.py", (115, 120), "invent"),
+        ("rebound.py", (19, 36), "invent"),
+        ("rebound.py", (320, 325), "invent"),
+        ("rebound.py", (91, 106), "missing"),
+        ("rebound.py", (703, 711), "call"),
+        ("wildcard.py", (22, 27), "retarget"),
+        ("compat.py", (115, 120), "occurrence"),
+        ("service.py", None, "identity"),
+        ("api/x.py", None, "coverage"),
+        ("alternate.py", None, "hidden"),
+    ):
+        changed = rows | matrix.task_rows()
+        matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+        key = "fyrr/a.py/import"
+        assert changed[key]["status"] == "failed", (path, span, fault)
+        assert matrix.release(clean | {key: changed[key]}) == "blocked"
 
     denied = matrix.check(2223, "Access denied", [1], [1], available=False)
     assert denied["status"] == "unavailable"

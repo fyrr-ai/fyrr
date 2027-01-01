@@ -631,6 +631,124 @@ def go_implementation(view):
     )
 
 
+def python_imports(view, index):
+    prefix = "scip-python python service 1 "
+    retry = "service.py", (4, 9), "service/retry()."
+    # Module and named clause spans in py.scip. Even the five unproven
+    # clauses have a compiler occurrence claiming service.retry.
+    clauses = (
+        ("api/m.py", (5, 6), (14, 19), ("api/__init__.py", (4, 9), "api/local().")),
+        ("api/m.py", (25, 33), (41, 46), None),
+        ("api/m.py", (52, 54), (62, 68), ("api/x.py", (4, 10), "`api.x`/direct().")),
+        ("api/service.py", (82, 89), (97, 102), retry),
+        ("api/service.py", (166, 175), (183, 188), None),
+        ("compat.py", (14, 21), (29, 34), retry),
+        ("compat.py", (98, 107), (115, 120), None),
+        ("rebound.py", (5, 11), (19, 36), None),
+        ("rebound.py", (76, 83), (91, 106), retry),
+        ("rebound.py", (146, 153), (161, 177), retry),
+        ("rebound.py", (183, 191), (199, 203), ("wildcard.py", (138, 142), "wildcard/send().")),
+        ("rebound.py", (253, 260), (268, 273), retry),
+        ("rebound.py", (303, 312), (320, 325), None),
+        ("wildcard.py", (5, 14), (22, 27), ("alternate.py", (4, 9), "alternate/retry().")),
+    )
+    coverage = {
+        "api/m.py": (2, 3),
+        "rebound.py": (2, 10),
+        "service.py": (1, 3),
+        "wildcard.py": (0, 1),
+    }
+    complete = len(index.documents) == 9 and index.producer == ("scip-python", "0.6.8")
+    uses: dict[tuple, str] = {}
+    for path, (language, occurrences) in index.documents.items():
+        record = view.coverage.get((PROJECT, path))
+        if (
+            not record
+            or record.revision != index.stamp.revision
+            or not record.source_matches
+            or record.compiler != "matched"
+            or record.producer != index.producer
+            or record.language != language
+            or language != "python"
+            or record.syntax_coverage is None
+            or record.semantic_coverage != coverage.get(path, (0, 0))
+        ):
+            complete = False
+            continue
+        uses.update(((PROJECT, path, o.span), o.symbol) for o in occurrences if not o.definition)
+    expected = []
+    for path, module, span, target in clauses:
+        use = PROJECT, path, span
+        name = prefix + (target or retry)[2]
+        if uses.pop(use, None) != name or (PROJECT, path, module) not in uses:
+            complete = False
+        if target:
+            expected.append((graph.Edge(None, use, (PROJECT, *target[:2]), "reference"), name))
+
+    uncertain = {
+        "api/m.py": ((75, 77), [(92, 97)]),
+        "rebound.py": (
+            None,
+            [
+                (642, 646),
+                (650, 659),
+                (663, 668),
+                (672, 679),
+                (683, 688),
+                (703, 711),
+                (715, 719),
+                (816, 824),
+            ],
+        ),
+        "service.py": ((112, 117), [(148, 151), (184, 185)]),
+        "wildcard.py": ((138, 142), [(157, 162)]),
+    }
+    pending = [
+        graph.Edge(
+            (PROJECT, path, owner) if owner else None,
+            (PROJECT, path, span),
+            None,
+            "possible_invocation",
+        )
+        for path, (owner, spans) in uncertain.items()
+        for span in spans
+    ]
+    for invocation in pending:
+        if uses.pop(invocation.use, None) is None:
+            complete = False
+    observed = []
+    for edge in view.edges:
+        if edge.kind == "possible_invocation" and edge.target is None:
+            continue
+        definition = view.definitions.get(edge.target)
+        symbol = None
+        if definition and definition.definition and definition.span == edge.target[2]:
+            symbol = definition.symbol
+        # Ignore only other compiler-backed uses, once per site. A call
+        # token must never pass as an additional import or value reference.
+        _, path, span = edge.use
+        tree = index.syntax.get(path)
+        if tree and symbol and uses.get(edge.use) == symbol:
+            kind = "confirmed_call" if span in tree.calls else "reference"
+            if edge.kind == kind:
+                del uses[edge.use]
+                continue
+        observed.append((edge, symbol))
+    dispatch = Counter(e for e in view.edges if e.kind == "possible_invocation") == Counter(pending)
+    row = check(
+        2238, "Miss a named import or bind a fallback or conditional re-export", expected, observed
+    )
+    row["metrics"].update(
+        clauses=len(clauses),
+        complete=complete,
+        uncertain_dispatch=dispatch,
+        incorrect_exact_edges=len(observed) - row["metrics"]["precision"][0],
+    )
+    if not complete or not dispatch:
+        row["status"] = "failed"
+    return row
+
+
 WEB_CALLERS = {
     "a.ts": ((218, 223), (312, 317)),
     "a.tsx": ((49, 53),),
@@ -983,6 +1101,7 @@ def references(rows, files, read):
     rust_dispatch(rows, read, parse)
     rust, index, manifest, initial = build("a", (".rs",))
     python, api, _, _ = build("py", (".py",))
+    rows["fyrr/a.py/import"] = python_imports(python, api)
     web, client, _, sources = build("ts", (".ts", ".tsx", ".js", ".jsx"))
     web_references(rows, web, client, sources, read, parse)
     schema = read({"openapi.json": (matrix / "openapi.json").read_bytes()})

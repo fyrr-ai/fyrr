@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 745 | 0 | 2,346 | 357 | 2 |
-| With held-out files | 754 | 0 | 2,337 | 357 | 2 |
+| Offline | 746 | 0 | 2,345 | 357 | 2 |
+| With held-out files | 755 | 0 | 2,336 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -199,7 +199,19 @@ three windows have no structural labels. Null means unmeasured.
   | `a.js` | `worker.js` | 1/2 | 1 | 2/2 | 2/2 |
   | `a.jsx` | `panel.jsx` | 1/2 | 1 | 2/2 | 2/2 |
 
-- The `import` rows check two [scip-typescript 0.6.2 builds](../code_scip/README.md)
+- The `a.py` `import` row checks 14 named `from` imports against
+  [py.scip](../code_scip/fixtures/matrix/py.scip) from scip-python 0.6.8.
+  It reuses the nine files already fetched for Python (2,004 bytes).
+  All nine need matching compiler coverage. Each clause needs both its
+  module and name occurrences, including the alias in the name span.
+  Nine references match the exact UTF-8 byte ranges, target files and
+  full symbols (9/9 precision and recall). SCIP reports `service.retry`
+  for three fallback imports from `alternate` and two imports through
+  conditional re-exports in `compat.py` and `api/service.py`. None of
+  those five may produce a reference. All 12 uncertain calls must stay
+  uncertain. This checks only these named imports. It gives no credit
+  for plain `import`, star imports or general Python import resolution.
+- The web `import` rows check two [scip-typescript 0.6.2 builds](../code_scip/README.md)
   of the same eight files. In each build, check both names in the
   [re-export](../code_scip/fixtures/matrix/public.ts), the local import,
   caller, UTF-8 byte ranges, edge kind and full target symbol. TypeScript
