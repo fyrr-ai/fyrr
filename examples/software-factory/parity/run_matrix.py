@@ -1173,6 +1173,10 @@ def contract_checks(rows, web, api, schema):
     )
 
 
+class UnverifiedSource(Exception):
+    """The publication did not return one complete record matching the pinned file."""
+
+
 def references(rows, files, read):
     parse = import_module("code_scip.syntax").parse
     matrix = SCIP / "matrix"
@@ -1254,7 +1258,10 @@ def references(rows, files, read):
     path, gold = CALLS["a.rs"]
     changed, second, _, edited = build("b", (".rs",))
     walks(rows, rust, changed, python, web, views["a.go"])
-    rows["fyrr/a.ts/read"] = ts_reads(read, parse)
+    try:
+        rows["fyrr/a.ts/read"] = ts_reads(read, parse)
+    except UnverifiedSource:
+        rows["fyrr/a.ts/read"].update(status="failed", metrics=dict(source_verified=False))
 
     def syntax_only(view, revision, sources):
         file = PROJECT, extra_path
@@ -1469,7 +1476,11 @@ def revisions(rows, files, docs, queries, work, writer, ann, ben):
             return None
         documents = page["documents"]
         if not complete(page) or any(
-            d["source_id"] != "_api" or d["root_id"] != "file:" + path or not d["records"]
+            d["source_id"] != "_api"
+            or d["root_id"] != "file:" + path
+            or d.get("document_changed")
+            or not d.get("records")
+            or any(not isinstance(r.get("text"), str) for r in d["records"])
             for d in documents
         ):
             return False  # Neither a refusal (None) nor a confirmed absence ([]).
@@ -1600,9 +1611,18 @@ def revisions(rows, files, docs, queries, work, writer, ann, ben):
 
     def verified(source):
         version = publish(writer, fork, fork.status()[0].event + 1, source)
-        return {p: read(fork, ben, version, p)[0] for p in source}
+        fetched = {}
+        for path, expected in source.items():
+            records = read(fork, ben, version, path)
+            if records != [expected]:
+                raise UnverifiedSource
+            (fetched[path],) = records
+        return fetched
 
-    references(rows, files, verified)
+    try:
+        references(rows, files, verified)
+    except UnverifiedSource:
+        task(rows, "scip_ingest", source_verified=False)
 
 
 def pin(client, root):
