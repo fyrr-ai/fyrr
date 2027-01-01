@@ -1,10 +1,11 @@
 //! Reauthorize every page. A CLI page can end well before the reader's page.
-use super::{Error, MAX_REPLY, link, post};
+use super::{Error, MAX_REPLY, MAX_SOURCE, link, post};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use fyrr_core::http_api::{Consistency, FetchRequest};
 use fyrr_core::limits::{Json, digest_json, json_len, mcp::FETCH_MAX_DOCUMENTS};
 use fyrr_core::mcp::{
     FetchDocument, FetchInput, FetchOutput, FetchWindow, FetchedDocument, FetchedRecord,
+    MCP_CONTRACT_VERSION,
 };
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, crypto};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,8 @@ pub(super) enum Input {
 pub(super) struct DefinitionInput {
     file_uri: String,
     definition: String,
+    #[serde(default)]
+    read_all: bool,
 }
 
 fn document(namespace: &str, token: &str) -> Option<FetchDocument> {
@@ -147,10 +150,14 @@ fn start(
         Input::Definition(DefinitionInput {
             file_uri,
             definition,
+            read_all,
         }) => {
+            if !read_all {
+                page.remaining = 1;
+            }
             lookup = Some(
                 prepare
-                    .and_then(|f| f(&file_uri, definition))
+                    .and_then(|f| f(&file_uri, definition, page.remaining))
                     .ok_or(Error::Invalid)?,
             );
             page.fetch.uri = Some(file_uri);
@@ -176,6 +183,65 @@ fn start(
         }
     }
     Ok((page, lookup))
+}
+
+/// Join the file's remaining pages. The reader authorizes each one again.
+/// A page that does not continue the file leaves `next_cursor` set, and the
+/// lookup then withholds the result.
+async fn finish(
+    mut file: FetchOutput,
+    requests: u8,
+    mut request: FetchRequest,
+    url: &url::Url,
+    key: &str,
+) -> Result<FetchOutput, Error> {
+    for _ in 1..requests {
+        let ([doc], Some(cursor)) = (file.documents.as_mut_slice(), &file.next_cursor) else {
+            break;
+        };
+        let meta = &file.metadata;
+        let size: usize = doc.records.iter().map(|r| r.text.len()).sum();
+        if meta.schema_version != MCP_CONTRACT_VERSION
+            || meta.stale_version
+            || !meta.degraded.is_empty()
+            || file.document_changed
+            || size >= MAX_SOURCE
+        {
+            break;
+        }
+        request.fetch.uri = None;
+        request.fetch.cursor = Some(cursor.clone());
+        if request.fetch.validate().is_err() {
+            break;
+        }
+        let mut page: FetchOutput = post(url.clone(), key, &request).await?;
+        if page.metadata.publication_id != meta.publication_id {
+            return Err(Error::Stale);
+        }
+        if let [next] = page.documents.as_mut_slice() {
+            let mut records = std::mem::take(&mut doc.records);
+            let mut rows = std::mem::take(&mut next.records).into_iter();
+            let (Some(last), Some(row)) = (records.last_mut(), rows.next()) else {
+                break;
+            };
+            // Only a record that the byte limit cut can go on in the next page.
+            let continues = if meta.omitted_bytes > 0 {
+                last.text.push_str(&row.text);
+                (&last.record_id, &last.revision) == (&row.record_id, &row.revision)
+            } else {
+                let new = records.iter().all(|r| r.record_id != row.record_id);
+                records.push(row);
+                new
+            };
+            if !continues || doc != next {
+                break;
+            }
+            records.extend(rows);
+            next.records = records;
+        }
+        file = page;
+    }
+    Ok(file)
 }
 
 pub(super) async fn run(
@@ -226,7 +292,7 @@ pub(super) async fn run(
     for request in &requests {
         request.fetch.validate().map_err(|_| Error::Invalid)?;
     }
-    let outputs: Vec<FetchOutput> = match futures::future::try_join_all(
+    let mut outputs: Vec<FetchOutput> = match futures::future::try_join_all(
         requests
             .iter()
             .map(|request| post(url.clone(), key, request)),
@@ -237,7 +303,12 @@ pub(super) async fn run(
         other => other?,
     };
     if let Some(lookup) = lookup {
-        let reply = lookup(&outputs[0]);
+        let first = outputs.swap_remove(0);
+        let file = match finish(first, page.remaining, request, &url, key).await {
+            Err(Error::Stale) => return Ok(stale()),
+            other => other?,
+        };
+        let reply = lookup(&file);
         // Never clip an ambiguous candidate set or a signature. Reserve the newline.
         if json_len(&reply, Json::Compact) >= MAX_REPLY {
             let status = if reply["items"][0]["status"] == "ambiguous" {

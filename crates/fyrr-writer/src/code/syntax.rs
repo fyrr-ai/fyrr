@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 use tree_sitter::{Language, Node, ParseOptions, Parser};
 
-const PARSE_BYTES: usize = 256 * 1024;
+const PARSE_BYTES: usize = fyrr_reader::cli::context::MAX_SOURCE;
 
 /// Why a file has no complete list of declarations. Never a writer error code.
 pub(super) enum Reason {

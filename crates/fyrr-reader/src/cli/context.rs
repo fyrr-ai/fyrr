@@ -12,6 +12,8 @@ use std::io::Write;
 use std::process::ExitCode;
 
 const MAX_REPLY: usize = 8192;
+/// The full client parses no longer file, so a lookup stops reading there.
+pub const MAX_SOURCE: usize = 256 * 1024;
 // Room for two 4096-byte queries even with every ASCII byte escaped as \uXXXX.
 const MAX_INPUT: u64 = 64 * 1024;
 
@@ -32,7 +34,8 @@ enum Command {
     #[cfg_attr(
         feature = "writer-support",
         command(
-            after_help = "For a GitHub file_uri, add definition to find an exact simple or qualified name in the indexed file."
+            after_help = "For a GitHub file_uri, add definition to find an exact simple or qualified name in the indexed file. \
+                          A long file also needs \"read_all\":true, which can send up to 64 requests."
         )
     )]
     Read,
@@ -65,7 +68,7 @@ fn request(expand: bool) -> Option<QueryRequest> {
 
 /// Only the full client can prepare a syntax lookup for a single file.
 pub type Lookup = Box<dyn FnOnce(&fyrr_core::mcp::FetchOutput) -> serde_json::Value>;
-type Definition = fn(&str, String) -> Option<Lookup>;
+type Definition = fn(&str, String, u8) -> Option<Lookup>;
 
 pub fn run(args: &ContextArgs) -> ExitCode {
     dispatch(args, None)

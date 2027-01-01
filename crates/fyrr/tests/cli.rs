@@ -479,6 +479,7 @@ async fn context_definition_uses_one_complete_file() {
     let (send, requests) = std::sync::mpsc::channel();
     let (respond, replies) = std::sync::mpsc::channel::<Value>();
     let replies = std::sync::Arc::new(std::sync::Mutex::new(replies));
+    let unread = replies.clone();
     let app = axum::Router::new().route(
         "/v1/namespaces/notes/fetch",
         axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
@@ -504,13 +505,20 @@ async fn context_definition_uses_one_complete_file() {
         json!({"file_uri":uri,"definition":".5"}),
         json!({"file_uri":uri,"definition":"A..5"}),
         json!({"file_uri":uri,"definition":"Cup."}),
+        json!({"file_uri":uri,"definition":"Cup","read_all":"yes"}),
+        json!({"file_uri":uri,"read_all":true}),
+        json!({"uri":uri,"read_all":true}),
+        json!({"cursor":"x","read_all":true}),
         json!({"file_uri":"https://github.com/team/project/blob/main/x.rs","definition":"Cup"}),
     ] {
         assert_eq!(ask(bad).status.code(), Some(2));
     }
     let lookup = |name| json!({"file_uri":uri,"definition":name});
+    let whole = |name| json!({"file_uri":uri,"definition":name,"read_all":true});
     if !cfg!(feature = "writer") {
-        assert_eq!(ask(lookup("Cup")).status.code(), Some(2));
+        for input in [lookup("Cup"), whole("Cup")] {
+            assert_eq!(ask(input).status.code(), Some(2));
+        }
         assert!(requests.try_recv().is_err());
         return;
     }
@@ -682,6 +690,141 @@ async fn context_definition_uses_one_complete_file() {
     }
     response["documents"] = json!([]);
     assert_eq!(find("Cup", &response), json!({"status":"unavailable"}));
+
+    // Only read_all follows the reader's cursor, and it answers only from the whole file.
+    let parts: Vec<_> = (0..33)
+        .map(|n| {
+            let text = match n {
+                0 => "fn twin() { /* ž */ }\n".into(),
+                1..=17 => format!("//{}x\n", "č".repeat(2046)),
+                18..=31 => format!("fn f{n}() {{}}\n"),
+                _ => "fn poslední() {}\nfn twin() {}\n".into(),
+            };
+            (n + 1, text)
+        })
+        .collect();
+    let full = file(
+        &uri,
+        "č.rs",
+        "rust",
+        "aee3cdd92cc1a1aae6dd5d846c5ff49dda050cbe",
+        &parts,
+    );
+    let rows = full["documents"][0]["records"].as_array().unwrap();
+    let page = |records: &[Value], omitted: usize, cursor: Option<&str>| {
+        let mut reply = full.clone();
+        reply["documents"][0]["records"] = json!(records);
+        reply["metadata"]["omitted_bytes"] = json!(omitted);
+        reply["next_cursor"] = json!(cursor);
+        reply
+    };
+    // The first page ends inside record 16, the second after record 31.
+    let (head, tail) = parts[16].1.split_at(2000);
+    let (mut first, mut second) = (rows[..17].to_vec(), rows[16..32].to_vec());
+    first[16]["text"] = json!(head);
+    second[0]["text"] = json!(tail);
+    let pages = [
+        page(&first, tail.len(), Some("a")),
+        page(&second, 0, Some("b")),
+        page(&rows[32..], 0, None),
+    ];
+    let follow = |name, pages: &[Value]| {
+        for reply in pages {
+            respond.send(reply.clone()).unwrap();
+        }
+        let out = ask(whole(name));
+        assert!(
+            out.status.success() && out.stdout.len() <= 8192,
+            "{:?}",
+            text(&out)
+        );
+        unread.lock().unwrap().try_iter().for_each(drop);
+        let bodies: Vec<_> = requests.try_iter().collect();
+        for (n, body) in bodies.iter().enumerate() {
+            let mut expected = original.clone();
+            if n > 0 {
+                expected["uri"] = Value::Null;
+                expected["cursor"] = pages[n - 1]["next_cursor"].clone();
+            }
+            assert_eq!(*body, expected);
+        }
+        let mut reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (bodies.len(), reply["items"][0].take())
+    };
+    let span = |start: u32, end: u32, line: u32| json!({"start_byte":start,"end_byte":end,"start_line":line,"end_line":line});
+    let (count, item) = follow("poslední", &pages);
+    assert_eq!((count, &item["status"]), (3, &json!("ok")));
+    assert_eq!(item["source_span"], span(69823, 69840, 33));
+    let (_, item) = follow("twin", &pages);
+    assert_eq!(item["status"], "ambiguous");
+    assert_eq!(item["candidates"][0]["source_span"], span(0, 22, 1));
+    assert_eq!(item["candidates"][1]["source_span"], span(69841, 69853, 34));
+    let absent = json!({"status":"not_found_in_file"});
+    assert_eq!(follow("pos", &pages), (3, absent));
+    assert_eq!(follow("Cup.café", &[marked]), (1, hit));
+    for (n, field, value, count, status) in [
+        (0, "/next_cursor", Value::Null, 1, "incomplete"),
+        (0, "/metadata/omitted_bytes", json!(0), 2, "incomplete"),
+        (0, "/metadata/schema_version", json!("1.0"), 1, "incomplete"),
+        (0, "/metadata/degraded", json!(["lexical"]), 1, "incomplete"),
+        (0, "/metadata/stale_version", json!(true), 1, "stale_cursor"),
+        (0, "/document_changed", json!(true), 1, "stale_cursor"),
+        (1, "/metadata/publication_id", json!("q"), 2, "stale_cursor"),
+        (1, "/documents/0/source_id", json!("q"), 2, "incomplete"),
+        (
+            1,
+            "/documents/0/connector_map/repo",
+            json!(2),
+            2,
+            "incomplete",
+        ),
+        (1, "/documents/0/records", json!([]), 2, "incomplete"),
+        (
+            1,
+            "/documents/0/records/0/revision",
+            json!("r"),
+            2,
+            "incomplete",
+        ),
+        (
+            1,
+            "/documents/0/records/0/text",
+            json!("x"),
+            3,
+            "incomplete",
+        ),
+        (
+            1,
+            "/documents/0/records/1/text",
+            json!("x"),
+            3,
+            "incomplete",
+        ),
+        (1, "/next_cursor", Value::Null, 2, "incomplete"),
+        // Access withdrawn between two pages. The empty page is no end of file.
+        (2, "/documents", json!([]), 3, "unavailable"),
+        (
+            2,
+            "/documents/0/records",
+            json!(rows[31..]),
+            3,
+            "incomplete",
+        ),
+    ] {
+        let mut pages = pages.clone();
+        *pages[n].pointer_mut(field).unwrap() = value;
+        let refused = (count, json!({"status":status}));
+        assert_eq!(follow("poslední", &pages), refused, "{n} {field}");
+    }
+    // An endless or oversized file stops at 64 requests or the parser's 256 KiB.
+    let mut endless = vec![page(&rows[..1], 0, Some("more")); 65];
+    for (n, page) in endless.iter_mut().enumerate() {
+        page["documents"][0]["records"][0]["record_id"] = json!(n.to_string());
+    }
+    let incomplete = json!({"status":"incomplete"});
+    assert_eq!(follow("twin", &endless), (64, incomplete.clone()));
+    endless[0]["documents"][0]["records"][0]["text"] = json!("x".repeat(256 * 1024));
+    assert_eq!(follow("twin", &endless), (1, incomplete));
 }
 
 async fn check_cli_proxy(
