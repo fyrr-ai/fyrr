@@ -190,11 +190,25 @@ target. The graph withholds the link in `else` because the loop might
 run zero times. Type aliases and type parameter bounds can run after
 the class is complete, so source order alone cannot prove their targets.
 
+For this fallback the graph requires a completed, unconditional write
+in the module before the class read. A class inside a function can run
+on either side of a later write. In `build`, the first call sees the
+builtin `open` and the second sees the module function. The graph
+withholds the link at their shared read site.
+
 The graph checks even a single class binding. In `Single`, the annotation
-`len: object` leaves the builtin in place. In `Record`, Python stores
+`len: object` leaves the builtin in place. In `Wrapped`, `((a)): int`
+leaves the enclosing function's `a` visible. The assignment in `Assigned`
+makes `a` a class local instead. In `Record`, Python stores
 `Status` before evaluating its annotation. The graph withholds uncertain
 links inside assignment targets and annotations, and to names written
 by `:=` in a class statement that might skip the write.
+
+The same-file checks cover CPython 3.13 and 3.14 with scip-python 0.6.8.
+In `Reader.get`, both versions evaluate the default immediately. Python
+3.13 evaluates the annotations at definition time by default. Python 3.14
+can evaluate them after `Reader.Status` exists. The graph keeps the
+default's link and withholds the version-dependent annotation links.
 
 A generic class header mangles only its own private type parameters.
 In `Outer`, the base of `Plain` sees the private method. The base of

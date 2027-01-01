@@ -405,15 +405,22 @@ def _scopes(name, active):
         # classes and comprehensions cannot.
         if not (nested and _class_body(scope)):
             yield scope
-        if scope.type not in _GENERIC_DECLARATIONS:
+        if scope.type not in _GENERIC_DECLARATIONS and scope.type != "type":
             nested = True
 
 
-def _class_target(scope, binding, name, module, lazy):
-    # A missing class local skips enclosing functions. A lazy expression
-    # may instead see the completed class namespace.
-    earlier = None if lazy or not module else module.byte_range
-    statement = scope.child_with_descendant(binding)
+def _module_target(root, binding, name):
+    # A class inside a function can run on either side of a later module
+    # write. Require an unconditional write in a completed module statement.
+    if not binding:
+        return None
+    statement = root.child_with_descendant(binding)
+    if statement.end_byte > name.start_byte:
+        return None
+    return _statement_target(statement, binding, name, None)
+
+
+def _statement_target(statement, binding, name, earlier):
     if name.start_byte < statement.start_byte:
         return earlier
     if statement.type == "expression_statement":
@@ -447,22 +454,43 @@ def _class_target(scope, binding, name, module, lazy):
     return earlier if name.start_byte < statement.end_byte else binding.byte_range
 
 
+def _parenthesized_annotation(binding):
+    # (a): int leaves an enclosing name visible, unlike bare a: int.
+    target = binding
+    while target.parent.type == "tuple_pattern":
+        target = target.parent
+    return (
+        target != binding
+        and target.parent.type == "assignment"
+        and not target.parent.child_by_field_name("right")
+    )
+
+
 def _local_target(name, scopes, active):
+    root = active[0][0]
+    through_class = False
     lazy = False
     for scope in _scopes(name, active):
-        if scope.type in _GENERIC_DECLARATIONS:
-            if scope.type == "function_definition" and _in_default(name, scope):
+        if scope.type in ("type", "type_alias_statement"):
+            # Python 3.14 can evaluate annotations after the class body.
+            lazy = True
+        if scope.type == "function_definition" and _in_default(name, scope):
+            continue
+        class_body = _class_body(scope)
+        through_class = through_class or class_body
+        if scope not in scopes:
+            continue
+        binding = scopes[scope]
+        if binding and class_body:
+            if _parenthesized_annotation(binding):
                 continue
-            params = scope.child_by_field_name("type_parameters")
-            if scope.type == "type_alias_statement" or (
-                params and params.start_byte <= name.start_byte < params.end_byte
-            ):
-                lazy = True
-        if scope in scopes:
-            binding = scopes[scope]
-            if binding and _class_body(scope):
-                return _class_target(scope, binding, name, scopes.get(active[0][0]), lazy)
-            return binding and binding.byte_range
+            # A missing class local skips enclosing functions.
+            earlier = None if lazy else _module_target(root, scopes.get(root), name)
+            statement = scope.child_with_descendant(binding)
+            return _statement_target(statement, binding, name, earlier)
+        if through_class and scope == root:
+            return _module_target(root, binding, name)
+        return binding and binding.byte_range
     return None
 
 
@@ -477,7 +505,7 @@ def _value_uses(node, children, values, active, tree, in_class, local, prefixes)
         active.append((node, node.child_by_field_name("parameters")))
     elif (
         (kind == "block" and node.parent.type in ("function_definition", "class_definition"))
-        or kind == "type_alias_statement"
+        or kind in ("type", "type_alias_statement")
         or (kind in _GENERIC_DECLARATIONS and node.child_by_field_name("type_parameters"))
     ):
         active.append((node, None))

@@ -597,6 +597,44 @@ class Record:
 
 class Container:
     class Inner[T](tuple[__w]): pass
+
+max: object
+class Reader:
+    fallback = max
+    def max(): pass
+    if DEBUG: filter = 1
+    selected = filter
+    def get(x: Status = Status) -> Status: pass
+    other: Status
+    class Status: pass
+
+def build():
+    class Reader:
+        default = open
+        def start(opener=open): pass
+        def open(): pass
+    return Reader
+
+before_open = build()
+def open(): pass
+after_open = build()
+
+def chain():
+    class K:
+        d = {}
+        __w = d[_K__w] = 1
+
+def a(): pass
+def enclosing_class():
+    def a(): pass
+    class Wrapped:
+        before = a
+        ((a)): int
+        after = a
+    class Assigned:
+        before = a
+        (a): int = 1
+        after = a
 """
     }
     index = load(A, local, parse, artifact=manifest("local", local))
@@ -624,6 +662,16 @@ class Container:
         ((1915, 1920), site(graph, "local/DEBUG.")),
         ((1953, 1958), site(graph, "local/DEBUG.")),
         ((2038, 2041), site(graph, "local/__w().")),
+        ((2123, 2128), site(graph, "local/DEBUG.")),
+        # The default is eager. The annotations depend on the Python version.
+        ((2187, 2193), site(graph, "local/Status#")),
+        ((2380, 2386), site(graph, "local/build().Reader#")),
+        # The two builds see different open bindings at the same read sites.
+        ((2402, 2407), site(graph, "local/build().")),
+        ((2440, 2445), site(graph, "local/build().")),
+        ((2504, 2505), site(graph, "local/chain().K#d.")),
+        # Only Assigned binds a class local and skips the enclosing function.
+        ((2685, 2686), site(graph, "local/a().")),
     }
     # SCIP omits the bound. Like Alias, it can read the later class binding.
     assert index.syntax["local.py"]._local_values[1165, 1170] is None
