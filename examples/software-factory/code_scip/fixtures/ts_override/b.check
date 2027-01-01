@@ -1,0 +1,3 @@
+{"rev":"b","compiler":"6.0.3","diagnostics":0}
+{"label":"Derived","target":"Bravo","site":["caller.ts",89,95],"from":["caller.ts",73,80],"to":[["base.ts",141,146]],"method":[["base.ts",169,172]]}
+{"label":"Derived","target":"Bravo","from":[["caller.ts",122,125]],"to":[["base.ts",169,172]]}

@@ -104,6 +104,12 @@ with Node.js 24.21.0, `@sourcegraph/scip-typescript` 0.6.2 and TypeScript
 6.0.3. Set the metadata's project root to `file:///workspace` before
 comparing the [hashes](fixtures/ts_values/sha256.json).
 
+The separate [TypeScript override fixture](fixtures/ts_override) checks
+one explicit instance method against its direct base in two builds.
+The filtered declaration pair in `View.typescript_overrides` requires
+the checked class and method identities and every alias reference.
+It adds no invocation or traversal edge.
+
 The [publication replay](../code_publication/README.md) uses one grant for
 the whole tree. After the edit, the HTTP test publishes the
 [extracted sections](../code_symbols/README.md) of all eight files in a
