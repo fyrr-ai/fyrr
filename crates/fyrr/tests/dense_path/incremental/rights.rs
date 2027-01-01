@@ -119,6 +119,70 @@ async fn incremental_idle_permission_reread_publishes_nothing_on_storage() {
     assert_eq!(after.1.publication_id, before.1.publication_id);
 }
 
+/// New content with the same container grants read again stores the identity
+/// under its generation with other `inputs`. The first strong fetch of a running
+/// reader answers with that content, and with nothing once the grant is gone.
+#[tokio::test]
+#[ignore = "real CLI, HTTP reader and local storage; scripts/ci"]
+async fn incremental_first_strong_fetch_answers_after_new_content_on_storage() {
+    use super::api_key::{Key, writer};
+    let setup = setup_sized(Backend::selected(), 8);
+    let key = Key::new("group", "FYRR_TEST_GROUP_KEY", 77, "grp:group");
+    let text = std::fs::read_to_string(&setup.0).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
+    std::fs::write(&setup.0, format!("{text}{}", key.table())).unwrap();
+    let (worker, commit, root) = fixture_host_at(8, false, "strong-fixture", setup);
+    let step = |epoch: u64, readers: Value| {
+        input(
+            &root,
+            json!({"epoch":epoch,
+                "content":[[{"id":"a","revision":format!("r{epoch}"),"readers":[],"containers":["folder"],"texts":[format!("fixture document {epoch}")]}]],
+                "permissions":[[{"id":"a","revision":"p1","readers":[],"containers":["folder"]}]],
+                "container_grants":[[{"container_id":"folder","container_kind":"folder","permission_revision":format!("c{}", readers.as_array().unwrap().len()),"readers":readers}]]}),
+        );
+        worker_sync(
+            &worker,
+            &["incremental", "--kind", "content", "--kind", "permissions"],
+        );
+        for command in ["commit", "keys"] {
+            let output = writer(&commit, &[&key])
+                .args(["writer", command])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{command}: {output:?}");
+        }
+    };
+    step(1, json!(["grp:group"]));
+    let mut reader = super::http_reader::Reader::start_http(&worker, &root).await;
+    let fetch = async || {
+        let body = json!({"source_id":"incremental","root_id":"a","consistency":"strong"});
+        let (status, body) = (reader.post(&key.secret, "strong-fixture/fetch", &body)).await;
+        (
+            status,
+            body["documents"][0]["records"][0]["text"].clone(),
+            body,
+        )
+    };
+    let (status, text, body) = fetch().await;
+    assert_eq!((status, text), (200, json!("fixture document 1")), "{body}");
+
+    let before = publication(&commit).await.0.identity;
+    step(2, json!(["grp:group"]));
+    let after = publication(&commit).await.0.identity;
+    assert_eq!(after.generation, before.generation);
+    assert_ne!(after.digest, before.digest);
+    let (status, text, body) = fetch().await;
+    assert_eq!((status, text), (200, json!("fixture document 2")), "{body}");
+
+    step(3, json!([]));
+    let (status, text, body) = fetch().await;
+    assert_eq!((status, text), (200, Value::Null), "{body}");
+    reader.stop().await;
+}
+
 /// A grant and its removal inside one read: the removal names the published
 /// revision again, and still publishes, since it follows the grant.
 #[tokio::test]

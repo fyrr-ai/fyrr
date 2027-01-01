@@ -606,6 +606,7 @@ mod completion_grant_tests {
             key: hash.clone(),
             expires: i64::MAX,
             identity: None,
+            admitted: None,
             api_key: Some(crate::auth::ApiKeyAuth {
                 hash: hash.clone(),
                 grant: Some(

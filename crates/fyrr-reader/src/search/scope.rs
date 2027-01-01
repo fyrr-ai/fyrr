@@ -141,6 +141,7 @@ mod tests {
             key: "issuer:subject".into(),
             expires: i64::MAX,
             identity: Some(identity.clone()),
+            admitted: None,
             api_key: None,
         };
         let mut scope = RequestScope::new(true);
@@ -170,6 +171,7 @@ mod tests {
             key: "issuer:subject".into(),
             expires: i64::MAX,
             identity: None,
+            admitted: None,
             api_key: None,
         });
         assert!(http.identity_for_refresh().is_none());

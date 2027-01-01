@@ -15,6 +15,7 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
         read_storage: false,
         key: std::env::var("FYRR_TEST_SCHEDULER_SUBJECT").unwrap(),
         identity: Some(reader.head.identity.clone()),
+        admitted: None,
         api_key: None,
         expires: fyrr_core::clock::now().timestamp() + 600,
     };
@@ -167,6 +168,7 @@ async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storag
         read_storage: false,
         key: std::env::var("FYRR_TEST_SCHEDULER_SUBJECT").unwrap(),
         identity: Some(reader.head.identity.clone()),
+        admitted: None,
         api_key: None,
         expires: fyrr_core::clock::now().timestamp() + 600,
     };
@@ -276,6 +278,7 @@ async fn a_taken_request_is_answered_by_the_scheduler_after_its_deadline_on_stor
         read_storage: false,
         key: std::env::var("FYRR_TEST_SCHEDULER_SUBJECT").unwrap(),
         identity: Some(reader.head.identity.clone()),
+        admitted: None,
         api_key: None,
         expires: fyrr_core::clock::now().timestamp() + 600,
     };

@@ -285,8 +285,8 @@ impl Admission {
         Ok(listed?)
     }
     /// Admits `subject` to a route that needs one of `roles` in the namespace
-    /// this admission serves (see [`Self::grant`]). The last value says whether
-    /// that read storage.
+    /// this admission serves (see [`Self::grant`]). The last values say whether
+    /// that read storage, and the identity it took.
     pub(super) async fn authorize(
         &self,
         config: &Config,
@@ -299,6 +299,7 @@ impl Admission {
             Vec<String>,
             fyrr_core::publication::GenerationPointer,
             bool,
+            Arc<IndexedIdentity>,
         ),
         ReaderError,
     > {
@@ -349,7 +350,8 @@ impl Admission {
                     .ok_or(AuthorizationUnavailable)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok((principal.key.clone(), groups, head.identity.clone(), read))
+        let principal = principal.key.clone();
+        Ok((principal, groups, head.identity.clone(), read, identity))
     }
 }
 
@@ -426,6 +428,7 @@ mod tests {
                     read_storage: false,
                     key,
                     identity: None,
+                    admitted: None,
                     api_key: None,
                     expires: fyrr_core::clock::now().timestamp() + 600,
                 },
@@ -465,13 +468,12 @@ mod tests {
             self.admission
                 .authorize(&self.config, &self.subject, &[role], &[])
                 .await
+                .map(|(principal, groups, identity, read, _)| (principal, groups, identity, read))
         }
         async fn authorize(
             &self,
         ) -> Result<(String, Vec<String>, GenerationPointer, bool), ReaderError> {
-            self.admission
-                .authorize(&self.config, &self.subject, &[ApiKeyRole::Read], &[])
-                .await
+            self.authorize_role(ApiKeyRole::Read).await
         }
     }
     impl Drop for Fixture {

@@ -123,6 +123,8 @@ pub(crate) struct AuthenticatedSubject {
     pub key: String,
     pub expires: i64,
     pub identity: Option<fyrr_core::publication::GenerationPointer>,
+    /// What `identity` names, to compare with another object of its generation.
+    pub admitted: Option<Arc<fyrr_core::identity::IndexedIdentity>>,
     /// The subject is the hash of an API-key secret, and this carries its
     /// deployment-wide hash (which the published keys name) and its in-memory
     /// grant re-check once admitted. The secret proves nothing until those
@@ -266,6 +268,7 @@ pub(crate) fn api_key(
         key: fyrr_storage::api_key_subject_in(config, namespace, token)?,
         expires: i64::MAX,
         identity: None,
+        admitted: None,
         api_key: Some(ApiKeyAuth::new(deployment)),
     })
 }
@@ -570,6 +573,7 @@ impl Authenticator {
             key,
             expires: claims.exp,
             identity: None,
+            admitted: None,
             api_key: None,
         })
     }

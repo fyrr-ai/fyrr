@@ -1075,6 +1075,7 @@ mod accounting_tests {
                 read_storage: false,
                 key: "key:ecc32707a296a7fde094dd0e5f5e052bf011711f7d465a9aa9795bd86bc166d1".into(),
                 identity: Some(self.head.identity.clone()),
+                admitted: None,
                 api_key: None,
                 expires: fyrr_core::clock::now().timestamp() + 3600,
             }
@@ -1231,6 +1232,71 @@ mod accounting_tests {
             !Arc::ptr_eq(worker.admission(), &cached),
             "activation must evict old-version admissions"
         );
+    }
+
+    /// A subject admitted under another object of the served identity's generation
+    /// binds only if both give it the same rights; one of a later generation never does.
+    #[tokio::test]
+    async fn a_subject_binds_across_one_generation_only_with_equal_rights() {
+        use fyrr_core::identity::{IdentityArtifact, Recovery};
+        type Change = fn(&mut IdentityArtifact);
+        let fixture = LocalPublication::create("one-generation").await;
+        let reader = fixture.open_reader().await;
+        let stored = std::fs::read(fixture.ns_root.join(&fixture.head.identity.object)).unwrap();
+        let cases: [(&str, u64, Change, bool); 9] = [
+            ("inputs", 0, |i| i.inputs = None, true),
+            ("later generation", 1, |_| {}, false),
+            (
+                "token",
+                0,
+                |i| i.tokens.iter_mut().for_each(|t| t.push('0')),
+                false,
+            ),
+            ("tokens", 0, |i| i.principals[0].tokens.clear(), false),
+            ("groups", 0, |i| i.principals[0].groups.push(0), false),
+            (
+                "accounts",
+                0,
+                |i| {
+                    (i.principals[0].accounts).insert("other".into(), vec![0]);
+                },
+                false,
+            ),
+            ("no principal", 0, |i| i.subjects.clear(), false),
+            (
+                "recovery",
+                0,
+                |i| {
+                    i.recovery = Some(Recovery {
+                        rights_as_of: fyrr_core::clock::now(),
+                        copied_at: fyrr_core::clock::now(),
+                        carried: None,
+                        required: Default::default(),
+                        cleared: Default::default(),
+                        drop: Default::default(),
+                        accepted_at: None,
+                    });
+                },
+                false,
+            ),
+            ("not held", 0, |_| {}, false),
+        ];
+        for (name, later, change, binds) in cases {
+            let mut identity: IdentityArtifact = serde_json::from_slice(&stored).unwrap();
+            change(&mut identity);
+            let mut subject = fixture.subject();
+            let pointer = subject.identity.as_mut().unwrap();
+            pointer.generation += later;
+            pointer.digest = crate::embedding::digest(name.as_bytes());
+            subject.admitted = (name != "not held").then(|| Arc::new(identity.into()));
+            let bound = reader.request().bind_subject(&subject, true).await;
+            let expected = if binds {
+                Ok(())
+            } else {
+                Err(AuthorizationUnavailable)
+            };
+            assert_eq!(bound, expected, "{name}");
+        }
     }
 
     #[derive(Default)]

@@ -390,6 +390,7 @@ async fn served_at_concurrency_one(
         read_storage: false,
         key: std::env::var("FYRR_TEST_SCHEDULER_SUBJECT").unwrap(),
         identity: Some(reader.head.identity.clone()),
+        admitted: None,
         api_key: None,
         expires: fyrr_core::clock::now().timestamp() + 600,
     };

@@ -462,6 +462,7 @@ fn cache_subjects(
             read_storage: false,
             key: hash_principal(config, "key", &format!("cache-subject-{i}")).unwrap(),
             identity: Some(identity.clone()),
+            admitted: None,
             api_key: None,
             expires: fyrr_core::clock::now().timestamp() + 3600,
         })
@@ -2004,6 +2005,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
         read_storage: false,
         key: fyrr_storage::api_key_subject_in(&config, &config.namespace.name, &secret).unwrap(),
         identity: Some(old.head.identity.clone()),
+        admitted: None,
         api_key: None,
         expires: fyrr_core::clock::now().timestamp() + 3600,
     };

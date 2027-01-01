@@ -171,6 +171,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- The first [strong read](docs/http-search.md#consistency) after new content in a source with `permissions = "sync"` no longer fails with `authorization_unavailable` when nobody's rights changed (needs v0.3.0).
 - Connectors can sync documents with creation or modification times on Linux without `tzdata` (needs v0.3.0).
 - [ChatGPT connectors](docs/mcp-tools.md#chatgpt-connectors) can read matches beyond the first 64 KiB of a document (needs v0.3.0).
 - [Search as you type](docs/cli.md#search-as-you-type) keeps telemetry off the terminal, including after Esc. Redirect stderr to collect it (needs v0.3.0).
