@@ -88,6 +88,9 @@ has the same property type, but its receiver is local.
 scip-typescript 0.6.2 leaves the role unspecified even on writes.
 The query accepts a bare identifier or a simple dotted access as the
 entire variable initializer or a direct element of a returned array.
+The opening `[` must share a line with `return`. A line break inside
+a comment ends the return in `detached`. The elements in `sample` can
+start on the next line.
 Each token needs a unique compiler binding. For a property, the receiver
 must resolve to the same external file or name its module in SCIP.
 Files with parse errors or ambient declarations and other expression

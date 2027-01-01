@@ -182,7 +182,7 @@ _TS_VALUES = Query(
     """
     (ambient_declaration) @ambient
     (variable_declarator value: (_) @value)
-    (return_statement (array (_) @value))
+    (return_statement (array) @array)
     """,
 )
 
@@ -196,7 +196,14 @@ def ts_values(path, root):
     captures = QueryCursor(_TS_VALUES).captures(root)
     if "ambient" in captures:
         return values
-    for node in captures.get("value", ()):
+    expressions = captures.get("value", [])
+    for array in captures.get("array", ()):
+        # A newline even inside a comment ends the return before the
+        # opening bracket. The elements themselves may span lines.
+        statement = array.parent
+        if statement and statement.start_point.row == array.start_point.row:
+            expressions.extend(array.named_children)
+    for node in expressions:
         if node.type == "identifier":
             values[node.byte_range] = None
         elif node.type == "member_expression" and not node.child_by_field_name("optional_chain"):

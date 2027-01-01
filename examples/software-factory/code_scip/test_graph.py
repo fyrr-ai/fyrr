@@ -171,13 +171,16 @@ def test_typescript_reads():
         Edge(sample, (APP, "paint.ts", span), target, "reference")
         for span, target in [
             ((202, 207), dusk),
-            ((293, 298), dusk),
-            ((308, 312), dusk),
-            ((314, 317), ink),
-            ((318, 321), hue),
+            ((312, 317), dusk),
+            ((327, 331), dusk),
+            ((333, 336), ink),
+            ((337, 340), hue),
         ]
     ]
-    assert set(expected) < set(graph.edges)
+    # The newline in the comment ends the return. The separate array
+    # still has a compiler reference to dusk.
+    detached = Edge(site(graph, "/detached()."), (APP, "paint.ts", (509, 514)), dusk, "reference")
+    assert set(expected) | {detached} <= set(graph.edges)
     assert graph.typescript_reads == expected
     for hidden in sources:
         limited = View({APP: index}, {APP: stamp}, lambda _, path, deny=hidden: path != deny)
@@ -190,9 +193,9 @@ def test_typescript_reads():
     # Neither member can stand on its property binding alone.
     _, occurrences = index.documents["paint.ts"]
     occurrences[:] = [
-        replace(o, reference_roles=4) if o.span == (314, 317) else o
+        replace(o, reference_roles=4) if o.span == (333, 336) else o
         for o in occurrences
-        if o.span != (300, 307)
+        if o.span != (319, 326)
     ]
     assert view(index, stamp).typescript_reads == expected[:2]
 
