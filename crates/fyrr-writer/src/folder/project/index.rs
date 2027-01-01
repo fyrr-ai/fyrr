@@ -102,14 +102,15 @@ impl Index {
         let cursor = CursorLease::peek(&self.loaded.config, "folder", kind)
             .await?
             .ok_or(WriterError::CursorInvalid)?;
-        let oid =
-            super::git_cursor_oid(cursor.cursor.as_deref().ok_or(WriterError::CursorInvalid)?)?;
+        let revision = super::RENDERERS
+            .cursor_revision(cursor.cursor.as_deref().ok_or(WriterError::CursorInvalid)?)?;
         let served = reader
             .manifest
             .chains
             .get("folder")
             .and_then(|chain| chain.get(&kind));
-        if self.project.revision.as_deref() != Some(oid)
+        let head = self.project.revision.as_deref();
+        if head.is_none_or(|oid| super::RENDERERS.revision(oid) != revision)
             || served.is_none()
             || served != cursor.last.as_ref()
             || !reader.manifest.open_rejections.is_empty()

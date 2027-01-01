@@ -5,7 +5,7 @@ const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 fn check(path: &str, source: &str, status: &str) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert("ref".into(), "main".into());
-    let sections = extract(path, REVISION, source.as_bytes(), &mut map);
+    let (sections, _) = extract(path, REVISION, source.as_bytes(), &mut map);
     assert_eq!(map["path"], path);
     assert_eq!(map["ref"], "main");
     assert_eq!(map["revision"], REVISION);
@@ -144,7 +144,7 @@ fn fallback_and_limits_do_not_publish_spurious_definitions() {
     check("empty.rs", "", "parsed");
     for (bytes, reason) in [(b"\x00", "binary"), (b"\xff", "invalid_utf8")] {
         let mut map = Map::new();
-        let sections = extract("bad.rs", REVISION, bytes, &mut map);
+        let (sections, _) = extract("bad.rs", REVISION, bytes, &mut map);
         assert_eq!(map["reason"], reason);
         assert_eq!(map["extraction_status"], "text_fallback");
         assert!(!map.contains_key("sections"));

@@ -24,12 +24,13 @@ fn section(text: &str, location: Location) -> Section {
 /// The caller supplies an authorized repo-relative path, immutable commit and
 /// original bytes from that tree, plus a fresh map with repository, ref and blob ID.
 /// Empty blobs have no sections and must be skipped by the producer.
+/// Also returns whether the parser ran out of time, so a repeat could differ.
 pub(crate) fn extract(
     path: &str,
     revision: &str,
     data: &[u8],
     metadata: &mut Map<String, Value>,
-) -> Vec<Section> {
+) -> (Vec<Section>, bool) {
     let extension = Path::new(path)
         .extension()
         .and_then(|ext| ext.to_str())
@@ -66,14 +67,15 @@ pub(crate) fn extract(
             let reason = json!(reason);
             metadata.insert("extraction_status".into(), "text_fallback".into());
             metadata.insert("reason".into(), reason.clone());
-            return vec![section(
+            let status = section(
                 reason.as_str().unwrap_or_default(),
                 Location {
                     kind: "code_status".into(),
                     index: None,
                     label: None,
                 },
-            )];
+            );
+            return (vec![status], false);
         }
     };
     let symbols = grammar
@@ -130,6 +132,7 @@ pub(crate) fn extract(
         start = end;
         line = next_line;
     }
+    let timeout = matches!(reason, Some(Reason::ParseTimeout));
     let status = match reason {
         None => "parsed",
         Some(Reason::IncompleteParse | Reason::SymbolLimit | Reason::MetadataLimit) => "partial",
@@ -140,5 +143,5 @@ pub(crate) fn extract(
     if let Some(reason) = reason {
         metadata.insert("reason".into(), json!(reason));
     }
-    sections
+    (sections, timeout)
 }

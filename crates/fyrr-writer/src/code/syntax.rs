@@ -15,6 +15,9 @@ pub(super) enum Reason {
     InvalidUtf8,
     MetadataLimit,
     ParseLimit,
+    /// Depends on the machine and its load, unlike every other reason.
+    #[serde(rename = "parse_limit")]
+    ParseTimeout,
     SizeLimit,
     SymbolLimit,
     UnsupportedGrammar,
@@ -150,7 +153,7 @@ pub(super) fn definitions(
             None,
             Some(options),
         )
-        .ok_or(Reason::ParseLimit)?;
+        .ok_or(Reason::ParseTimeout)?;
     let root = tree.root_node();
     if root.has_error() || (language == "go" && !only_declarations(root)) {
         return Err(Reason::IncompleteParse);
@@ -170,7 +173,7 @@ pub(super) fn definitions(
     let mut named = HashSet::new();
     'walk: loop {
         if Instant::now() >= deadline {
-            return Err(Reason::ParseLimit);
+            return Err(Reason::ParseTimeout);
         }
         let node = cursor.node();
         match node.kind() {
@@ -210,7 +213,7 @@ pub(super) fn definitions(
     let mut scopes: Vec<(usize, String, &str)> = Vec::new();
     for (node, whole, mut kind) in declarations {
         if Instant::now() >= deadline {
-            return Err(Reason::ParseLimit);
+            return Err(Reason::ParseTimeout);
         }
         let start = whole.start_byte();
         while scopes.last().is_some_and(|scope| scope.0 <= start) {

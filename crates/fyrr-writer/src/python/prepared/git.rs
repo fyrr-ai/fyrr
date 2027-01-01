@@ -1,7 +1,7 @@
 //! A complete, authorized Git tree from the local project, without a provider host.
 use super::{CommandCache, Preparation, kind_config, revisions, served_identity};
 use crate::embedding::WriterEmbedding;
-use crate::folder::project::{git_cursor_oid, git_revision};
+use crate::folder::project::Renderers;
 use crate::lease::LeaseGuard;
 use crate::prepare::{self, ContentChange, Judged};
 use crate::sync_lease::{CursorLease, ScopeError};
@@ -50,8 +50,14 @@ async fn tree_config(loaded: &LoadedConfig) -> Result<(Config, SourceConfig)> {
 
 /// The head this tree would follow, and whether it already serves exactly
 /// this cursor. Checks the live identity and policy first.
-async fn served(config: &Config, revision: &str, end: &str) -> Result<(ServingHead, bool)> {
-    if git_cursor_oid(end).ok() != Some(revision) {
+async fn served(
+    config: &Config,
+    renderers: Renderers,
+    oid: &str,
+    end: &str,
+) -> Result<(ServingHead, bool)> {
+    let revision = renderers.revision(oid);
+    if renderers.cursor_revision(end).ok() != Some(&revision) {
         return Err(WriterError::BatchInvalid);
     }
     let cursor = CursorLease::peek(config, SOURCE, KIND).await?;
@@ -59,7 +65,7 @@ async fn served(config: &Config, revision: &str, end: &str) -> Result<(ServingHe
     let current = cursor
         .as_ref()
         .and_then(|state| state.cursor.as_deref())
-        .map(git_cursor_oid)
+        .map(|cursor| renderers.cursor_revision(cursor))
         .transpose()?;
     if current.is_none() && head.content.is_some() {
         return Err(WriterError::CursorInvalid);
@@ -77,7 +83,7 @@ async fn served(config: &Config, revision: &str, end: &str) -> Result<(ServingHe
     // Avoid both leases (and their writes) only for the published tree.
     if let Some(state) = &cursor
         && let Some(start) = &state.cursor
-        && current == Some(revision)
+        && current == Some(&revision)
         && published(config, &head, state).await?
     {
         // An empty tree has no stored rows against which to check a replay.
@@ -92,11 +98,12 @@ async fn served(config: &Config, revision: &str, end: &str) -> Result<(ServingHe
 /// Accept a tree without its documents only if exactly this cursor is served.
 pub(crate) async fn check_git_snapshot(
     loaded: &LoadedConfig,
-    revision: &str,
+    renderers: Renderers,
+    oid: &str,
     end: &str,
 ) -> Result<()> {
     let (config, _) = tree_config(loaded).await?;
-    if !served(&config, revision, end).await?.1 {
+    if !served(&config, renderers, oid, end).await?.1 {
         return Err(WriterError::PublicationUnavailable);
     }
     Ok(())
@@ -108,11 +115,12 @@ pub(crate) async fn check_git_snapshot(
 /// Returns the published cursor.
 pub(crate) async fn sync_git_snapshot(
     loaded: &LoadedConfig,
-    revision: &str,
+    renderers: Renderers,
+    oid: &str,
     mut documents: Vec<DocumentChange>,
 ) -> Result<String> {
     let (config, source) = tree_config(loaded).await?;
-    let token = git_revision(revision);
+    let token = renderers.revision(oid);
     if documents.iter().any(|d| {
         d.op != ChangeOp::Upsert
             || d.source_revision.as_ref() != Some(&token)
@@ -135,7 +143,7 @@ pub(crate) async fn sync_git_snapshot(
         return Err(WriterError::BatchInvalid);
     }
     let end = format!("{token}:{}", digest_json(&documents, Json::Compact));
-    let (head, done) = served(&config, revision, &end).await?;
+    let (head, done) = served(&config, renderers, oid, &end).await?;
     if done {
         return Ok(end);
     }
@@ -155,7 +163,7 @@ pub(crate) async fn sync_git_snapshot(
                 revision_orders: false,
             };
             preparation
-                .git_tree(&writer, &token, documents, end.clone())
+                .git_tree(&writer, renderers, &token, documents, end.clone())
                 .await?;
             Ok(end)
         })
@@ -178,6 +186,7 @@ async fn published(config: &Config, head: &ServingHead, state: &CursorState) -> 
 /// Accept only the single confirmed tree of this private index.
 async fn pending_tree(
     config: &Config,
+    renderers: Renderers,
     head: &ServingHead,
     state: &CursorState,
 ) -> Result<PreparedEnvelope> {
@@ -192,12 +201,12 @@ async fn pending_tree(
         .is_none_or(|last| last.id != tree.envelope_id)
         || state.cursor.as_ref() != Some(&tree.cursor.end)
         || !tree.advances_cursor
-        || git_cursor_oid(&tree.cursor.end).is_err()
+        || renderers.cursor_revision(&tree.cursor.end).is_err()
         || tree
             .cursor
             .start
             .as_deref()
-            .is_some_and(|s| git_cursor_oid(s).is_err())
+            .is_some_and(|s| renderers.cursor_revision(s).is_err())
         || !payload.quarantined.is_empty()
         || payload.documents.is_empty()
     {
@@ -208,11 +217,12 @@ async fn pending_tree(
 
 async fn publish(
     config: &Config,
+    renderers: Renderers,
     writer: &LeaseGuard,
     state: &CursorState,
     count: usize,
 ) -> Result<()> {
-    let tree = pending_tree(config, &writer.head().await?, state).await?;
+    let tree = pending_tree(config, renderers, &writer.head().await?, state).await?;
     let mode = commit::CommitMode::Snapshot(count);
     Box::pin(commit::commit_as(
         config,
@@ -234,6 +244,7 @@ impl Preparation<'_> {
     async fn git_tree(
         &self,
         writer: &LeaseGuard,
+        renderers: Renderers,
         revision: &str,
         documents: Vec<DocumentChange>,
         end: String,
@@ -247,7 +258,7 @@ impl Preparation<'_> {
             // fresh scan may already be on a different branch. Link the new
             // complete tree directly to the publication, keeping the sequence
             // above the abandoned attempt. Only the cursor CAS supersedes it.
-            let tree = pending_tree(config, &head, &state).await?;
+            let tree = pending_tree(config, renderers, &head, &state).await?;
             state.last = commit::taken(config, &head)
                 .await?
                 .watermark(SOURCE, KIND)
@@ -262,9 +273,9 @@ impl Preparation<'_> {
         let prior_token = state
             .cursor
             .as_deref()
-            .map(git_cursor_oid)
+            .map(|cursor| renderers.cursor_revision(cursor))
             .transpose()?
-            .map(git_revision);
+            .map(str::to_owned);
         if prior_token.is_none() && head.content.is_some() {
             return Err(WriterError::CursorInvalid);
         }
@@ -373,7 +384,7 @@ impl Preparation<'_> {
             },
         )
         .await?;
-        publish(config, writer, &state, count).await
+        publish(config, renderers, writer, &state, count).await
     }
 }
 
@@ -397,9 +408,10 @@ mod tests {
         commit::create(config).await.unwrap();
         let a = "a".repeat(40);
         let b = "b".repeat(40);
+        let (old, new) = (Renderers(&[1]), Renderers(&[1, 2]));
         let document = |root: &str, revision: &str| -> DocumentChange {
             serde_json::from_value(json!({
-                "root_id": root, "op": "upsert", "source_revision": git_revision(revision),
+                "root_id": root, "op": "upsert", "source_revision": old.revision(revision),
                 "readers": ["usr:me"], "sections": [{"text": "příliš žluťoučký"}],
                 "metadata": {"source_type": "git", "source_uri": root,
                     "connector_map": {"path": root, "revision": revision}}
@@ -408,7 +420,7 @@ mod tests {
         };
         let first = vec![document("old.rs", &a), document("lib.rs", &a)];
         let sync = async |revision: &str, documents| {
-            Box::pin(sync_git_snapshot(&loaded, revision, documents)).await
+            Box::pin(sync_git_snapshot(&loaded, old, revision, documents)).await
         };
         let head = async || fyrr_storage::optional_head(config).await.unwrap().unwrap();
         let cursor = async || {
@@ -439,7 +451,10 @@ mod tests {
             format!("git1:{}:{digest}", a.to_uppercase()),
             format!("git1:{a}:sha256:bad"),
         ] {
-            assert_eq!(git_cursor_oid(&invalid), Err(WriterError::CursorInvalid));
+            assert_eq!(
+                old.cursor_revision(&invalid),
+                Err(WriterError::CursorInvalid)
+            );
         }
         assert_eq!(before.content.as_ref().unwrap().sequence, 1);
         sync(&a, first.iter().rev().cloned().collect())
@@ -459,7 +474,7 @@ mod tests {
         small.config.writer.commit.group_max_bytes =
             fyrr_core::units::ByteSize::bytes(prepare::BASE_BYTES + 4096);
         assert_eq!(
-            Box::pin(sync_git_snapshot(&small, &b, next.clone())).await,
+            Box::pin(sync_git_snapshot(&small, old, &b, next.clone())).await,
             Err(WriterError::EnvelopeBoundsInvalid)
         );
         let mut bad = next.clone();
@@ -542,12 +557,12 @@ mod tests {
         let blocked = directory.join("namespaces/folder/publications");
         std::fs::write(&blocked, []).unwrap();
         assert!(
-            Box::pin(sync_git_snapshot(&linked, &a, first.clone()))
+            Box::pin(sync_git_snapshot(&linked, old, &a, first.clone()))
                 .await
                 .is_err()
         );
         std::fs::remove_file(blocked).unwrap();
-        Box::pin(sync_git_snapshot(&linked, &b, next))
+        Box::pin(sync_git_snapshot(&linked, old, &b, next.clone()))
             .await
             .unwrap();
         let other_head = fyrr_storage::optional_head(&linked.config)
@@ -569,5 +584,114 @@ mod tests {
             sync(&c, vec![document("old.rs", &c)]).await,
             Err(WriterError::ChangedRowsInvalid)
         );
+
+        // A later renderer replaces the tree of an unchanged commit once.
+        // An empty one advances only the cursor.
+        let upgraded = |root: &str, oid: &str| {
+            let mut change = document(root, oid);
+            change.source_revision = Some(new.revision(oid));
+            change.sections.push(
+                serde_json::from_value(json!({
+                    "text": "kůň", "location": {"kind": "code", "index": 2}
+                }))
+                .unwrap(),
+            );
+            change
+        };
+        let empty = head().await;
+        let replace =
+            async |documents| Box::pin(sync_git_snapshot(&loaded, new, &c, documents)).await;
+        replace(vec![]).await.unwrap();
+        assert_eq!(head().await.content, empty.content);
+        let confirmed = cursor().await;
+        assert!(confirmed.cursor.as_ref().unwrap().starts_with("git2:"));
+        replace(vec![]).await.unwrap();
+        assert_eq!(cursor().await, confirmed);
+        assert_eq!(
+            replace(vec![upgraded("old.rs", &c)]).await,
+            Err(WriterError::ChangedRowsInvalid)
+        );
+        assert_eq!(sync(&c, vec![]).await, Err(WriterError::CursorInvalid));
+
+        // Interrupt a populated upgrade after its cursor is confirmed.
+        let sync = async |renderers, oid: &str, documents: &[DocumentChange]| {
+            Box::pin(sync_git_snapshot(
+                &linked,
+                renderers,
+                oid,
+                documents.to_vec(),
+            ))
+            .await
+        };
+        let head = async || {
+            fyrr_storage::optional_head(&linked.config)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let cursor = async || {
+            let state = CursorLease::peek(&linked.config, SOURCE, KIND).await;
+            state.unwrap().unwrap().cursor.unwrap()
+        };
+        let allow = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            let manifests = directory.join("namespaces/folder/publications");
+            std::fs::set_permissions(manifests, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let tree = [upgraded("nový soubor.rs", &b), upgraded("lib.rs", &b)];
+        let served = cursor().await;
+        allow(0o500);
+        let interrupted = sync(new, &b, &tree).await;
+        allow(0o700);
+        assert_eq!(interrupted, Err(WriterError::StorageUnavailable));
+        assert_eq!(head().await.content, other_head.content);
+        assert!(cursor().await.starts_with("git2:"));
+        // Neither build may answer now. The old one can no longer write.
+        assert_eq!(sync(old, &b, &next).await, Err(WriterError::CursorInvalid));
+        for end in [cursor().await, served] {
+            let check = crate::python::check_git_snapshot(&linked, new, &b, &end);
+            assert!(check.await.is_err());
+        }
+        let mut denied = tree.clone();
+        denied[0].readers = vec!["usr:other".into()];
+        assert_eq!(
+            sync(new, &b, &denied).await,
+            Err(WriterError::LocalFilesReadersInvalid)
+        );
+        assert_eq!(head().await.content, other_head.content);
+
+        let check = async |oid: &str, count: usize| {
+            let rows = rows(&linked.config, &head().await).await;
+            assert_eq!(rows.num_rows(), count);
+            let revisions = strings(&rows, "source_revision").unwrap();
+            assert!((0..count).all(|row| revisions.value(row) == format!("git2:{oid}")));
+        };
+        sync(new, &b, &tree).await.unwrap();
+        let done = head().await;
+        assert_eq!(done.content.as_ref().unwrap().sequence, 2);
+        assert_eq!(done.identity, other_head.identity);
+        check(&b, 4).await;
+        sync(new, &b, &tree).await.unwrap();
+        assert_eq!(head().await, done);
+        // The same generation must always render the same tree.
+        for other in [&tree[..1], &[]] {
+            assert_eq!(
+                sync(new, &b, other).await,
+                Err(WriterError::ChangedRowsInvalid)
+            );
+        }
+        for refused in [old, Renderers(&[1, 3])] {
+            let mut change = document("lib.rs", &b);
+            change.source_revision = Some(refused.revision(&b));
+            assert_eq!(
+                sync(refused, &b, &[change]).await,
+                Err(WriterError::CursorInvalid)
+            );
+        }
+        assert_eq!(head().await, done);
+        sync(new, &a, &[upgraded("old.rs", &a)]).await.unwrap();
+        check(&a, 2).await;
+        sync(new, &b, &tree).await.unwrap();
+        check(&b, 4).await;
     }
 }

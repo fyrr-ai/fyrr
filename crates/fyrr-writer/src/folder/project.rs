@@ -18,30 +18,44 @@ mod snapshot;
 
 use index::Index;
 
-// Version the entire local rendering, including empty trees. Never treat a
-// different generation as a compatible predecessor without an upgrade path.
-const RENDERER: &str = "git1:";
+/// The generations of the complete local rendering that this build accepts,
+/// oldest first. It writes the last one and can replace the others. Append a
+/// number with any change that can alter stored output, such as grammars,
+/// sections, limits or metadata. Never reuse a number or derive it from output.
+#[derive(Clone, Copy)]
+pub(crate) struct Renderers(pub(crate) &'static [u32]);
 
-pub(crate) fn git_revision(oid: &str) -> String {
-    format!("{RENDERER}{oid}")
-}
+pub(crate) const RENDERERS: Renderers = Renderers(&[1]);
 
-pub(crate) fn git_cursor_oid(cursor: &str) -> crate::Result<&str> {
-    let bad = crate::WriterError::CursorInvalid;
-    let (oid, digest) = cursor
-        .strip_prefix(RENDERER)
-        .and_then(|value| value.split_once(':'))
-        .ok_or(bad)?;
-    if !matches!(oid.len(), 40 | 64)
-        || !oid
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || oid.bytes().all(|b| b == b'0')
-        || fyrr_core::limits::check_digest("snapshot", digest).is_err()
-    {
-        return Err(bad);
+impl Renderers {
+    fn revisions(self, oid: &str) -> impl DoubleEndedIterator<Item = String> {
+        self.0.iter().map(move |n| format!("git{n}:{oid}"))
     }
-    Ok(oid)
+
+    /// The source revision this build writes for a commit.
+    pub(crate) fn revision(self, oid: &str) -> String {
+        self.revisions(oid).next_back().unwrap_or_default()
+    }
+
+    /// The source revision behind a cursor. Refuses an unknown generation,
+    /// so an older build never reads or replaces a newer rendering.
+    pub(crate) fn cursor_revision(self, cursor: &str) -> crate::Result<&str> {
+        let bad = crate::WriterError::CursorInvalid;
+        let (_, value) = cursor.split_once(':').ok_or(bad)?;
+        let (oid, digest) = value.split_once(':').ok_or(bad)?;
+        let revision = &cursor[..cursor.len() - digest.len() - 1];
+        if !matches!(oid.len(), 40 | 64)
+            || !oid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || oid.bytes().all(|b| b == b'0')
+            || fyrr_core::limits::check_digest("snapshot", digest).is_err()
+            || !self.revisions(oid).any(|known| known == revision)
+        {
+            return Err(bad);
+        }
+        Ok(revision)
+    }
 }
 
 /// The current worktree and its private, user-owned state directory.

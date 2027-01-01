@@ -36,7 +36,10 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
     let make = |p: &Project| {
         document(
             p,
-            p.branch.as_deref(),
+            &Origin {
+                branch: p.branch.clone(),
+                upgrade: false,
+            },
             &revision,
             path,
             &blob,
@@ -78,7 +81,10 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
     let tree = Snapshot {
         worktree: project.worktree_id.clone(),
         branch: project.branch.clone(),
-        origin: project.branch.clone(),
+        origin: Origin {
+            branch: project.branch.clone(),
+            upgrade: false,
+        },
         revision: revision.clone(),
         files: [(path.to_owned(), (blob.clone(), bytes.len()))].into(),
     };

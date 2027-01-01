@@ -267,6 +267,12 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         let stale = command(&repo).args(query).output().unwrap();
         assert!(!stale.status.success() && stale.stdout.is_empty());
         assert!(common::text(&stale).1.contains("changed_rows_invalid"));
+        // Only a newer build can read its rendering, even with a receipt.
+        fs::write(&cursor, confirmed.replace("git1:", "git2:")).unwrap();
+        fs::write(&receipt, valid.replace("git1:", "git2:")).unwrap();
+        let newer = command(&repo).args(query).output().unwrap();
+        assert!(!newer.status.success() && newer.stdout.is_empty());
+        assert!(common::text(&newer).1.contains("cursor_invalid"));
         fs::write(&cursor, confirmed).unwrap();
         assert_eq!(search(&repo, "platby.rs"), published);
         assert_eq!(fs::read_to_string(&receipt).unwrap(), valid);
