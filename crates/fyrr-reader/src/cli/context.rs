@@ -29,6 +29,12 @@ pub struct ContextArgs {
 #[derive(Debug, clap::Subcommand)]
 enum Command {
     /// Read evidence from stdin JSON with evidence_ref, evidence_refs, uri, file_uri or cursor.
+    #[cfg_attr(
+        feature = "writer-support",
+        command(
+            after_help = "For a GitHub file_uri, add definition to find an exact simple or qualified name in the indexed file."
+        )
+    )]
     Read,
 }
 
@@ -57,8 +63,21 @@ fn request(expand: bool) -> Option<QueryRequest> {
     Some(request)
 }
 
+/// Only the full client can prepare a syntax lookup for a single file.
+pub type Lookup = Box<dyn FnOnce(&fyrr_core::mcp::FetchOutput) -> serde_json::Value>;
+type Definition = fn(&str, String) -> Option<Lookup>;
+
 pub fn run(args: &ContextArgs) -> ExitCode {
-    match execute(args) {
+    dispatch(args, None)
+}
+
+#[cfg(feature = "writer-support")]
+pub fn run_with_definitions(args: &ContextArgs, definition: Definition) -> ExitCode {
+    dispatch(args, Some(definition))
+}
+
+fn dispatch(args: &ContextArgs, definition: Option<Definition>) -> ExitCode {
+    match execute(args, definition) {
         Ok(bytes) if std::io::stdout().write_all(&bytes).is_ok() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(exit::FAILURE),
         Err(Error::Invalid) => fail(exit::USAGE, "invalid_input"),
@@ -74,7 +93,7 @@ enum Error {
     Stale,
 }
 
-fn execute(args: &ContextArgs) -> Result<Vec<u8>, Error> {
+fn execute(args: &ContextArgs, definition: Option<Definition>) -> Result<Vec<u8>, Error> {
     let search = if args.command.is_none() {
         Some(request(args.expand).ok_or(Error::Invalid)?)
     } else {
@@ -100,6 +119,7 @@ fn execute(args: &ContextArgs) -> Result<Vec<u8>, Error> {
         url.set_path(&format!("/v1/namespaces/{namespace}/fetch"));
         let reply = runtime.block_on(read::run(
             super::input(MAX_INPUT).ok_or(Error::Invalid)?,
+            definition,
             &namespace,
             url,
             &key,

@@ -78,6 +78,12 @@ name = "other search 1"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { query = "restricted", limit = 2, output = "metadata" } }
 snapshot = false
 
+# Both file_uri reads and client-side definition lookup use one strong URI fetch.
+[[step]]
+name = "strong file URI with section permissions"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALLOW_KEY" }, body = { uri = "a", consistency = "strong" } }
+snapshot = false
+
 [[step]]
 name = "stop reader 1"
 stop = "reader"

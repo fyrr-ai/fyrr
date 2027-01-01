@@ -300,6 +300,36 @@ a later page. Use a unique URI. A finished read covers only visible records.
 Before treating it as the whole file, compare its bytes with an independently
 pinned Git blob.
 
+#### Find a declaration in one indexed GitHub file
+
+**Full build only, needs v0.3.0.** Pass the exact GitHub blob URI from
+a search hit and a case-sensitive simple or dot-qualified name. Check that
+the URI points to the intended file. Other files can declare the same name.
+For example,
+
+```sh
+jq -nc --arg uri "$FILE_URI" '{file_uri:$uri,definition:"Cup.brew"}' | fyrr context read
+```
+
+This makes the same single strong file request. The name stays on the client.
+The client checks the complete delivered text against the indexed Git blob
+and parses Rust, Python, TypeScript or TSX. It needs the GitHub connector's
+code locations. It never follows a cursor. The first response must fit in
+32 records and 64 KiB of text.
+
+An `ok` item gives `evidence` of `syntax` at the indexed commit (`revision`),
+`language`, `kind`, `qualified_name`, `enclosing_symbol`, `signature` and
+`source_span`. Lines are one-based and inclusive. UTF-8 byte offsets are
+zero-based with an exclusive end. This does not verify today's branch tip
+or resolve calls.
+
+For multiple matches, `ambiguous` includes all candidates in source order
+when they fit in 8192 bytes. Otherwise it gives just the status. Try a
+qualified name. `not_found_in_file` applies only to recognized declarations
+in that file. For example, TypeScript arrow functions assigned to `const`
+are outside this subset. `incomplete` withholds results when the file or parse cannot
+be verified. Existing access and stale response handling still apply.
+
 ## `fyrr remember`
 
 **Needs v0.3.0.** The full binary saves private findings locally after
