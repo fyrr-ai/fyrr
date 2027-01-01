@@ -563,6 +563,24 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
         run(&["remember", "--list", "--after", "bad"], "", 2)["error"],
         "invalid_input"
     );
+    // A misplaced cursor must never turn a page request into an edit.
+    for mode in [
+        &["--withdraw", "1"][..],
+        &["--replace", "1"],
+        &["--inspect"],
+        &[],
+    ] {
+        let out = command(&repo)
+            .args(["remember", "--id", id])
+            .args(mode)
+            .args(["--after", "00000000000000000000000000000000"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{:?}", text(&out));
+        assert!(out.stdout.is_empty());
+        assert!(text(&out).1.contains("Usage:"));
+    }
+    assert_eq!(run(&list, "", 0), first);
     for (name, value) in [("FYRR_HANDOFF", ""), ("FYRR_HANDOFF_KEY", "partial")] {
         let out = command(&repo).env(name, value).args(list).output().unwrap();
         assert_eq!(out.status.code(), Some(EXIT_CONFIG));

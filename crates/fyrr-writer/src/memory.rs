@@ -208,9 +208,6 @@ fn run(
         let Some(current) = current_project(project) else {
             return Ok(withheld());
         };
-        if matches!(action, Action::List) {
-            return list(&mut db, &current, &actor, id);
-        }
         match decide(&mut db, &current, &actor, id, &action) {
             Ok(Some(reply)) => return Ok(reply),
             Ok(None) if Instant::now() < deadline => continue,
@@ -285,6 +282,9 @@ fn decide(
     id: &str,
     action: &Action,
 ) -> rusqlite::Result<Option<Value>> {
+    if matches!(action, Action::List) {
+        return list(db, project, actor, id).map(Some);
+    }
     // All statements are finished before touching a citation. Owners can
     // withdraw without reading any citation or even loading the payload.
     let withdraw = matches!(action, Action::Withdraw(_));

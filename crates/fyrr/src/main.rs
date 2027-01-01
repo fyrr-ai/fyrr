@@ -146,12 +146,17 @@ enum ConfigCommand {
 fn main() -> ExitCode {
     // Keep local-only flags out of the public runner command and its requests.
     let command = Cli::command().mut_subcommand("remember", |command| {
+        let incompatible = ["id", "inspect", "replace", "withdraw"];
         command
             .arg(
                 clap::arg!(--list "List up to eight current local receipts in ID order (full build only)")
-                    .conflicts_with_all(["id", "inspect", "replace", "withdraw"]),
+                    .conflicts_with_all(incompatible),
             )
-            .arg(clap::arg!(--after <ID> "Resume after the last returned ID").requires("list"))
+            .arg(
+                clap::arg!(--after <ID> "Resume after the last returned ID")
+                    .requires("list")
+                    .conflicts_with_all(incompatible),
+            )
     });
     let mut matches = match command.try_get_matches() {
         Ok(matches) => matches,
