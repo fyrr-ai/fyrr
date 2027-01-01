@@ -420,50 +420,60 @@ async fn context_definition_uses_one_complete_file() {
     use serde_json::{Value, json};
     let sandbox = common::Sandbox::new("context-definition");
     let commit = "b".repeat(40);
-    let uri = format!("https://github.com/team/project/blob/{commit}/%C4%8D.rs");
-    let root = format!(
-        "github:repo:1:file:{}:{}",
-        &digest(b"main")[7..39],
-        &digest("č.rs".as_bytes())[7..]
-    );
-    let mut records = Vec::new();
-    let mut spans = Vec::new();
-    let mut start = 0;
-    for (line, text) in [
-        (1, format!("//{}\n", "x".repeat(4093))),
-        (
-            2,
-            format!(
-                "struct Cup;\nimpl Cup {{ fn café() {{}} }}\nstruct Mug;\nimpl Mug {{ fn café() {{}} }}\n{}",
-                "fn duplicate() {}\n".repeat(80)
+    let uri_of = |path: &str| format!("https://github.com/team/project/blob/{commit}/{path}");
+    let file = |uri: &str, path: &str, language, blob, parts: &[(u32, String)]| {
+        let root = format!(
+            "github:repo:1:file:{}:{}",
+            &digest(b"main")[7..39],
+            &digest(path.as_bytes())[7..]
+        );
+        let mut records = Vec::new();
+        let mut spans = Vec::new();
+        let mut start = 0;
+        for &(line, ref text) in parts {
+            let end = start + text.len();
+            let loc = fyrr_core::connector::Location {
+                kind: "code".into(),
+                index: Some(line),
+                label: Some(format!("bytes {start}-{end}")),
+            };
+            let id = format!("{}:0", digest_json(&(&root, loc), Json::Compact));
+            records.push(
+                json!({"record_id":id,"revision":record_revision("team",&root,&id,text),"text":text}),
+            );
+            spans.push(
+                json!({"source_span":{"start_byte":start,"end_byte":end,"start_line":line,
+                "end_line":line as usize+text.lines().count()-1}}),
+            );
+            start = end;
+        }
+        json!({
+            "metadata":{"schema_version":fyrr_core::mcp::MCP_CONTRACT_VERSION,"publication_id":"p",
+                "committed_at":"2026-01-01T00:00:00Z","stale_version":false,"degraded":[],
+                "omitted_bytes":0,"telemetry":fyrr_core::mcp::Telemetry::default()},
+            "document_changed":false,"documents":[{"source_id":"team","root_id":root,"source_uri":uri,
+                "source_type":"github-file","project":"team/project","labels":[],"records":records,
+                "connector_map":{"repository_id":1,"repo":1,"branch":"main","ref":"main","path":path,
+                    "revision":commit,"commit_sha":commit,"blob_sha":blob,
+                    "language":language,"sections":spans}}]})
+    };
+    let uri = uri_of("%C4%8D.rs");
+    let mut response = file(
+        &uri,
+        "č.rs",
+        "rust",
+        "5337be774bc26a48aacee450f0f121828d87b79b",
+        &[
+            (1, format!("//{}\n", "x".repeat(4093))),
+            (
+                2,
+                format!(
+                    "struct Cup;\nimpl Cup {{ fn café() {{}} }}\nstruct Mug;\nimpl Mug {{ fn café() {{}} }}\n{}",
+                    "fn duplicate() {}\n".repeat(80)
+                ),
             ),
-        ),
-    ] {
-        let end = start + text.len();
-        let loc = fyrr_core::connector::Location {
-            kind: "code".into(),
-            index: Some(line),
-            label: Some(format!("bytes {start}-{end}")),
-        };
-        let id = format!("{}:0", digest_json(&(&root, loc), Json::Compact));
-        records.push(
-            json!({"record_id":id,"revision":record_revision("team",&root,&id,&text),"text":text}),
-        );
-        spans.push(
-            json!({"source_span":{"start_byte":start,"end_byte":end,"start_line":line,
-            "end_line":line as usize+text.lines().count()-1}}),
-        );
-        start = end;
-    }
-    let mut response = json!({
-        "metadata":{"schema_version":fyrr_core::mcp::MCP_CONTRACT_VERSION,"publication_id":"p",
-            "committed_at":"2026-01-01T00:00:00Z","stale_version":false,"degraded":[],
-            "omitted_bytes":0,"telemetry":fyrr_core::mcp::Telemetry::default()},
-        "document_changed":false,"documents":[{"source_id":"team","root_id":root,"source_uri":uri,
-            "source_type":"github-file","project":"team/project","labels":[],"records":records,
-            "connector_map":{"repository_id":1,"repo":1,"branch":"main","ref":"main","path":"č.rs",
-                "revision":commit,"commit_sha":commit,"blob_sha":"5337be774bc26a48aacee450f0f121828d87b79b",
-                "language":"rust","sections":spans}}]});
+        ],
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (send, requests) = std::sync::mpsc::channel();
@@ -491,6 +501,8 @@ async fn context_definition_uses_one_complete_file() {
     };
     for bad in [
         json!({"file_uri":uri,"definition":" "}),
+        json!({"file_uri":uri,"definition":".5"}),
+        json!({"file_uri":uri,"definition":"Cup."}),
         json!({"file_uri":"https://github.com/team/project/blob/main/x.rs","definition":"Cup"}),
     ] {
         assert_eq!(ask(bad).status.code(), Some(2));
@@ -552,6 +564,31 @@ async fn context_definition_uses_one_complete_file() {
         find("caf", &response),
         json!({"status":"not_found_in_file"})
     );
+    // A dot inside a name is not a scope separator.
+    let dotted = uri_of("dots.ts");
+    let source = "class A { 1.5() {} [Symbol.iterator]() {} }\nclass B { 5() {} }\n";
+    let blob = "308f911c3df250b3a1e705c7cc3814b6ff2c6402";
+    let reply = file(
+        &dotted,
+        "dots.ts",
+        "typescript",
+        blob,
+        &[(1, source.into())],
+    );
+    for (name, expected) in [
+        ("5", "B.5"),
+        ("1.5", "A.1.5"),
+        ("A.1.5", "A.1.5"),
+        ("[Symbol.iterator]", "A.[Symbol.iterator]"),
+    ] {
+        let (_, item) = read(json!({"file_uri":dotted,"definition":name}), &reply);
+        assert_eq!(item["status"], "ok", "{name}: {item}");
+        assert_eq!(item["qualified_name"], expected);
+    }
+    for name in ["iterator]", "A.5"] {
+        let (_, item) = read(json!({"file_uri":dotted,"definition":name}), &reply);
+        assert_eq!(item, json!({"status":"not_found_in_file"}), "{name}");
+    }
     response["next_cursor"] = json!("more");
     assert_eq!(find("Cup", &response), json!({"status":"incomplete"}));
     response["next_cursor"] = Value::Null;

@@ -128,9 +128,15 @@ impl File {
             .into_iter()
             .map(|(_, symbol)| symbol)
             .filter(|s| {
-                s["qualified_name"]
-                    .as_str()
-                    .is_some_and(|q| q == name || q.rsplit('.').next() == Some(name))
+                // A local name can contain dots itself, such as `1.5` or `[Symbol.iterator]`.
+                let qualified = s["qualified_name"].as_str().unwrap_or_default();
+                let local = match s["enclosing_symbol"].as_str() {
+                    Some(scope) => qualified
+                        .strip_prefix(scope)
+                        .and_then(|rest| rest.strip_prefix('.')),
+                    None => Some(qualified),
+                };
+                qualified == name || local == Some(name)
             })
             .collect();
         let mut item = match matches.len() {
