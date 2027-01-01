@@ -1240,14 +1240,23 @@ def test_untrusted_excerpts():
                 invalid.append(double + integer + interface)
                 invalid.append(data.replace(b"invokestatic", b"invokevirtual", 1))
             source = sources[name]
-            changed = source.replace(b"run(", b"bad(")
-            with pytest.raises(ValueError):
-                load_excerpt(
-                    name,
-                    A,
-                    {name: changed},
-                    (A, hashes | {name: digest(changed)}, digest(data), data),
-                )
+            changes = [source.replace(b"run(", b"bad(")]
+            if name == "orders.lua":
+                # The excerpt keeps GETUPVAL and CALL but omits writes to the captured slot.
+                changes += [
+                    source.replace(b"retry(1)", b"retry = svc; retry(1)"),
+                    source.replace(b"local function run", b"local retry = f; local function run"),
+                    source.replace(b"svc", b"retry"),
+                    source.replace(b"(2)", b"(function() retry = svc end)"),
+                ]
+            for changed in changes:
+                with pytest.raises(ValueError):
+                    load_excerpt(
+                        name,
+                        A,
+                        {name: changed},
+                        (A, hashes | {name: digest(changed)}, digest(data), data),
+                    )
         elif name == "meter.c":
             source = sources[name]
             body = source.split(b"\n", 2)[2]

@@ -585,7 +585,7 @@ def _instructions(path, rows):
             require(row == f"opt_send_without_block <calldata!mid:send_order, {flags}>")
             yield None
     elif path == "orders.lua":
-        # The local closure is captured once. SELF looks up a method at runtime.
+        # GETUPVAL reads a captured slot. SELF looks up a method at runtime.
         load, call, method, send = rows
         require(load == "[4] GETUPVAL 1 0 retry" and call == "[4] CALL 1 2 1")
         require(method == '[5] SELF 1 0 "retry"' and send == "[5] CALL 1 3 1")
@@ -600,6 +600,25 @@ def _instructions(path, rows):
             op, operand = row.split()
             require(op == opcode and operand in signatures)
             yield signatures[operand]
+
+
+def _lua_capture(root, caller, target, token):
+    # The excerpt omits writes to the upvalue. Accept only the two local
+    # functions in declaration order, with no other code that can change it.
+    retry, run = (n for n in root.named_children if not n.is_extra)
+    require(root.children_by_field_name("local_declaration") == [retry, run])
+    require(retry.byte_range == target.enclosing and run.byte_range == caller.enclosing)
+    require(not retry.child_by_field_name("body"))
+    (receiver,) = run.child_by_field_name("parameters").named_children
+    require(receiver.type == "identifier" and receiver.text != token.text)
+    body = run.child_by_field_name("body")
+    call, send = (n for n in body.named_children if not n.is_extra)
+    require(call == token.parent and send.type == "function_call")
+    method = send.child_by_field_name("name")
+    require(method.type == "method_index_expression")
+    require(method.child_by_field_name("table").text == receiver.text)
+    (argument,) = send.child_by_field_name("arguments").named_children
+    require(argument.type == "number")
 
 
 def _bytecode(path, rows, root, tree):
@@ -628,6 +647,8 @@ def _bytecode(path, rows, root, tree):
         if kind:
             require(kind in functions)
             target = functions.pop(kind)
+            if kind == b"local":
+                _lua_capture(root, caller, target, token)
             argument = b"(2.5)" if kind == b"double" else b"(1)"
             require(root.text.startswith(argument, span[1]))
             uses.append(target)
