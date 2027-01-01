@@ -482,6 +482,212 @@ class K:
     start = generic.rindex(b"_K__w")
     assert tree and set(tree._import_values) == {(start, start + 5)}
 
+    # SCIP points through private bindings to the outer function and
+    # mistakes T for pick. The default still sees the module's T.
+    local = {
+        "local.py": b"""def _K__w(): pass
+
+class K:
+    initial = _K__w
+    def __w(): pass
+    selected = _K__w
+    def inner(__w): return _K__w
+    def outer(self): return _K__w
+    def capture[_K__w](x=_K__w): pass
+
+def T(): pass
+def pick[T](x: T = T) -> T: return T
+def keep[U](x): return x, T
+
+def __w(): pass
+class _K:
+    other = __w
+    def capture[_K__w](x=_K__w): pass
+
+def enclosing[T]():
+    def nested[T](x=T): pass
+
+def closure():
+    def T(): pass
+    def nested[T](x=T): pass
+
+def annotation[U](x: (lambda v=U: v)): pass
+
+def inside():
+    def __w(): pass
+    class K:
+        value = __w
+
+def parameter(__w):
+    class K:
+        def method(): return __w
+
+class J:
+    def make(self, __w):
+        def same(): return __w
+        def inner():
+            def _J__w(): pass
+            return __w
+        class _:
+            other = __w
+        class K:
+            nested = __w
+
+def before():
+    def _K__w(): pass
+    class K:
+        first = _K__w
+        def __w(): pass
+
+def order():
+    class K:
+        for __w in (_K__w,):
+            body = _K__w
+        else:
+            after = _K__w
+
+def delayed():
+    class K:
+        type Alias = _K__w
+        def bound[U: _K__w](): pass
+        def __w(): pass
+
+def later(): pass
+class Ordered:
+    type Alias = later
+    def later(): pass
+    for T in (): pass
+    else: absent = T
+
+class Single:
+    len: object
+    missing = len
+    abs = 1
+    plain = abs
+    for sum in (1,): current = sum
+
+def unpack():
+    class K:
+        d = {}
+        __w, d[_K__w] = 1, 2
+
+def annotated():
+    class K:
+        x: (__w := 1)
+        value = _K__w
+
+def default():
+    class K:
+        def g(x=(__w := 1), y=_K__w): pass
+
+class Outer:
+    def __w(): pass
+    class Plain(tuple[__w]): pass
+    class Generic[T](tuple[__w]): pass
+    def m(self, __w):
+        class Nested[U](tuple[__w]): pass
+
+DEBUG = False
+class Status: pass
+def chosen(): pass
+class Record:
+    Status: (int if DEBUG else Status) = int
+    picked = DEBUG and (chosen := 1)
+    used = chosen
+
+class Container:
+    class Inner[T](tuple[__w]): pass
+
+max: object
+class Reader:
+    fallback = max
+    def max(): pass
+    if DEBUG: filter = 1
+    selected = filter
+    def get(x: Status = Status) -> Status: pass
+    other: Status
+    class Status: pass
+
+def build():
+    class Reader:
+        default = open
+        def start(opener=open): pass
+        def open(): pass
+    return Reader
+
+before_open = build()
+def open(): pass
+after_open = build()
+
+def chain():
+    class K:
+        d = {}
+        __w = d[_K__w] = 1
+
+def a(): pass
+def enclosing_class():
+    def a(): pass
+    class Wrapped:
+        before = a
+        ((a)): int
+        after = a
+    class Assigned:
+        before = a
+        (a): int = 1
+        after = a
+
+class Codec:
+    formats = {name: compile for name in ("re", "glob")}
+    saved = (compile for _ in (1, 2))
+    def compile(): pass
+    first = [x for x in (compile,)]
+    def later(): return [compile for _ in (1,)]
+    def missing(): return max
+def compile(): pass
+"""
+    }
+    index = load(A, local, parse, artifact=manifest("local", local))
+    graph = view(index)
+    outer = site(graph, "local/_K__w().")
+    module_t = site(graph, "local/T().")
+    assert {(e.use[2], e.target) for e in graph.edges} == {
+        ((42, 47), outer),  # before the class binding
+        ((150, 155), outer),  # method body
+        ((228, 229), module_t),  # default
+        ((269, 270), site(graph, "local/keep().(x)")),
+        ((272, 273), module_t),
+        # K.capture sees the private method. Only _K.capture sees the module.
+        ((342, 347), outer),
+        # enclosing has a type parameter. closure has a real local function.
+        ((459, 460), site(graph, "local/closure().T().")),
+        # Only same() sees the parameter. The loop iterable precedes the write.
+        ((710, 713), site(graph, "local/J#make().(__w)")),
+        ((1014, 1019), outer),
+        ((1399, 1402), site(graph, "local/Single#abs.")),
+        ((1434, 1437), site(graph, "local/Single#sum.")),
+        ((1494, 1495), site(graph, "local/unpack().K#d.")),
+        # Only the non-generic base sees the private method of Outer.
+        ((1713, 1716), site(graph, "local/Outer#__w().")),
+        ((1915, 1920), site(graph, "local/DEBUG.")),
+        ((1953, 1958), site(graph, "local/DEBUG.")),
+        ((2038, 2041), site(graph, "local/__w().")),
+        ((2123, 2128), site(graph, "local/DEBUG.")),
+        # The default is eager. The annotations depend on the Python version.
+        ((2187, 2193), site(graph, "local/Status#")),
+        ((2380, 2386), site(graph, "local/build().Reader#")),
+        # The two builds see different open bindings at the same read sites.
+        ((2402, 2407), site(graph, "local/build().")),
+        ((2440, 2445), site(graph, "local/build().")),
+        ((2504, 2505), site(graph, "local/chain().K#d.")),
+        # Only Assigned binds a class local and skips the enclosing function.
+        ((2685, 2686), site(graph, "local/a().")),
+        # The first iterable sees the class. The method reads the module.
+        ((2884, 2891), site(graph, "local/Codec#compile().")),
+        ((2920, 2927), site(graph, "local/compile().")),
+    }
+    # SCIP omits the bound. Like Alias, it can read the later class binding.
+    assert index.syntax["local.py"]._local_values[1165, 1170] is None
+
 
 def test_matrix():
     indexes = matrix()

@@ -30,6 +30,7 @@ class Syntax:
     _ts_values: dict[Span, Span | None] = field(default_factory=dict, init=False)
     _import_clauses: dict[Span, Span | str] = field(default_factory=dict, init=False)
     _import_values: dict[Span, Span] = field(default_factory=dict, init=False)
+    _local_values: dict[Span, Span | None] = field(default_factory=dict, init=False)
     _unstable: set[Span] = field(default_factory=set, init=False)
     _recovered_from: int | None = field(default=None, init=False)
 
@@ -271,6 +272,8 @@ class View:
                     if clause is None or by_span.get(clause) != o.symbol:
                         continue
                     module = tree._import_clauses[clause]
+                elif tree._local_values.get(o.span, target[2]) != target[2]:
+                    continue
                 else:
                     module = None
                 if isinstance(module, str):

@@ -173,6 +173,71 @@ while the element reads the comprehension's private loop variable.
 Type parameters of generic functions, classes and type aliases can
 also shadow an import within the declaration.
 
+For same-file values, the graph checks the reported target against the
+nearest binding when a type parameter, private name or class binding
+can hide another name. In the `local.py` example in [test_graph.py](test_graph.py),
+`K.selected` reads the private method and `K.inner` reads a parameter.
+The graph drops the conflicting links to the module function. It keeps
+the links from `K.initial` and `K.outer`. Conversely, `_K.other` reads
+`_K__w`, so the link to the module's `__w` is uncertain.
+
+Python normally uses the innermost class to mangle private names.
+In `J.make`, `same` reads the parameter, but `inner` reads its own
+`_J__w`. A class that binds a name later looks in the module before
+the binding takes effect, skipping enclosing functions. In `order`,
+the loop iterable reads the module function and the body sees the loop
+target. The graph withholds the link in `else` because the loop might
+run zero times. Type aliases and type parameter bounds can run after
+the class is complete, so source order alone cannot prove their targets.
+
+For this fallback the graph requires a completed, unconditional write
+in the module before the class read. A class inside a function can run
+on either side of a later write. In `build`, the first call sees the
+builtin `open` and the second sees the module function. The graph
+withholds the link at their shared read site.
+
+In `Codec.first`, the first iterable sees the class method `compile`.
+The dictionary comprehension in `Codec.formats` skips the class
+namespace but runs immediately, so it reads the builtin. The graph
+withholds links to later module writes in comprehensions and lambdas
+in the class body. Even a stored generator like `Codec.saved` can run
+before the write. A method body like `Codec.later` can link to a later
+unconditional definition. The module annotation `max: object` leaves
+`Codec.missing` reading the builtin `max`.
+
+These checks cover names with competing scopes. They do not model
+general execution order. With no class binding for a name, a comprehension
+can still link to a later module definition. A nested generic class can
+also get a wrong link in its bases when its body captures a type parameter
+that shares its name with the class and an earlier enclosing member.
+
+The graph checks even a single class binding. In `Single`, the annotation
+`len: object` leaves the builtin in place. In `Wrapped`, `((a)): int`
+leaves the enclosing function's `a` visible. The assignment in `Assigned`
+makes `a` a class local instead. In `Record`, Python stores
+`Status` before evaluating its annotation. The graph withholds uncertain
+links inside assignment targets and annotations, and to names written
+by `:=` in a class statement that might skip the write.
+
+The same-file checks cover CPython 3.13 and 3.14 with scip-python 0.6.8.
+In `Reader.get`, both versions evaluate the default immediately. Python
+3.13 evaluates the annotations at definition time by default. Python 3.14
+can evaluate them after `Reader.Status` exists. The graph keeps the
+default's link and withholds the version-dependent annotation links.
+
+A generic class header mangles only its own private type parameters.
+In `Outer`, the base of `Plain` sees the private method. The base of
+`Generic[T]` reads the module's `__w` instead. The graph keeps a link
+only when the compiler reports the matching target.
+
+A function default sees the enclosing scope. In `pick[T](x: T = T)`, the
+default reads the module's `T`. The annotation and body use the type
+parameter, which SCIP reports as the function itself. The default in
+`K.capture` reads the private method. In `enclosing`, the nested default
+reads the outer type parameter. Both conflicting links stay unconfirmed.
+The lambda in `annotation` is part of the annotation, so its default
+still sees the type parameter `U`.
+
 If the Python parser reports an error, the graph keeps syntax coverage
 and can still check explicit import clauses. It withholds later imported
 values and references to definitions in that file. For example, the
@@ -197,7 +262,9 @@ use `@sourcegraph/scip-python` 0.6.8 with an empty environment file
 the SCIP metadata's project root to `file:///workspace` before hashing.
 For [values.scip](fixtures/values/values.scip), repeat in a separate empty
 directory with the eleven [value fixtures](fixtures/values) and change the
-output name to `values.scip`.
+output name to `values.scip`. For [local.scip](fixtures/local.scip), repeat
+with just the bytes of `local.py` from `test_python_import_values` in
+[test_graph.py](test_graph.py) and use `--output local.scip`.
 
 The [parity replay](../parity/MATRIX.md) also checks Clang and Go compiler
 excerpts. To reproduce them from the repository root on x86-64 Linux, use
