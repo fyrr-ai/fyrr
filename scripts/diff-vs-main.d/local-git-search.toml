@@ -48,9 +48,10 @@ want = 0
 
 # Compare all results and requests, including every write. Lance can encode
 # the same metadata in different orders. The reader can reuse identical
-# lookup files, so only the first search and the first filter vary.
+# index files, so only the first search and the first filter vary.
+# The text and title indexes can share one metadata file.
 [[expect]]
-match = '^search \| (request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: [78] -> [78]|page_lookup\.lance: [4-6] -> [4-6])|requests by kind GET dataset\.lance: 2[6-9] -> 2[6-9])$'
+match = '^search \| (request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: [78] -> [78]|metadata\.lance: [12] -> [12]|page_lookup\.lance: [4-6] -> [4-6])|requests by kind GET dataset\.lance: 2[5-9] -> 2[5-9])$'
 why = "the first read of the index"
 
 [[expect]]
