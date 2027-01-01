@@ -433,8 +433,8 @@ files or rolling back the whole machine can undo withdrawals.
 
 ### Remote handoff
 
-For commands other than listing, setting either handoff variable selects
-remote use even if the value is empty.
+Except for `remember --list` and `recall --same-evidence`, setting either
+handoff variable selects remote use even if the value is empty.
 The runner sets `FYRR_HANDOFF` to its callback URL and supplies `FYRR_HANDOFF_KEY`
 as a per-worker bearer token of visible ASCII characters without spaces. Use HTTPS
 or HTTP on a numeric loopback address. Omit credentials, query and fragment.
@@ -487,12 +487,48 @@ requires an independent pass. Reviewers always need that pass.
 | Command | Effect |
 | --- | --- |
 | `recall ID` | Read the current text and reason under live grants without stdin. |
+| `recall ID --same-evidence` | Show your local findings that cite the same files, with the file paths (full build only). |
 
 Use the [same local or remote setup and exit codes as remember](#fyrr-remember).
 Locally, run the command in any initialized worktree of the same repository
 under your OS account. For remote requests, the runner
 checks assignment, revision, branch, lifetime and access to every source again.
 A new assignee does not inherit the previous worker's findings.
+
+Two findings based on the same files can repeat or contradict each other.
+Compare them in one reply (formatted here):
+
+```sh
+fyrr recall "$id" --same-evidence
+```
+
+```json
+{"evidence_refs":["README.md"],"truncated":false,"findings":[
+ {"id":"0123456789abcdef0123456789abcdef","version":1,"status":"saved","text":"Retry the charge","reason":"The limit allows it"},
+ {"id":"123456789abcdef0123456789abcdef0","version":1,"status":"saved","text":"Never retry the charge","reason":"It can charge twice"}]}
+```
+
+The requested finding comes first, then the others in ID order. Each cites
+exactly the same set of paths with the same contents, in any order. A
+finding that shares only some files or cites an older version is left out.
+fyrr does not judge which finding is right. Use `remember --replace` or
+`--withdraw` to correct one.
+
+The command shows only your own findings, after checking the cited files in
+the current worktree and the lifetime of every finding. If the requested
+finding fails a check, the whole reply is `withheld`.
+
+The requested finding is always returned whole, whatever its size. The
+others are added in ID order while the whole reply, with its newline, fits
+in 8192 bytes. The first one that does not fit ends the reply and sets
+`truncated` to `true`. That finding and any after it are missing, even if a
+later one would fit. A requested finding that alone exceeds this size makes
+the reply larger and comes without any others. `truncated` then tells
+whether there are more. Find the remaining IDs with `remember --list`.
+
+The time to find the others grows with the number of your active findings
+in the repository. Like [listing](#private-findings-in-git), the command never
+contacts a runner and exits with code 78 if either handoff variable is set.
 
 ## `fyrr search`
 
