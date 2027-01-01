@@ -414,6 +414,153 @@ fn context_validates_queries_and_the_trusted_reader_separately() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_definition_uses_one_complete_file() {
+    use fyrr_core::limits::{Json, digest, digest_json, record_revision};
+    use serde_json::{Value, json};
+    let sandbox = common::Sandbox::new("context-definition");
+    let commit = "b".repeat(40);
+    let uri = format!("https://github.com/team/project/blob/{commit}/%C4%8D.rs");
+    let root = format!(
+        "github:repo:1:file:{}:{}",
+        &digest(b"main")[7..39],
+        &digest("č.rs".as_bytes())[7..]
+    );
+    let mut records = Vec::new();
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for (line, text) in [
+        (1, format!("//{}\n", "x".repeat(4093))),
+        (
+            2,
+            format!(
+                "struct Cup;\nimpl Cup {{ fn café() {{}} }}\nstruct Mug;\nimpl Mug {{ fn café() {{}} }}\n{}",
+                "fn duplicate() {}\n".repeat(80)
+            ),
+        ),
+    ] {
+        let end = start + text.len();
+        let loc = fyrr_core::connector::Location {
+            kind: "code".into(),
+            index: Some(line),
+            label: Some(format!("bytes {start}-{end}")),
+        };
+        let id = format!("{}:0", digest_json(&(&root, loc), Json::Compact));
+        records.push(
+            json!({"record_id":id,"revision":record_revision("team",&root,&id,&text),"text":text}),
+        );
+        spans.push(
+            json!({"source_span":{"start_byte":start,"end_byte":end,"start_line":line,
+            "end_line":line as usize+text.lines().count()-1}}),
+        );
+        start = end;
+    }
+    let mut response = json!({
+        "metadata":{"schema_version":fyrr_core::mcp::MCP_CONTRACT_VERSION,"publication_id":"p",
+            "committed_at":"2026-01-01T00:00:00Z","stale_version":false,"degraded":[],
+            "omitted_bytes":0,"telemetry":fyrr_core::mcp::Telemetry::default()},
+        "document_changed":false,"documents":[{"source_id":"team","root_id":root,"source_uri":uri,
+            "source_type":"github-file","project":"team/project","labels":[],"records":records,
+            "connector_map":{"repository_id":1,"repo":1,"branch":"main","ref":"main","path":"č.rs",
+                "revision":commit,"commit_sha":commit,"blob_sha":"5337be774bc26a48aacee450f0f121828d87b79b",
+                "language":"rust","sections":spans}}]});
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (send, requests) = std::sync::mpsc::channel();
+    let (respond, replies) = std::sync::mpsc::channel::<Value>();
+    let replies = std::sync::Arc::new(std::sync::Mutex::new(replies));
+    let app = axum::Router::new().route(
+        "/v1/namespaces/notes/fetch",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+            send.send(body).unwrap();
+            axum::Json(replies.lock().unwrap().try_recv().unwrap())
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ask = |request: Value| {
+        common::fyrr()
+            .args(["context", "read"])
+            .env("FYRR_READER", format!("http://{address}"))
+            .env("FYRR_NAMESPACE", "notes")
+            .env("FYRR_API_KEY", format!("fyrr_key_{:064}", 1))
+            .stdin(
+                std::fs::File::open(sandbox.input("request.json", &request.to_string())).unwrap(),
+            )
+            .output()
+            .unwrap()
+    };
+    for bad in [
+        json!({"file_uri":uri,"definition":" "}),
+        json!({"file_uri":"https://github.com/team/project/blob/main/x.rs","definition":"Cup"}),
+    ] {
+        assert_eq!(ask(bad).status.code(), Some(2));
+    }
+    let lookup = |name| json!({"file_uri":uri,"definition":name});
+    if !cfg!(feature = "writer") {
+        assert_eq!(ask(lookup("Cup")).status.code(), Some(2));
+        assert!(requests.try_recv().is_err());
+        return;
+    }
+    let read = |input, reply: &Value| {
+        respond.send(reply.clone()).unwrap();
+        let out = ask(input);
+        assert!(
+            out.status.success() && out.stdout.len() <= 8192,
+            "{:?}",
+            text(&out)
+        );
+        let body = requests.try_recv().unwrap();
+        assert!(requests.try_recv().is_err());
+        (
+            body,
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["items"][0].clone(),
+        )
+    };
+    let (original, ordinary) = read(json!({"file_uri":uri}), &response);
+    assert_eq!(ordinary["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(original["consistency"], "strong");
+    let find = |name, reply: &Value| {
+        let (body, item) = read(lookup(name), reply);
+        assert_eq!(body, original);
+        item
+    };
+    let hit = find("Cup.café", &response);
+    assert_eq!(
+        hit,
+        json!({"status":"ok","revision":commit,"language":"rust","evidence":"syntax","kind":"method",
+        "qualified_name":"Cup.café","enclosing_symbol":"Cup","signature":"fn café()",
+        "source_span":{"start_byte":4119,"end_byte":4132,"start_line":3,"end_line":3}})
+    );
+    for (name, kinds) in [("Cup", ["struct", "impl"]), ("café", ["method", "method"])] {
+        let item = find(name, &response);
+        assert_eq!(item["status"], "ambiguous");
+        assert_eq!(item["revision"], commit);
+        let rows = item["candidates"].as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|s| s["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            kinds
+        );
+        assert!(
+            rows[0]["source_span"]["start_byte"].as_u64()
+                < rows[1]["source_span"]["start_byte"].as_u64()
+        );
+    }
+    assert_eq!(find("duplicate", &response), json!({"status":"ambiguous"}));
+    assert_eq!(
+        find("caf", &response),
+        json!({"status":"not_found_in_file"})
+    );
+    response["next_cursor"] = json!("more");
+    assert_eq!(find("Cup", &response), json!({"status":"incomplete"}));
+    response["next_cursor"] = Value::Null;
+    response["documents"][0]["connector_map"]["blob_sha"] = json!("0".repeat(40));
+    assert_eq!(find("Cup", &response), json!({"status":"incomplete"}));
+    response["documents"] = json!([]);
+    assert_eq!(find("Cup", &response), json!({"status":"unavailable"}));
+}
+
 async fn check_cli_proxy(
     path: &str,
     reply: &'static str,

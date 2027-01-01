@@ -21,6 +21,14 @@ pub(super) enum Input {
     Source { uri: String },
     File { file_uri: String },
     Continue { cursor: String },
+    Definition(DefinitionInput),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DefinitionInput {
+    file_uri: String,
+    definition: String,
 }
 
 fn document(namespace: &str, token: &str) -> Option<FetchDocument> {
@@ -84,7 +92,14 @@ impl Page {
     }
 }
 
-fn start(input: Input, namespace: &str, url: &url::Url, key: &str) -> Result<Page, Error> {
+fn start(
+    input: Input,
+    prepare: Option<super::Definition>,
+    namespace: &str,
+    url: &url::Url,
+    key: &str,
+) -> Result<(Page, Option<super::Lookup>), Error> {
+    let mut lookup = None;
     let now = fyrr_core::clock::now().timestamp();
     let mut page = Page {
         fetch: FetchInput {
@@ -129,6 +144,17 @@ fn start(input: Input, namespace: &str, url: &url::Url, key: &str) -> Result<Pag
                 return Err(Error::Stale);
             }
         }
+        Input::Definition(DefinitionInput {
+            file_uri,
+            definition,
+        }) => {
+            lookup = Some(
+                prepare
+                    .and_then(|f| f(&file_uri, definition))
+                    .ok_or(Error::Invalid)?,
+            );
+            page.fetch.uri = Some(file_uri);
+        }
         Input::Source { uri } => page.fetch.uri = Some(uri),
         Input::File { file_uri } => {
             page.fetch.uri = Some(file_uri);
@@ -149,17 +175,18 @@ fn start(input: Input, namespace: &str, url: &url::Url, key: &str) -> Result<Pag
             );
         }
     }
-    Ok(page)
+    Ok((page, lookup))
 }
 
 pub(super) async fn run(
     input: Input,
+    prepare: Option<super::Definition>,
     namespace: &str,
     url: url::Url,
     key: &str,
 ) -> Result<Value, Error> {
     let stale = || json!({"items":[{"status":"stale_cursor"}]});
-    let mut page = match start(input, namespace, &url, key) {
+    let (mut page, lookup) = match start(input, prepare, namespace, &url, key) {
         Err(Error::Stale) => return Ok(stale()),
         other => other?,
     };
@@ -209,6 +236,19 @@ pub(super) async fn run(
         Err(Error::Stale) => return Ok(stale()),
         other => other?,
     };
+    if let Some(lookup) = lookup {
+        let reply = lookup(&outputs[0]);
+        // Never clip an ambiguous candidate set or a signature. Reserve the newline.
+        if json_len(&reply, Json::Compact) >= MAX_REPLY {
+            let status = if reply["items"][0]["status"] == "ambiguous" {
+                "ambiguous"
+            } else {
+                "incomplete"
+            };
+            return Ok(json!({"items":[{"status":status}]}));
+        }
+        return Ok(reply);
+    }
     page.remaining -= 1;
     let mut items = Vec::new();
     for (index, slot) in slots.into_iter().enumerate() {

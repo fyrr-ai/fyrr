@@ -40,6 +40,7 @@ mod batch;
 mod check;
 pub mod chunk;
 pub mod cli;
+pub mod code;
 pub mod commit;
 pub mod directory;
 mod embedding;

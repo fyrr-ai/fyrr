@@ -1,0 +1,138 @@
+use serde_json::{Value, json};
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
+use tree_sitter::{Language, Node, ParseOptions, Parser};
+
+const PARSE_BYTES: usize = 256 * 1024;
+
+fn kind(node: Node<'_>) -> Option<&'static str> {
+    Some(match node.kind() {
+        "class_definition" | "class_declaration" | "abstract_class_declaration" => "class",
+        "function_item" | "function_definition" | "function_declaration" | "function_signature" => {
+            "function"
+        }
+        "function_signature_item"
+        | "method_definition"
+        | "method_signature"
+        | "abstract_method_signature" => "method",
+        "interface_declaration" => "interface",
+        "impl_item" => "impl",
+        "struct_item" => "struct",
+        "trait_item" => "trait",
+        "mod_item" | "internal_module" => "module",
+        // Python's root and the anonymous TypeScript keyword are both named "module".
+        "module" if node.child_by_field_name("name").is_some() => "module",
+        "union_item" => "union",
+        "enum_item" | "enum_declaration" => "enum",
+        "type_item" | "type_alias_declaration" => "type",
+        "macro_definition" => "macro",
+        _ => return None,
+    })
+}
+
+pub(super) fn definitions(
+    source: &str,
+    language: Language,
+) -> Result<Vec<(usize, Value)>, &'static str> {
+    if source.len() > PARSE_BYTES {
+        return Err("parse_limit");
+    }
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut parser = Parser::new();
+    parser
+        .set_language(&language)
+        .map_err(|_| "unsupported_grammar")?;
+    let mut progress = |_: &tree_sitter::ParseState| {
+        if Instant::now() >= deadline {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let options = ParseOptions::new().progress_callback(&mut progress);
+    let tree = parser
+        .parse_with_options(
+            &mut |offset, _| source.as_bytes().get(offset..).unwrap_or_default(),
+            None,
+            Some(options),
+        )
+        .ok_or("parse_limit")?;
+    if tree.root_node().has_error() {
+        return Err("incomplete_parse");
+    }
+
+    // Visit each node once in source order. The stock tags can emit the same
+    // declaration as both a method and a function. Never recurse on input depth.
+    let mut cursor = tree.walk();
+    // Match the connector's limit precedence. Count declarations before
+    // inspecting individual names so an early long name cannot mask overflow.
+    let mut declarations = Vec::new();
+    'walk: loop {
+        if Instant::now() >= deadline {
+            return Err("parse_limit");
+        }
+        let node = cursor.node();
+        if let Some(kind) = kind(node) {
+            if declarations.len() == 512 {
+                return Err("parse_limit");
+            }
+            declarations.push((node, kind));
+        }
+        if !cursor.goto_first_child() {
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    break 'walk;
+                }
+            }
+        }
+    }
+
+    let mut symbols = Vec::with_capacity(declarations.len());
+    let mut scopes: Vec<(usize, String, &str)> = Vec::new();
+    for (node, mut kind) in declarations {
+        if Instant::now() >= deadline {
+            return Err("parse_limit");
+        }
+        let start = node.start_byte();
+        while scopes.last().is_some_and(|scope| scope.0 <= start) {
+            scopes.pop();
+        }
+        let field = if kind == "impl" { "type" } else { "name" };
+        let name = node.child_by_field_name(field).ok_or("symbol_limit")?;
+        let local = &source[name.byte_range()];
+        let stop = node
+            .child_by_field_name("body")
+            .map_or(node.end_byte(), |body| body.start_byte());
+        let signature = &source[start..stop];
+        if local.len() > 256 || signature.len() > 768 || scopes.len() >= 16 {
+            return Err("symbol_limit");
+        }
+        if kind == "function"
+            && matches!(
+                scopes.last(),
+                Some((_, _, "impl" | "trait" | "enum" | "class" | "interface"))
+            )
+        {
+            kind = "method";
+        }
+        let parent = scopes.last().map(|(_, qualified, _)| qualified);
+        let qualified = parent.map_or_else(|| local.to_owned(), |p| format!("{p}.{local}"));
+        let end = node.end_position();
+        symbols.push((
+            start,
+            json!({
+                "qualified_name": qualified,
+                "kind": kind,
+                "signature": signature.trim_end(),
+                "enclosing_symbol": parent,
+                "source_span": {
+                    "start_byte": start, "end_byte": node.end_byte(),
+                    "start_line": node.start_position().row + 1,
+                    "end_line": end.row + usize::from(end.column > 0),
+                },
+            }),
+        ));
+        scopes.push((node.end_byte(), qualified, kind));
+    }
+    Ok(symbols)
+}

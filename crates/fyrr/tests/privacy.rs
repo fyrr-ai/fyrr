@@ -854,6 +854,14 @@ fn query_like_input_is_never_echoed() {
             vec!["context", "read"],
             serde_json::json!({"file_uri":format!("test://{query}")}),
         ),
+        #[cfg(feature = "writer")]
+        (
+            vec!["context", "read"],
+            serde_json::json!({
+                "file_uri":format!("https://github.com/team/project/blob/{}/{bare}.rs", "a".repeat(40)),
+                "definition":bare
+            }),
+        ),
     ] {
         let input = sandbox.input("question.json", &body.to_string());
         let mut command = common::fyrr();

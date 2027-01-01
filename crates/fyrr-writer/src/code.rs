@@ -1,0 +1,227 @@
+//! Syntax in a single authorized GitHub file already delivered by the reader.
+//! Neither the connector map nor an indexed commit attests to the current branch.
+mod syntax;
+
+use fyrr_core::connector::Location;
+use fyrr_core::limits::{
+    Json, check_id, digest, digest_json,
+    mcp::{FETCH_MAX_CONTENT_BYTES, FETCH_MAX_RECORDS},
+    record_revision,
+};
+use fyrr_core::mcp::{FetchOutput, FetchedDocument, MCP_CONTRACT_VERSION};
+use fyrr_reader::cli::context::Lookup;
+use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
+use serde_json::{Value, json};
+
+struct File {
+    uri: String,
+    project: String,
+    commit: String,
+    path: String,
+    language: &'static str,
+}
+
+// GitHub's renderer quotes the UTF-8 path, leaving slashes and unreserved bytes.
+fn decode_path(encoded: &str) -> Option<String> {
+    let literal = |b: u8| b.is_ascii_alphanumeric() || b"/-._~".contains(&b);
+    let mut bytes = encoded.bytes();
+    let mut path = Vec::new();
+    while let Some(b) = bytes.next() {
+        if literal(b) {
+            path.push(b);
+        } else if b == b'%' {
+            let pair = [bytes.next()?, bytes.next()?];
+            let mut decoded = [0];
+            hex::decode_to_slice(pair, &mut decoded).ok()?;
+            if literal(decoded[0]) || pair.iter().any(u8::is_ascii_lowercase) {
+                return None;
+            }
+            path.push(decoded[0]);
+        } else {
+            return None;
+        }
+    }
+    let path = String::from_utf8(path).ok()?;
+    (!path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && !path.split('/').any(|p| matches!(p, "" | "." | "..")))
+    .then_some(path)
+}
+
+/// Prepare an exact lookup before the usual strong URI request. The name stays local.
+pub fn definition(uri: &str, name: String) -> Option<Lookup> {
+    check_id("definition", &name).ok()?;
+    if name.split('.').any(|part| part.trim().is_empty()) {
+        return None;
+    }
+    let mut parts = uri.strip_prefix("https://github.com/")?.splitn(5, '/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if [owner, repo].iter().any(|s| {
+        matches!(*s, "" | "." | "..")
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+    }) || parts.next()? != "blob"
+    {
+        return None;
+    }
+    let commit = parts.next()?;
+    if !matches!(commit.len(), 40 | 64)
+        || !commit
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let path = decode_path(parts.next()?)?;
+    let language = match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "rs" => "rust",
+        "py" | "pyi" | "pyw" => "python",
+        "ts" => "typescript",
+        "tsx" => "tsx",
+        _ => return None,
+    };
+    let file = File {
+        uri: uri.into(),
+        project: format!("{owner}/{repo}"),
+        commit: commit.into(),
+        path,
+        language,
+    };
+    Some(Box::new(move |output| {
+        let item = file
+            .find(output, &name)
+            .unwrap_or_else(|status| json!({"status":status}));
+        json!({"items":[item]})
+    }))
+}
+
+impl File {
+    fn find(&self, output: &FetchOutput, name: &str) -> Result<Value, &'static str> {
+        let meta = &output.metadata;
+        if meta.stale_version || output.document_changed {
+            return Err("stale_cursor");
+        }
+        if meta.schema_version != MCP_CONTRACT_VERSION
+            || meta.publication_id.is_empty()
+            || !meta.degraded.is_empty()
+            || meta.omitted_bytes != 0
+            || output.next_cursor.is_some()
+            || output.window.is_some()
+        {
+            return Err("incomplete");
+        }
+        let doc = match output.documents.as_slice() {
+            [] => return Err("unavailable"),
+            [doc] => doc,
+            _ => return Err("ambiguous"),
+        };
+        let text = self.text(doc).ok_or("incomplete")?;
+        let grammar = match self.language {
+            "rust" => tree_sitter_rust::LANGUAGE,
+            "python" => tree_sitter_python::LANGUAGE,
+            "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+            _ => tree_sitter_typescript::LANGUAGE_TSX,
+        };
+        let symbols = syntax::definitions(&text, grammar.into()).map_err(|_| "incomplete")?;
+        let mut matches: Vec<_> = symbols
+            .into_iter()
+            .map(|(_, symbol)| symbol)
+            .filter(|s| {
+                s["qualified_name"]
+                    .as_str()
+                    .is_some_and(|q| q == name || q.rsplit('.').next() == Some(name))
+            })
+            .collect();
+        let mut item = match matches.len() {
+            0 => return Err("not_found_in_file"),
+            1 => {
+                let mut symbol = matches.remove(0);
+                symbol["status"] = "ok".into();
+                symbol
+            }
+            _ => {
+                let candidates: Vec<_> = matches.iter().map(|s| json!({
+                    "kind":s["kind"],"qualified_name":s["qualified_name"],"source_span":s["source_span"]
+                })).collect();
+                json!({"status":"ambiguous","candidates":candidates})
+            }
+        };
+        item["evidence"] = "syntax".into();
+        item["revision"] = self.commit.clone().into();
+        item["language"] = self.language.into();
+        Ok(item)
+    }
+
+    fn text(&self, doc: &FetchedDocument) -> Option<String> {
+        let map = doc.connector_map.as_ref()?;
+        let repo = map.get("repository_id")?.as_u64()?;
+        let branch = map.get("branch")?.as_str()?;
+        let blob = map.get("blob_sha")?.as_str()?;
+        let spans = map.get("sections")?.as_array()?;
+        check_id("source", &doc.source_id).ok()?;
+        let root = format!(
+            "github:repo:{repo}:file:{}:{}",
+            &digest(branch.as_bytes())[7..39],
+            &digest(self.path.as_bytes())[7..]
+        );
+        if doc.document_changed.is_some()
+            || doc.window.is_some()
+            || doc.source_type != "github-file"
+            || doc.project.as_ref() != Some(&self.project)
+            || doc.source_uri != self.uri
+            || doc.root_id != root
+            || branch.is_empty()
+            || repo == 0
+            || map.get("repo")? != repo
+            || map.get("ref")? != branch
+            || map.get("path")? != &self.path
+            || map.get("commit_sha")? != &self.commit
+            || map.get("revision")? != &self.commit
+            || map.get("language")? != self.language
+            || blob.len() != self.commit.len()
+            || spans.len() != doc.records.len()
+            || !(1..=FETCH_MAX_RECORDS as usize).contains(&spans.len())
+        {
+            return None;
+        }
+        let mut text = String::new();
+        let mut line = 1u32;
+        for (row, span) in doc.records.iter().zip(spans) {
+            let start = text.len();
+            let end = start + row.text.len();
+            if end > FETCH_MAX_CONTENT_BYTES as usize
+                || !(1..=4096).contains(&row.text.len())
+                || row.record_uri.is_some()
+                || row.text.contains('\0')
+            {
+                return None;
+            }
+            let location = Location {
+                kind: "code".into(),
+                label: Some(format!("bytes {start}-{end}")),
+                index: Some(line),
+            };
+            let id = digest_json(&(&root, location), Json::Compact);
+            let next = line + u32::try_from(row.text.matches('\n').count()).ok()?;
+            if row.record_id != format!("{id}:0")
+                || row.revision != record_revision(&doc.source_id, &root, &row.record_id, &row.text)
+                || span.get("source_span")?
+                    != &json!({"start_byte":start,"end_byte":end,"start_line":line,
+                    "end_line":next-u32::from(row.text.ends_with('\n'))})
+            {
+                return None;
+            }
+            line = next;
+            text.push_str(&row.text);
+        }
+        let mut hash = Context::new(if blob.len() == 40 {
+            &SHA1_FOR_LEGACY_USE_ONLY
+        } else {
+            &SHA256
+        });
+        hash.update(format!("blob {}\0", text.len()).as_bytes());
+        hash.update(text.as_bytes());
+        (hex::encode(hash.finish().as_ref()) == blob).then_some(text)
+    }
+}

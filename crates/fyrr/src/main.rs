@@ -149,6 +149,11 @@ fn main() -> ExitCode {
         Err(error) => return usage_error(&error),
     };
     match &cli.command {
+        #[cfg(feature = "writer")]
+        Command::Context(args) => {
+            fyrr_reader::cli::context::run_with_definitions(args, fyrr_writer::code::definition)
+        }
+        #[cfg(not(feature = "writer"))]
         Command::Context(args) => fyrr_reader::cli::context::run(args),
         #[cfg(feature = "writer")]
         Command::Handoff(command) => command.run_with_local(fyrr_writer::memory::open_local),

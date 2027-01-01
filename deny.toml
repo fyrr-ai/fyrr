@@ -26,6 +26,11 @@ ignore = [
 ]
 
 [licenses]
+# tree-sitter-typescript 0.23.2: MIT, no advisory in the offline cargo-deny check.
+# tree-sitter-python 0.25.0: MIT, no advisory in the offline cargo-deny check.
+# tree-sitter 0.27.3, tree-sitter-language 0.1.9 and tree-sitter-rust 0.24.2:
+# MIT. streaming-iterator 0.1.9: MIT OR Apache-2.0. No advisory for these
+# packages in the offline cargo-deny check.
 # httpdate 1.0.3: MIT OR Apache-2.0, advisories clear in the offline check.
 # Direct HTTP-date parsing uses the version already carried by Hyper.
 # constant_time_eq 0.6.1: CC0-1.0 OR MIT-0 OR Apache-2.0; no advisory
