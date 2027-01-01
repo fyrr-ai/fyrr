@@ -128,17 +128,26 @@ _BINDINGS = {
 
 
 def _body(node, root):
-    # A def or class name belongs to the enclosing scope. Its parameters
-    # and body have a separate scope.
+    # Parameter names belong to the function, but assignment expressions
+    # in defaults and annotations write in the enclosing scope.
+    walrus = node.parent and node.parent.type == "named_expression"
+    child = None
     while node != root:
         if node.type == "block" and node.parent.type in ("function_definition", "class_definition"):
             return node
-        if node.type == "parameters":
+        if node.type == "parameters" and not walrus:
             return node.parent.child_by_field_name("body")
-        if node.type == "lambda_parameters":
+        if node.type == "lambda_parameters" and not walrus:
             return node.parent
-        node = node.parent
+        if node.type == "lambda" and child == node.child_by_field_name("body"):
+            return node
+        child, node = node, node.parent
     return root
+
+
+def _private_name(node):
+    text = node.text
+    return text and text.startswith(b"__") and not text.endswith(b"__")
 
 
 def _bindings(root, path, tree):
@@ -189,6 +198,11 @@ def _bindings(root, path, tree):
             # run, leaving a builtin or an enclosing name in place.
             if statement.parent == body:
                 sites.append((name.byte_range, next_star))
+    if suffix == ".py" and root.has_error:
+        # A recovered tree can miss writes. Keep explicit import clauses,
+        # but neither infer later uses nor vouch for this file's definitions.
+        tree._recovered = True
+        return None, {}, {}, {}
     pending = captures.get("bind", [])
     # At EOF the grammar can fold a match pattern and body into an
     # assignment's constrained type. Treat every name there as a possible
@@ -268,7 +282,7 @@ def _value_clause(bindings, use, node, root):
     return clause
 
 
-def _import_values(node, children, imports, active, tree):
+def _import_values(node, children, imports, active, tree, in_class):
     # The walk visits siblings right to left. Keep the enclosing scopes
     # instead of climbing back to the module for every identifier.
     while node.start_byte < active[-1][0].start_byte:
@@ -291,6 +305,8 @@ def _import_values(node, children, imports, active, tree):
         return
     for name in children:
         if name.type != "identifier" or name.text not in imports:
+            continue
+        if in_class and _private_name(name):
             continue
         if node.type == "attribute" and node.child_by_field_name("attribute") == name:
             continue
@@ -437,13 +453,17 @@ def syntax(path, root):
     }
     definitions, calls = result.definitions, result.calls
     functions, tagged = set(), set()
-    pending = [root]
+    pending = [(root, False)]
     while pending:
-        node = pending.pop()
+        node, in_class = pending.pop()
+        # Python mangles private names even inside nested method bodies.
+        if grammar == _PYTHON and node.type == "block" and node.parent.type == "class_definition":
+            in_class = True
         children = node.named_children
-        pending.extend(children)
+        for child in children:
+            pending.append((child, in_class))
         if value_imports:
-            _import_values(node, children, value_imports, active, result)
+            _import_values(node, children, value_imports, active, result, in_class)
         if plain and node.type == "attribute":
             obj = node.child_by_field_name("object")
             attr = node.child_by_field_name("attribute")
@@ -453,6 +473,7 @@ def syntax(path, root):
                 and obj.type == "identifier"
                 and obj.text in plain
                 and plain[obj.text] < obj.start_byte
+                and not (in_class and (_private_name(obj) or _private_name(attr)))
             ):
                 # The receiver's SCIP symbol must own the attribute.
                 result._import_clauses[attr.byte_range] = obj.byte_range
@@ -487,6 +508,8 @@ def syntax(path, root):
         target, direct = _callee(node, grammar)
         if target:
             direct = direct and stable and target.text not in rebound
+            if direct and in_class and _private_name(target):
+                direct = False
             calls[target.byte_range] = direct
             if direct and target.text in imports:
                 imported_calls[target.byte_range] = imports[target.text]

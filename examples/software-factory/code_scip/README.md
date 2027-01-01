@@ -129,6 +129,16 @@ must own the definition. This can omit valid module aliases, re-exports,
 quoted annotations and other cross-file attributes.
 
 Competing writes in one scope can invalidate even a same-file reference.
+In [writes.py](fixtures/values/writes.py), `:=` in a parameter default
+rebinds `changed` in the enclosing scope. The lambda body writes its own
+`stable`. Inside a class, the graph withholds imported values and calls
+when Python can mangle the name, as with `__w` in `K`.
+
+If the Python parser reports an error, the graph keeps syntax coverage
+and can still check explicit import clauses. It withholds later imported
+values and references to definitions in that file. For example, the
+parser misses writes in the valid loop in [recovered.py](fixtures/values/recovered.py).
+
 The graph treats names declared `global` or `nonlocal` conservatively
 throughout the file. It does not simulate control flow or dynamic writes.
 Conditional definitions in the same file and package attributes replaced
@@ -147,7 +157,7 @@ use `@sourcegraph/scip-python` 0.6.8 with an empty environment file
 --project-version 1 --environment env.json --output py.scip`. Normalize
 the SCIP metadata's project root to `file:///workspace` before hashing.
 For [values.scip](fixtures/values/values.scip), repeat in a separate empty
-directory with the nine [value fixtures](fixtures/values) and change the
+directory with the eleven [value fixtures](fixtures/values) and change the
 output name to `values.scip`.
 
 The [parity replay](../parity/MATRIX.md) also checks Clang and Go compiler

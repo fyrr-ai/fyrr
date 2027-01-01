@@ -30,6 +30,7 @@ class Syntax:
     _import_clauses: dict[Span, Span | str] = field(default_factory=dict, init=False)
     _import_values: dict[Span, Span] = field(default_factory=dict, init=False)
     _unstable: set[Span] = field(default_factory=set, init=False)
+    _recovered: bool = field(default=False, init=False)
 
 
 @dataclass
@@ -211,9 +212,10 @@ class View:
                     continue
                 # scip-python can reuse the first binding's identity even for
                 # a later definition. Require evidence for each foreign value.
+                target_tree = visible[target[:2]][0]
                 if o.span in calls:
                     module = tree.imported_calls.get(o.span)
-                elif target[2] in visible[target[:2]][0]._unstable:
+                elif target_tree._recovered or target[2] in target_tree._unstable:
                     continue
                 elif o.span in tree._import_clauses:
                     module = tree._import_clauses[o.span]

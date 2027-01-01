@@ -360,6 +360,9 @@ def test_python_import_values():
         (("proofs.py", (73, 87)), service),
         (("proofs.py", (112, 127)), service),
         (("proofs.py", (152, 165)), service),
+        # The import clause survives a parse error. Neither the loop's
+        # bindings nor references to recovered.retry can be confirmed.
+        (("recovered.py", (20, 37)), service),
         # A skipped import can leave the builtin anext or the outer retry.
         (("scopes.py", (22, 35)), alternate),
         (("scopes.py", (56, 61)), service),
@@ -379,6 +382,15 @@ def test_python_import_values():
         (("stars.py", (280, 285)), alternate),  # after the re-import
         (("stars.py", (295, 301)), service),
         (("stars.py", (339, 344)), site(graph, "stars/local().")),
+        (("writes.py", (39, 53)), alternate),
+        (("writes.py", (102, 114)), service),
+        (("writes.py", (135, 151)), service),
+        (("writes.py", (172, 187)), service),
+        # Only the class mangles __w. The default writes changed at module
+        # scope, while the lambda body writes its own local stable.
+        (("writes.py", (329, 332)), service),
+        (("writes.py", (334, 339)), alternate),
+        (("writes.py", (350, 356)), service),
     }
     assert all(e.kind == "reference" for e in graph.edges)
 
