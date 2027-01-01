@@ -26,6 +26,7 @@ ignore = [
 ]
 
 [licenses]
+# tree-sitter-javascript 0.25.0: MIT, no advisory in the offline cargo-deny check.
 # tree-sitter-typescript 0.23.2: MIT, no advisory in the offline cargo-deny check.
 # tree-sitter-python 0.25.0: MIT, no advisory in the offline cargo-deny check.
 # tree-sitter 0.27.3, tree-sitter-language 0.1.9 and tree-sitter-rust 0.24.2:
