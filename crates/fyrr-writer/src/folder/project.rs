@@ -291,6 +291,34 @@ fn tree_id(repository: &str, root: &Identity) -> String {
     id.trim_start_matches("sha256:").to_owned()
 }
 
+// Under the setup lock, an interrupted sibling registration can belong
+// to an older checkout. Leave only well-formed foreign reservations alone.
+// The current tree always goes through reserve and must match its binding.
+fn foreign_reservation(projects: &Path, peer: &Identity, id: &str) -> io::Result<bool> {
+    let pending = slot(projects, &peer.path).with_extension("pending");
+    if !pending.try_exists()? {
+        return Ok(false);
+    }
+    directory(&pending, false)?;
+    let mut entries = fs::read_dir(&pending)?;
+    let Some(entry) = entries.next().transpose()? else {
+        return Ok(false);
+    };
+    let name = entry.file_name();
+    if name == id {
+        return Ok(false);
+    }
+    directory(&entry.path(), false)?;
+    if name.len() != id.len()
+        || !name.as_bytes().iter().all(u8::is_ascii_hexdigit)
+        || entries.next().transpose()?.is_some()
+        || fs::read_dir(entry.path())?.next().transpose()?.is_some()
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(true)
+}
+
 // Only the first explicit repository setup may reserve additional private
 // bindings. Never infer consent from a missing directory on a read. Even an
 // empty path slot (removed worktree state) must not be filled by another tree.
@@ -319,7 +347,10 @@ fn register_linked(
         if root != peer || other != *common || !matches!(head(home, &peer, list), Ok(true)) {
             continue;
         }
-        reserve(projects, &peer, &tree_id(&common.key, &peer))?;
+        let id = tree_id(&common.key, &peer);
+        if !foreign_reservation(projects, &peer, &id)? {
+            reserve(projects, &peer, &id)?;
+        }
     }
     Ok(())
 }

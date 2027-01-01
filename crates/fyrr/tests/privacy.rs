@@ -205,6 +205,24 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     // The other repository can use its own root, but cannot take the
     // removed linked worktree's binding, even if the inode is recycled.
     run_git(&clone, &["worktree", "add", "-q", "--detach", "../linked"]);
+    // Interrupted just before publishing the old sibling. Keep the
+    // reservation intact, but let the new repository use its other trees.
+    let old = only_child(&slots);
+    let staged = old.with_extension("pending");
+    fs::rename(&old, &staged).unwrap();
+    let identity = only_child(&staged);
+    let debris = identity.join("unexpected");
+    fs::write(&debris, "keep").unwrap();
+    refused(init(&clone).env("XDG_STATE_HOME", &isolated));
+    fs::remove_file(debris).unwrap();
+    let output = init(&clone)
+        .env("XDG_STATE_HOME", &isolated)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", common::text(&output));
+    refused(init(&linked).env("XDG_STATE_HOME", &isolated));
+    assert_eq!(only_child(&staged), identity);
+    assert!(!old.exists());
     fs::set_permissions(&linked, fs::Permissions::from_mode(0o000)).unwrap();
     let fresh = init(&clone).output().unwrap();
     fs::set_permissions(&linked, fs::Permissions::from_mode(0o700)).unwrap();
