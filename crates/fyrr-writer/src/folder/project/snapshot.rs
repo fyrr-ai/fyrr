@@ -225,6 +225,8 @@ pub(super) struct Snapshot {
     files: BTreeMap<String, (String, usize)>,
     /// Eligible paths whose file is edited or deleted. Never search these.
     skipped: BTreeSet<String>,
+    /// No commit indexed here had an eligible file yet, so nothing is published.
+    unpublished: bool,
 }
 
 /// Left after this executable has rendered, published and checked a commit.
@@ -374,6 +376,7 @@ fn collect(
             revision: revision.to_owned(),
             files,
             skipped,
+            unpublished: false,
         },
         documents,
     ))
@@ -447,6 +450,10 @@ impl Snapshot {
 
     pub(super) fn skipped(&self) -> &BTreeSet<String> {
         &self.skipped
+    }
+
+    pub(super) fn unpublished(&self) -> bool {
+        self.unpublished
     }
 
     /// Check one hit against the committed bytes, rendered again. Returns its
@@ -584,8 +591,8 @@ pub(super) async fn refresh(index: &Index) -> Result<Snapshot> {
     {
         return Ok(snapshot);
     }
-    let (snapshot, mut next) = Box::pin(publish(index, origin, None)).await?;
-    if let Some(inputs) = inputs {
+    let (snapshot, next) = Box::pin(publish(index, origin, None)).await?;
+    if let (Some(inputs), Some(mut next)) = (inputs, next) {
         next.inputs = inputs;
         if receipt.as_ref() != Some(&next) {
             // Losing the receipt only costs the next search a full scan.
@@ -596,17 +603,18 @@ pub(super) async fn refresh(index: &Index) -> Result<Snapshot> {
 }
 
 /// Scan the whole commit and confirm that exactly this tree is served. With a
-/// receipt, confirm its publication instead of rendering and publishing.
+/// receipt, confirm its publication instead of rendering and publishing. An
+/// index that never had a file to publish leaves no receipt.
 #[allow(clippy::print_stderr)]
 async fn publish(
     index: &Index,
     origin: Origin,
     receipt: Option<&Receipt>,
-) -> Result<(Snapshot, Receipt)> {
+) -> Result<(Snapshot, Option<Receipt>)> {
     let (project, loaded) = (&index.project, &index.loaded);
     let (current, config) = (reopen(project)?, loaded.config.clone());
     let render = receipt.is_none();
-    let (snapshot, documents) =
+    let (mut snapshot, documents) =
         tokio::task::spawn_blocking(move || collect(&current, &config, origin, render))
             .await
             .map_err(|_| WriterError::RuntimeUnavailable)??;
@@ -636,6 +644,11 @@ async fn publish(
                 .await?;
         (end, scanned, published)
     };
+    if render && snapshot.files.is_empty() && unpublished(index, &cursor).await? {
+        reopen(project)?;
+        snapshot.unpublished = true;
+        return Ok((snapshot, None));
+    }
     let confirmed = receipt.map(|receipt| receipt.publication_id.as_str());
     let mut manifest = served(loaded, &snapshot.revision, rows, confirmed).await?;
     // Only a new publication replaces a copy. A scan of an unchanged commit,
@@ -658,7 +671,33 @@ async fn publish(
         publication_id: manifest.publication_id,
         rows,
     };
-    Ok((snapshot, receipt))
+    Ok((snapshot, Some(receipt)))
+}
+
+/// Whether nothing was ever published here, after an empty tree was confirmed
+/// at `cursor`. Any sign of a lost publication is an error, never an empty index.
+async fn unpublished(index: &Index, cursor: &str) -> Result<bool> {
+    let (project, loaded) = (&index.project, &index.loaded);
+    let unavailable = WriterError::PublicationUnavailable;
+    let head = fyrr_storage::optional_head(&loaded.config)
+        .await?
+        .ok_or(unavailable)?;
+    if head.content.is_some() {
+        return Ok(false);
+    }
+    // Only a verified publication leaves a receipt.
+    let receipt = project.state.join("snapshot.json").symlink_metadata();
+    if !receipt.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        || head.namespace != loaded.config.namespace.name
+        || head.recovering
+        || !head.rejected_envelope_ids.is_empty()
+    {
+        return Err(unavailable);
+    }
+    // Without content, this also requires a cursor that names no envelope.
+    let revision = project.revision.as_deref().ok_or(unavailable)?;
+    crate::python::check_git_snapshot(loaded, RENDERERS, revision, cursor).await?;
+    Ok(true)
 }
 
 /// The served manifest, if it holds exactly the `rows` of this commit. With

@@ -95,6 +95,12 @@ impl Index {
         mut request: QueryRequest,
     ) -> Result<String, &'static str> {
         let tree = self.refresh().await.map_err(WriterError::as_str)?;
+        if tree.unpublished() {
+            // An answer names its publication, and there is none yet.
+            return Err(
+                "this commit has no eligible text file to search; commit one, then search again",
+            );
+        }
         let config = &self.loaded.config;
         let mut reader = PreparedReader::open(config)
             .await

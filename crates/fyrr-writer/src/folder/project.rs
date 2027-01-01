@@ -1,7 +1,7 @@
 //! Private state for a Git repository and each of its linked worktrees.
 use super::{Root, state_base};
 use fyrr_core::exit;
-use fyrr_core::limits::{Json, digest_json};
+use fyrr_core::limits::{Json, digest_json, mcp::MAX_SEARCH_LIMIT};
 use fyrr_storage::{is_private_directory, private_directory};
 use rustix::fs::{Access, access};
 use std::env;
@@ -560,6 +560,10 @@ pub fn search(args: &fyrr_reader::cli::SearchArgs) -> ExitCode {
         _ if open().is_err() => {
             eprintln!("error: configuration_invalid");
             return ExitCode::from(exit::CONFIG);
+        }
+        _ if !args.limit_in_range() => {
+            eprintln!("error: --limit must be from 1 to {MAX_SEARCH_LIMIT}");
+            return ExitCode::from(exit::USAGE);
         }
         _ => {
             eprintln!("error: pass a valid query to fyrr search in this worktree");

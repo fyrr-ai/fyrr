@@ -311,7 +311,7 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     assert_eq!(search(&repo, "platby.rs"), published);
     let data = state.join("index/namespaces/folder/dataset.lance/data");
     // Any replaced file gets another inode or modification time.
-    let stored = || {
+    let stored_in = |state: &Path| {
         let mut files = std::collections::BTreeSet::new();
         let mut directories = vec![state.join("index")];
         while let Some(directory) = directories.pop() {
@@ -326,6 +326,7 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         }
         files
     };
+    let stored = || stored_in(&state);
     let mut first = stored();
     first.retain(|(path, ..)| path.starts_with(&data));
     assert!(!first.is_empty());
@@ -631,6 +632,86 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     run_git(&repo, &["init", "-q"]);
     refused(&mut init(&repo));
     assert_eq!(fs::read_dir(&projects).unwrap().count(), 3);
+
+    // Commits without an eligible text file publish nothing. Setup reports
+    // that, search explains it, and repeating either writes nothing.
+    let plain = home.join("plain");
+    fs::create_dir(&plain).unwrap();
+    run_git(&plain, &["init", "-q"]);
+    let base = home.join("plain-state");
+    let run = |args: &[&str]| {
+        let mut command = command(&plain);
+        let output = command.env("XDG_STATE_HOME", &base).args(args).output();
+        let output = output.unwrap();
+        assert_clean(&sentinels, &output, &sandbox, "commit without text");
+        let (stdout, stderr) = common::text(&output);
+        (output.status.code(), stdout, stderr)
+    };
+    let failed = |error: &str| (Some(1), String::new(), format!("error: {error}\n"));
+    let no_text = "this commit has no eligible text file to search; commit one, then search again";
+    for (path, data) in [
+        ("", ""),
+        ("empty.txt", ""),
+        ("image.bin", "a\0b"),
+        (".env", "apricot"),
+    ] {
+        if !path.is_empty() {
+            fs::write(plain.join(path), data).unwrap();
+            run_git(&plain, &["add", "-f", path]);
+        }
+        commit(&plain);
+        let (code, summary, stderr) = run(&["init"]);
+        assert_eq!(code, Some(0), "{path}: {stderr}");
+        assert!(summary.contains("(0 files)"));
+        assert!(summary.contains("Commit an eligible text file"));
+        let state = only_child(&only_child(&base.join("fyrr/mcp/projects")));
+        let before = stored_in(&state);
+        assert_eq!(run(&query), failed(no_text));
+        assert_eq!(run(&["init"]), (Some(0), summary, String::new()));
+        assert_eq!(stored_in(&state), before);
+        assert!(!state.join("snapshot.json").exists());
+    }
+    let state = only_child(&only_child(&base.join("fyrr/mcp/projects")));
+    for limit in ["0", "76", "99999999999"] {
+        let (code, _, stderr) = run(&["search", "apricot", "--limit", limit]);
+        assert_eq!(code, Some(2));
+        assert_eq!(stderr, "error: --limit must be from 1 to 75\n");
+    }
+    assert!(run(&["search", " "]).2.contains("pass a valid query"));
+    // A receipt proves an earlier publication, so this one was lost.
+    let receipt = state.join("snapshot.json");
+    fs::write(&receipt, "{}").unwrap();
+    for args in [&["init"][..], &query] {
+        assert_eq!(run(args), failed("publication_unavailable"));
+    }
+    fs::remove_file(&receipt).unwrap();
+    // The first text file is published, and so is the deletion of the last one.
+    let hits = || {
+        let (code, stdout, stderr) = run(&query);
+        assert_eq!(code, Some(0), "{stderr}");
+        let answer: fyrr_core::mcp::SearchOutput = serde_json::from_str(&stdout).unwrap();
+        answer.hits.len()
+    };
+    fs::write(plain.join("first.txt"), "apricot").unwrap();
+    run_git(&plain, &["add", "first.txt"]);
+    commit(&plain);
+    assert_eq!(hits(), 1);
+    run_git(&plain, &["rm", "-q", "first.txt"]);
+    commit(&plain);
+    assert_eq!(hits(), 0);
+    // Losing that publication is no return to an index without one.
+    let head = state.join("index/namespaces/folder/head.json");
+    let mut lost: serde_json::Value = serde_json::from_slice(&fs::read(&head).unwrap()).unwrap();
+    lost["content"] = serde_json::Value::Null;
+    fs::write(&head, lost.to_string()).unwrap();
+    for _ in 0..2 {
+        for args in [&["init"][..], &query] {
+            let (code, stdout, stderr) = run(args);
+            assert_eq!((code, stdout.as_str()), (Some(1), ""));
+            assert!(!stderr.contains(no_text));
+        }
+        let _ = fs::remove_file(&receipt);
+    }
     run_git(&home, &["init", "-q"]);
     refused(&mut init(&home));
     refused(&mut init(&home.join(".git")));

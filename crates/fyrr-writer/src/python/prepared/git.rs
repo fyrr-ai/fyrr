@@ -559,13 +559,31 @@ mod tests {
         linked.config.storage = other.storage;
         commit::create(&linked.config).await.unwrap();
         let blocked = directory.join("namespaces/folder/publications");
-        std::fs::write(&blocked, []).unwrap();
-        assert!(
-            Box::pin(sync_git_snapshot(&linked, old, &a, first.clone()))
-                .await
-                .is_err()
-        );
-        std::fs::remove_file(blocked).unwrap();
+        // Before any publication an empty tree confirms only its commit. It
+        // also abandons an interrupted A.
+        let c = "c".repeat(40);
+        for _ in 0..2 {
+            let empty = Box::pin(sync_git_snapshot(&linked, old, &c, vec![])).await;
+            let (end, published) = empty.unwrap();
+            assert!(!published);
+            let peek = async || CursorLease::peek(&linked.config, SOURCE, KIND).await;
+            let confirmed = peek().await.unwrap().unwrap();
+            assert!(confirmed.last.is_none());
+            let replay = Box::pin(sync_git_snapshot(&linked, old, &c, vec![])).await;
+            assert_eq!(replay, Ok((end.clone(), false)));
+            assert_eq!(peek().await.unwrap().unwrap(), confirmed);
+            let check = async |end| crate::python::check_git_snapshot(&linked, old, &c, end).await;
+            check(&end).await.unwrap();
+            std::fs::write(&blocked, []).unwrap();
+            assert!(
+                Box::pin(sync_git_snapshot(&linked, old, &a, first.clone()))
+                    .await
+                    .is_err()
+            );
+            // The cursor names A now, which nothing serves.
+            assert!(check(&end).await.is_err());
+            std::fs::remove_file(&blocked).unwrap();
+        }
         Box::pin(sync_git_snapshot(&linked, old, &b, next.clone()))
             .await
             .unwrap();
@@ -581,7 +599,6 @@ mod tests {
         );
         sync(&a, first).await.unwrap();
         assert_eq!(head().await, back);
-        let c = "c".repeat(40);
         sync(&c, vec![]).await.unwrap();
         assert_eq!(rows(config, &head().await).await.num_rows(), 0);
         assert_eq!(

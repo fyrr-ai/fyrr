@@ -97,6 +97,12 @@ impl SearchArgs {
         .map_err(|_| InvalidArgument)
     }
 
+    /// Whether `--limit` is one that [`Self::request`] can pass to a search.
+    #[cfg(feature = "writer-support")]
+    pub fn limit_in_range(&self) -> bool {
+        (1..=fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize).contains(&self.limit)
+    }
+
     /// Keep a private one-shot answer buffered until the caller checks the
     /// source files and the reader rechecks the publication and its grants.
     /// The answer reports `skipped` files that the request already filters out.
