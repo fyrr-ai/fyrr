@@ -27,6 +27,7 @@ fyrr reader search "refund policy" --limit 5
 | You want to | Go to |
 | --- | --- |
 | Validate or inspect the configuration | [`fyrr config`](#fyrr-config) |
+| Set up private state for a Git worktree | [`fyrr init`](#fyrr-init) (needs v0.3.0) |
 | Search one local folder from an agent | [`fyrr mcp`](#fyrr-mcp) (needs v0.3.0) |
 | Give a worker cited passages from a shared reader | [`fyrr context`](#fyrr-context) (needs v0.3.0) |
 | Save a private task note or send a finding to a worker | [`fyrr remember`](#fyrr-remember), [`fyrr send`](#fyrr-send), [`fyrr recall`](#fyrr-recall) (needs v0.3.0) |
@@ -43,7 +44,7 @@ fyrr reader search "refund policy" --limit 5
 ## Global options and exit codes
 
 - **`--config FILE`**, or the variable `FYRR_CONFIG`, names the configuration file. The
-  default is `fyrr.toml`. The `mcp`, `context`, `remember`, `send` and `recall` commands ignore this file.
+  default is `fyrr.toml`. The `init`, `mcp`, `context`, `remember`, `send` and `recall` commands ignore this file.
 - **`fyrr --version`** prints the version and the build: `full build` or
   `reader-only build`.
 - **`--help`** works on every command.
@@ -64,6 +65,45 @@ storage operation to that private file. See
 
 Words such as *serving head*, *publication*, *envelope* and *lease holder* (the committer)
 are explained in [How fyrr works](architecture.md#terms).
+
+## `fyrr init`
+
+**Needs v0.3.0.** Run the full binary from the root of a Git worktree or any
+subdirectory. You need Git 2.36 or newer on `PATH` for
+`git worktree list --porcelain -z`. No Python environment is required.
+
+Use a regular checkout or a linked worktree. Submodules and checkouts made
+with `--separate-git-dir` are unsupported. The worktree and Git common
+directory need UTF-8 paths and a filesystem that reports directory creation
+times. Setup skips siblings with non-UTF-8 paths.
+
+| Command | Effect |
+| --- | --- |
+| `init` | Creates or checks private repository and worktree directories. Learning stays off. |
+
+Run `fyrr init` once for a new repository. This also reserves private
+directories for your existing, readable linked worktrees with verified
+local commits. They share repository state under
+`$XDG_STATE_HOME/fyrr/mcp/repositories`. Each has its own directory under
+`$XDG_STATE_HOME/fyrr/mcp/projects`. If setup stops midway, rerun
+`fyrr init` from any of those worktrees. Reads never register worktrees or
+restore removed directories. For an older setup or a worktree added later,
+run `fyrr init` in that worktree.
+
+Removing a linked worktree leaves the shared directory intact. A separate
+clone at a new path gets its own repository state.
+
+Keep the state directory (by default `~/.local/state`) outside the worktrees.
+Setup refuses your home directory and its parents as worktree roots. If
+another directory replaces the worktree or Git common directory at the same
+path, setup refuses to reuse its state. This includes deleting and recreating
+a worktree at the same path. A stale sibling at that path does not block
+setup in another checkout. Moving a repository and running
+`git worktree repair` does not transfer its state. Restore the original
+directory or choose a new path for the new checkout.
+
+This command does not index files, start a service or change client settings.
+For local folder search, see [`fyrr mcp`](#fyrr-mcp).
 
 ## `fyrr mcp`
 

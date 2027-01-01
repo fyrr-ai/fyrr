@@ -12,6 +12,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+pub mod project;
+
 const EXCLUDES: &str = ".git node_modules .venv target .env* *.env .ssh .gnupg \
     id_rsa* id_dsa* id_ecdsa* id_ed25519* *.pem *.key *.p12 *.pfx *.ppk *.p8 *.der *.asc";
 
@@ -73,13 +75,17 @@ fn elect(lock: &File, path: &Path) -> io::Result<bool> {
     }
 }
 
-fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, String, bool)> {
-    let folder = &root.path;
-    let base = std::env::var_os("XDG_STATE_HOME")
+fn state_base(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home.join(".local/state"))
-        .join("fyrr/mcp");
+        .join("fyrr/mcp")
+}
+
+fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, String, bool)> {
+    let folder = &root.path;
+    let base = state_base(home);
     private_directory(&base)?;
     let base = base.canonicalize()?;
     if folder.starts_with(&base) || base.to_str().is_none() {
