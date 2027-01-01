@@ -151,6 +151,52 @@ def test_typescript():
     assert graph.walk(target, incoming=True) == uses[1:]
 
 
+def test_typescript_reads():
+    folder = FIX / "ts_values"
+    pins = json.loads((folder / "sha256.json").read_bytes())
+    sources = {p: (folder / p).read_bytes() for p in ("paint.ts", "colors.ts")}
+    stamp = Stamp("palette", pins["tsconfig.json"], pins["package.json"])
+    for path in ("tsconfig.json", "package.json"):
+        assert digest((folder / path).read_bytes()) == pins[path]
+    build = stamp, pins, pins["values.scip"], (folder / "values.scip").read_bytes()
+    index = load(stamp, sources, parse, artifact=build)
+    graph = view(index, stamp)
+    sample = site(graph, "/sample().")
+    dusk = site(graph, "/dusk.")
+    ink = site(graph, "/ink.")
+    hue = site(graph, "/hue0:")
+    # Byte offsets after the emoji. SCIP also binds the imports, typeof,
+    # writes and the shadowed parameter's property to the same definitions.
+    expected = [
+        Edge(sample, (APP, "paint.ts", span), target, "reference")
+        for span, target in [
+            ((202, 207), dusk),
+            ((293, 298), dusk),
+            ((308, 312), dusk),
+            ((314, 317), ink),
+            ((318, 321), hue),
+        ]
+    ]
+    assert set(expected) < set(graph.edges)
+    assert graph.typescript_reads == expected
+    for hidden in sources:
+        limited = View({APP: index}, {APP: stamp}, lambda _, path, deny=hidden: path != deny)
+        assert not limited.typescript_reads
+    for field in ("revision", "config", "dependencies"):
+        assert not view(index, replace(stamp, **{field: "changed"})).typescript_reads
+    assert not view(load(stamp, sources, parse), stamp).typescript_reads
+
+    # Drop the namespace occurrence and mark the object as WriteAccess.
+    # Neither member can stand on its property binding alone.
+    _, occurrences = index.documents["paint.ts"]
+    occurrences[:] = [
+        replace(o, reference_roles=4) if o.span == (314, 317) else o
+        for o in occurrences
+        if o.span != (300, 307)
+    ]
+    assert view(index, stamp).typescript_reads == expected[:2]
+
+
 def chain():
     indexes = {}
     for project, pins in [(APP, {BRIDGE: A}), (BRIDGE, {SERVICE: A}), (SERVICE, {})]:

@@ -177,6 +177,37 @@ def _bindings(root, path):
     return {name for name, count in counts.items() if count > 1}, imports, clauses
 
 
+_TS_VALUES = Query(
+    _TS,
+    """
+    (ambient_declaration) @ambient
+    (variable_declarator value: (_) @value)
+    (return_statement (array (_) @value))
+    """,
+)
+
+
+def ts_values(path, root):
+    # Match the entire expression. Descending into arbitrary children
+    # would include assignment targets, updates and type annotations.
+    values: dict[Span, Span | None] = {}
+    if root.has_error or path.endswith(".d.ts"):
+        return values
+    captures = QueryCursor(_TS_VALUES).captures(root)
+    if "ambient" in captures:
+        return values
+    for node in captures.get("value", ()):
+        if node.type == "identifier":
+            values[node.byte_range] = None
+        elif node.type == "member_expression" and not node.child_by_field_name("optional_chain"):
+            obj = node.child_by_field_name("object")
+            prop = node.child_by_field_name("property")
+            if obj and obj.type == "identifier" and prop and prop.type == "property_identifier":
+                values[obj.byte_range] = None
+                values[prop.byte_range] = obj.byte_range
+    return values
+
+
 def parse(path, data):
     grammar = GRAMMARS.get(Path(path).suffix)
     return Parser(grammar).parse(data).root_node if grammar else None

@@ -2,7 +2,7 @@
 
 from array import array
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO
 from pathlib import PurePosixPath
@@ -96,6 +96,8 @@ class Occurrence:
     definition: bool
     enclosing: Span | None
     function: bool
+    # Role flags qualify a read without changing occurrence identity.
+    reference_roles: int = field(default=0, kw_only=True, compare=False, repr=False)
 
 
 def decode(data, sources, digests, artifact_digest):
@@ -145,14 +147,22 @@ def decode(data, sources, digests, artifact_digest):
             require(not o.items.keys() & {8, 9, 10, 11})
             token = span(o.one(1))
             symbol = o.one(2)
-            definition = bool(o.one(3, 0) & 1)
+            roles = o.one(3, 0)
+            definition = bool(roles & 1)
             enclosing = span(o.one(7)) if o.one(7) else None
             if not symbol or token[0] == token[1]:
                 continue
             if enclosing and definition:
                 require(enclosing[0] <= token[0] and token[1] <= enclosing[1])
             occurrences.append(
-                Occurrence(token, symbol.decode(), definition, enclosing, symbol in functions)
+                Occurrence(
+                    token,
+                    symbol.decode(),
+                    definition,
+                    enclosing,
+                    symbol in functions,
+                    reference_roles=0 if definition else roles,
+                )
             )
         # Multiple compiler identities on one token cannot prove a unique edge.
         counts = Counter(o.span for o in occurrences)
