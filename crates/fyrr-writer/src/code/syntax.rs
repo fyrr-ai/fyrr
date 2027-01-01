@@ -34,7 +34,9 @@ fn kind(node: Node<'_>, javascript: bool) -> Option<&'static str> {
         "function_signature_item"
         | "method_definition"
         | "method_signature"
-        | "abstract_method_signature" => "method",
+        | "abstract_method_signature"
+        | "method_declaration"
+        | "method_elem" => "method",
         "interface_declaration" => "interface",
         "impl_item" => "impl",
         "struct_item" => "struct",
@@ -44,10 +46,27 @@ fn kind(node: Node<'_>, javascript: bool) -> Option<&'static str> {
         "module" if node.child_by_field_name("name").is_some() => "module",
         "union_item" => "union",
         "enum_item" | "enum_declaration" => "enum",
-        "type_item" | "type_alias_declaration" => "type",
+        "type_item" | "type_alias_declaration" | "type_spec" | "type_alias" => "type",
         "macro_definition" => "macro",
         _ => return None,
     })
+}
+
+/// The type that a Go method belongs to, also for `*Cup[T]`.
+fn receiver(method: Node<'_>) -> Option<Node<'_>> {
+    let list = method.child_by_field_name("receiver")?;
+    let mut target = list
+        .named_children(&mut list.walk())
+        .find(|child| child.kind() == "parameter_declaration")?
+        .child_by_field_name("type")?;
+    if target.kind() == "pointer_type" {
+        // A comment can precede the type.
+        target = target.named_children(&mut target.walk()).last()?;
+    }
+    if target.kind() == "generic_type" {
+        target = target.child_by_field_name("type")?;
+    }
+    (target.kind() == "type_identifier" && target.byte_range().len() <= 256).then_some(target)
 }
 
 pub(super) fn definitions(
@@ -110,25 +129,52 @@ pub(super) fn definitions(
 
     let mut symbols = Vec::with_capacity(declarations.len());
     let mut scopes: Vec<(usize, String, &str)> = Vec::new();
-    for (node, mut kind) in declarations {
+    for (mut node, mut kind) in declarations {
         if Instant::now() >= deadline {
             return Err(Reason::ParseLimit);
         }
-        let start = node.start_byte();
+        let mut start = node.start_byte();
         while scopes.last().is_some_and(|scope| scope.0 <= start) {
             scopes.pop();
         }
         let field = if kind == "impl" { "type" } else { "name" };
         let name = node.child_by_field_name(field).ok_or(Reason::SymbolLimit)?;
         let local = &source[name.byte_range()];
-        // A function assigned to a variable keeps its body in the value.
-        let function = match node.kind() {
-            "variable_declarator" => node.child_by_field_name("value"),
-            _ => Some(node),
-        };
-        let stop = function
-            .and_then(|function| function.child_by_field_name("body"))
-            .map_or(node.end_byte(), |body| body.start_byte());
+        let mut body = node.child_by_field_name("body");
+        let mut parent = scopes.last().map(|(_, qualified, _)| qualified.as_str());
+        match node.kind() {
+            "method_declaration" => {
+                let target = receiver(node).ok_or(Reason::SymbolLimit)?;
+                parent = Some(&source[target.byte_range()]);
+            }
+            "type_spec" | "type_alias" => {
+                if let Some(target) = node.child_by_field_name("type") {
+                    match target.kind() {
+                        "struct_type" => kind = "struct",
+                        "interface_type" => kind = "interface",
+                        _ => {}
+                    }
+                    if kind != "type" {
+                        body = target.child(1);
+                    }
+                }
+                // A standalone declaration includes `type`, a spec in a group does not.
+                if node.prev_sibling().is_some_and(|s| s.kind() == "type")
+                    && let Some(declaration) = node.parent()
+                {
+                    node = declaration;
+                    start = node.start_byte();
+                }
+            }
+            "variable_declarator" => {
+                // A function assigned to a variable keeps its body in the value.
+                body = node
+                    .child_by_field_name("value")
+                    .and_then(|function| function.child_by_field_name("body"));
+            }
+            _ => {}
+        }
+        let stop = body.map_or(node.end_byte(), |body| body.start_byte());
         let signature = &source[start..stop];
         if local.len() > 256 || signature.len() > 768 || scopes.len() >= 16 {
             return Err(Reason::SymbolLimit);
@@ -141,7 +187,6 @@ pub(super) fn definitions(
         {
             kind = "method";
         }
-        let parent = scopes.last().map(|(_, qualified, _)| qualified);
         let qualified = parent.map_or_else(|| local.to_owned(), |p| format!("{p}.{local}"));
         let end = node.end_position();
         symbols.push((

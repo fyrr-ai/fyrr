@@ -313,8 +313,8 @@ jq -nc --arg uri "$FILE_URI" '{file_uri:$uri,definition:"Cup.brew"}' | fyrr cont
 
 This makes the same single strong file request. The name stays on the client.
 The client checks the complete delivered text against the indexed Git blob
-and parses Rust, Python, TypeScript, TSX, JavaScript (`.js`, `.mjs`, `.cjs`)
-or JSX. It needs the GitHub connector's code locations, but not its `code`
+and parses Rust, Python, TypeScript, TSX, JavaScript (`.js`, `.mjs`, `.cjs`),
+JSX or Go. It needs the GitHub connector's code locations, but not its `code`
 extra. It never follows a cursor. The first response must fit in
 32 records and 64 KiB of text.
 

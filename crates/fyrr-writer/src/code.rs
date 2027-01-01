@@ -95,6 +95,7 @@ pub fn definition(uri: &str, name: String) -> Option<Lookup> {
         "tsx" => ("tsx", tree_sitter_typescript::LANGUAGE_TSX),
         "js" | "mjs" | "cjs" => ("javascript", tree_sitter_javascript::LANGUAGE),
         "jsx" => ("jsx", tree_sitter_javascript::LANGUAGE),
+        "go" => ("go", tree_sitter_go::LANGUAGE),
         _ => return None,
     };
     let file = File {

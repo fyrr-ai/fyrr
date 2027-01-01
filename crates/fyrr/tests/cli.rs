@@ -622,6 +622,57 @@ async fn context_definition_uses_one_complete_file() {
         );
         assert_eq!(find("cup"), json!({"status":"not_found_in_file"}));
     }
+    let source = "// č\r\npackage tea\r\ntype Čaj[T any] struct{}\r\ntype (\r\n\tPot interface{ Brew(č T) error }\r\n\
+        \tMug = Čaj[int]\r\n)\r\nfunc (c *Čaj[T]) Brew() { type Leaf int }\r\nfunc (m Mug) pour() {}\r\nfunc Brew() {}\r\n";
+    let uri = uri_of("cup.go");
+    let blob = "d6fba5e41e29104e0ed5beb5480c0fb5613c1b6b";
+    let reply = file(&uri, "cup.go", "go", blob, &[(1, source.into())]);
+    let go = |name| read(json!({"file_uri":uri,"definition":name}), &reply).1;
+    for (name, kind, parent, signature, line) in [
+        ("Čaj", "struct", None, "type Čaj[T any] struct", 3),
+        ("Pot", "interface", None, "Pot interface", 5),
+        ("Pot.Brew", "method", Some("Pot"), "Brew(č T) error", 5),
+        ("Mug", "type", None, "Mug = Čaj[int]", 6),
+        (
+            "Čaj.Brew",
+            "method",
+            Some("Čaj"),
+            "func (c *Čaj[T]) Brew()",
+            8,
+        ),
+        ("Leaf", "type", Some("Čaj.Brew"), "type Leaf int", 8),
+        ("pour", "method", Some("Mug"), "func (m Mug) pour()", 9),
+    ] {
+        let item = go(name);
+        let start = source.find(signature).unwrap();
+        assert_eq!(
+            [
+                &item["status"],
+                &item["language"],
+                &item["kind"],
+                &item["signature"]
+            ],
+            ["ok", "go", kind, signature],
+            "{name}"
+        );
+        assert_eq!(item["enclosing_symbol"], json!(parent), "{name}");
+        assert_eq!(item["source_span"]["start_byte"], start, "{name}");
+        assert_eq!(item["source_span"]["start_line"], line, "{name}");
+    }
+    let brew = go("Brew");
+    let rows = brew["candidates"].as_array().unwrap();
+    let names: Vec<_> = rows.iter().map(|s| &s["qualified_name"]).collect();
+    assert_eq!(names, ["Pot.Brew", "Čaj.Brew", "Brew"]);
+    let blob = "1ff80e7a04d48af0b0e2819231974fa8b1acdb87";
+    let broken = file(
+        &uri,
+        "cup.go",
+        "go",
+        blob,
+        &[(1, "package tea\nfunc Brew() {}\nfunc (".into())],
+    );
+    let (_, item) = read(json!({"file_uri":uri,"definition":"Brew"}), &broken);
+    assert_eq!(item, json!({"status":"incomplete"}));
     response["next_cursor"] = json!("more");
     assert_eq!(find("Cup", &response), json!({"status":"incomplete"}));
     response["next_cursor"] = Value::Null;
