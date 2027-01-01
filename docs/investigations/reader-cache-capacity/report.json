@@ -1,0 +1,46 @@
+{
+  "date": "2027-01-01",
+  "commit": "f1fa554992062195bfc17d92a2fb4ff8825ae789",
+  "hardware": "Intel Core i9-12900H, 20 logical CPUs, Linux x86_64",
+  "storage": "Local store and populated mirror on one ext4 device",
+  "corpus": {"rows": 1000000, "dimensions": 1024, "fragments": 154, "vector_segments": 66, "text_segments": 64, "automatic_compactions": 39, "index_bytes": 413259948},
+  "limits": {"reader_mib": 6144, "mirror_gib": 20, "needed_index_mib": 448, "needed_metadata_mib": 256, "reserved_mib": 880},
+  "samples": {"blocks": 3, "clients": 16, "per_search_per_block_per_cache": {"warm": 32, "serial": 250, "concurrent": 240}, "search_query_pairs": 846, "replies": 23490, "hits": 234900},
+  "store": {"gets": 41087, "startup_gets": 96, "startup_bytes_per_reader": 208471, "phase_gets": 40991, "keys": 21078, "heads": 19913, "phase_payload_bytes": 0},
+  "stock": {"bm25_concurrent_disk_bytes": 53248, "hybrid_concurrent_disk_bytes": 282624, "ann_hits_1": 66715.424, "ann_hits_2": 66751.052, "ann_hits_3": 681.676, "hybrid_hits_1": 988.892, "hybrid_hits_2": 1132.808, "hybrid_hits_3": 67057.632},
+  "capacity": [
+    {"cache": "stock", "index_mib": 560, "metadata_mib": 320, "peak_mib": 1254.8, "timed_disk_bytes": 335872, "warm_disk_bytes": 1937408, "startup_gets": 21, "warm_gets": 579},
+    {"cache": "100", "index_mib": 560, "metadata_mib": 320, "peak_mib": 1283.9, "timed_disk_bytes": 0, "warm_disk_bytes": 0, "startup_gets": 21, "warm_gets": 579},
+    {"cache": "50", "index_mib": 280, "metadata_mib": 160, "peak_mib": 1173.8, "timed_disk_bytes": 0, "warm_disk_bytes": 0, "startup_gets": 18, "warm_gets": 579},
+    {"cache": "25", "index_mib": 140, "metadata_mib": 80, "peak_mib": 1063.7, "timed_disk_bytes": 0, "warm_disk_bytes": 0, "startup_gets": 18, "warm_gets": 582},
+    {"cache": "10", "index_mib": 56, "metadata_mib": 32, "peak_mib": 922.4, "timed_disk_bytes": 0, "warm_disk_bytes": 0, "startup_gets": 18, "warm_gets": 582}
+  ],
+  "searches": [
+    {"search": "bm25", "cache": "stock", "p50_ms": [16.588597, 18.782045, 16.824799], "p50_ms_median": 16.824799, "p95_ms": [25.051214, 29.859495, 27.303143], "p95_ms_median": 27.303143, "qps": [285.545585, 246.897509, 270.309063], "qps_median": 270.309063, "serial_mib": 0.201459, "concurrent_mib": 0.181069, "serial_gets": 1500, "concurrent_gets": 956},
+    {"search": "bm25", "cache": "100", "p50_ms": [16.546165, 17.97927, 22.326761], "p50_ms_median": 17.97927, "p95_ms": [29.586598, 31.248103, 40.08187], "p95_ms_median": 31.248103, "qps": [272.16056, 256.26135, 188.436503], "qps_median": 256.26135, "serial_mib": 0.201459, "concurrent_mib": 0.181069, "serial_gets": 1500, "concurrent_gets": 1000},
+    {"search": "bm25", "cache": "50", "p50_ms": [18.070175, 19.897332, 19.023756], "p50_ms_median": 19.023756, "p95_ms": [26.3816, 28.239979, 27.105433], "p95_ms_median": 27.105433, "qps": [335.869505, 278.471887, 296.446052], "qps_median": 296.446052, "serial_mib": 1.474432, "concurrent_mib": 0.436556, "serial_gets": 1500, "concurrent_gets": 1115},
+    {"search": "bm25", "cache": "25", "p50_ms": [17.957492, 21.365484, 20.750252], "p50_ms_median": 20.750252, "p95_ms": [26.291237, 30.099473, 30.521744], "p95_ms_median": 30.099473, "qps": [330.803438, 210.832408, 214.36771], "qps_median": 214.36771, "serial_mib": 2.031798, "concurrent_mib": 1.199604, "serial_gets": 1500, "concurrent_gets": 1150},
+    {"search": "bm25", "cache": "10", "p50_ms": [18.811655, 21.09212, 21.768188], "p50_ms_median": 21.09212, "p95_ms": [27.760274, 26.916355, 30.24685], "p95_ms_median": 27.760274, "qps": [307.119242, 211.542767, 201.449882], "qps_median": 211.542767, "serial_mib": 2.240935, "concurrent_mib": 1.380712, "serial_gets": 1500, "concurrent_gets": 1201},
+    {"search": "ann", "cache": "stock", "p50_ms": [915.990398, 988.869627, 45.502007], "p50_ms_median": 915.990398, "p95_ms": [1012.401125, 1159.610618, 50.824645], "p95_ms_median": 1012.401125, "qps": [60.936291, 58.707918, 69.420373], "qps_median": 60.936291, "serial_mib": 225.767519, "concurrent_mib": 3.566528, "serial_gets": 1515, "concurrent_gets": 1138},
+    {"search": "ann", "cache": "100", "p50_ms": [924.60566, 972.859862, 70.534616], "p50_ms_median": 924.60566, "p95_ms": [1034.618414, 1132.011294, 95.762358], "p95_ms_median": 1034.618414, "qps": [59.705609, 60.182752, 60.676163], "qps_median": 60.182752, "serial_mib": 225.806629, "concurrent_mib": 3.570171, "serial_gets": 1516, "concurrent_gets": 1128},
+    {"search": "ann", "cache": "50", "p50_ms": [111.775127, 1149.768328, 114.240046], "p50_ms_median": 114.240046, "p95_ms": [175.107113, 1317.048831, 193.507114], "p95_ms_median": 193.507114, "qps": [30.329114, 28.289358, 29.599575], "qps_median": 29.599575, "serial_mib": 159.765334, "concurrent_mib": 22.19596, "serial_gets": 1512, "concurrent_gets": 1046},
+    {"search": "ann", "cache": "25", "p50_ms": [981.385012, 1061.588126, 461.188672], "p50_ms_median": 981.385012, "p95_ms": [1087.344592, 1128.048642, 568.170433], "p95_ms_median": 1087.344592, "qps": [8.971126, 9.229174, 8.812734], "qps_median": 8.971126, "serial_mib": 329.779044, "concurrent_mib": 146.148721, "serial_gets": 1521, "concurrent_gets": 848},
+    {"search": "ann", "cache": "10", "p50_ms": [1062.372792, 1063.305207, 890.018355], "p50_ms_median": 1062.372792, "p95_ms": [1143.880711, 1145.879226, 983.13857], "p95_ms_median": 1143.880711, "qps": [8.260335, 8.179069, 8.274021], "qps_median": 8.260335, "serial_mib": 410.640464, "concurrent_mib": 171.677715, "serial_gets": 1526, "concurrent_gets": 895},
+    {"search": "hybrid", "cache": "stock", "p50_ms": [59.388162, 64.755601, 936.452776], "p50_ms_median": 64.755601, "p95_ms": [71.955084, 78.482101, 1180.108003], "p95_ms_median": 78.482101, "qps": [42.686314, 41.157795, 40.345016], "qps_median": 41.157795, "serial_mib": 116.217949, "concurrent_mib": 4.858346, "serial_gets": 1509, "concurrent_gets": 1118},
+    {"search": "hybrid", "cache": "100", "p50_ms": [59.013895, 63.701893, 968.577385], "p50_ms_median": 63.701893, "p95_ms": [71.363456, 82.099998, 1596.254863], "p95_ms_median": 82.099998, "qps": [44.053908, 42.630302, 39.124138], "qps_median": 42.630302, "serial_mib": 116.174465, "concurrent_mib": 4.85706, "serial_gets": 1509, "concurrent_gets": 1106},
+    {"search": "hybrid", "cache": "50", "p50_ms": [239.093294, 243.279543, 1217.904051], "p50_ms_median": 243.279543, "p95_ms": [324.463955, 336.192419, 1444.164844], "p95_ms_median": 336.192419, "qps": [15.040597, 14.327974, 14.431529], "qps_median": 14.431529, "serial_mib": 183.631845, "concurrent_mib": 55.344902, "serial_gets": 1514, "concurrent_gets": 915},
+    {"search": "hybrid", "cache": "25", "p50_ms": [558.440219, 536.521968, 1177.595994], "p50_ms_median": 558.440219, "p95_ms": [659.304176, 643.194816, 1376.716792], "p95_ms_median": 659.304176, "qps": [7.842002, 7.82621, 7.684756], "qps_median": 7.82621, "serial_mib": 279.528493, "concurrent_mib": 158.534644, "serial_gets": 1518, "concurrent_gets": 909},
+    {"search": "hybrid", "cache": "10", "p50_ms": [1009.777387, 885.657927, 1113.669948], "p50_ms_median": 1009.777387, "p95_ms": [1649.536841, 999.598342, 1270.647934], "p95_ms_median": 1270.647934, "qps": [6.531387, 7.006981, 6.890596], "qps_median": 6.890596, "serial_mib": 374.721694, "concurrent_mib": 188.429995, "serial_gets": 1526, "concurrent_gets": 899}
+  ],
+  "ratios": [
+    {"search": "bm25", "ratio": "25/stock", "p95_1": 1.049, "qps_1": 1.158, "p95_2": 1.008, "qps_2": 0.854, "p95_3": 1.118, "qps_3": 0.793},
+    {"search": "bm25", "ratio": "25/100", "p95_1": 0.889, "qps_1": 1.215, "p95_2": 0.963, "qps_2": 0.823, "p95_3": 0.761, "qps_3": 1.138},
+    {"search": "bm25", "ratio": "100/stock", "p95_1": 1.181, "qps_1": 0.953, "p95_2": 1.047, "qps_2": 1.038, "p95_3": 1.468, "qps_3": 0.697},
+    {"search": "ann", "ratio": "25/stock", "p95_1": 1.074, "qps_1": 0.147, "p95_2": 0.973, "qps_2": 0.157, "p95_3": 11.179, "qps_3": 0.127},
+    {"search": "ann", "ratio": "25/100", "p95_1": 1.051, "qps_1": 0.15, "p95_2": 0.996, "qps_2": 0.153, "p95_3": 5.933, "qps_3": 0.145},
+    {"search": "ann", "ratio": "100/stock", "p95_1": 1.022, "qps_1": 0.98, "p95_2": 0.976, "qps_2": 1.025, "p95_3": 1.884, "qps_3": 0.874},
+    {"search": "hybrid", "ratio": "25/stock", "p95_1": 9.163, "qps_1": 0.184, "p95_2": 8.195, "qps_2": 0.19, "p95_3": 1.167, "qps_3": 0.19},
+    {"search": "hybrid", "ratio": "25/100", "p95_1": 9.239, "qps_1": 0.178, "p95_2": 7.834, "qps_2": 0.184, "p95_3": 0.862, "qps_3": 0.196},
+    {"search": "hybrid", "ratio": "100/stock", "p95_1": 0.992, "qps_1": 1.032, "p95_2": 1.046, "qps_2": 1.036, "p95_3": 1.353, "qps_3": 0.97}
+  ]
+}

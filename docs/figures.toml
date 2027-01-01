@@ -142,6 +142,13 @@ corpus = "corpus.rows"
 [results."docs/investigations/query-10m-s3/trial-2/report.json".values]
 samples = "samples"
 
+[results."docs/investigations/reader-cache-capacity/report.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "corpus.rows"
+
 [price]
 get = 4e-07
 put = 5e-06
@@ -667,6 +674,135 @@ rows = [
   ["strong", "restart", 2],
 ]
 
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "capacity[cache={c}]"
+text = "| {c} | {} + {} | {} | {} | {} | {} | {} |"
+values = ["index_mib", "metadata_mib", { at = "peak_mib", format = ",.1f" }, "timed_disk_bytes", "warm_disk_bytes", "startup_gets", "warm_gets"]
+keys = ["c"]
+rows = [
+  ["stock"],
+  ["100"],
+  ["50"],
+  ["25"],
+  ["10"],
+]
+
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "searches[search={s},cache={c}]"
+text = "| {s} | {c} | {} | {} | {} | {} / {} | {} / {} |"
+values = [{ at = "p50_ms_median", format = ",.2f" }, { at = "p95_ms_median", format = ",.2f" }, { at = "qps_median", format = ",.2f" }, { at = "serial_mib", format = ".3f" }, { at = "concurrent_mib", format = ".3f" }, "serial_gets", "concurrent_gets"]
+keys = ["s", "c"]
+rows = [
+  ["bm25", "stock"],
+  ["bm25", "100"],
+  ["bm25", "50"],
+  ["bm25", "25"],
+  ["bm25", "10"],
+  ["ann", "stock"],
+  ["ann", "100"],
+  ["ann", "50"],
+  ["ann", "25"],
+  ["ann", "10"],
+  ["hybrid", "stock"],
+  ["hybrid", "100"],
+  ["hybrid", "50"],
+  ["hybrid", "25"],
+  ["hybrid", "10"],
+]
+
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "ratios[search={s},ratio={a}/{b}]"
+text = "| {s} | {a} / {b} | {} / {} | {} / {} | {} / {} |"
+values = [{ at = "p95_1", format = ".3f" }, { at = "qps_1", format = ".3f" }, { at = "p95_2", format = ".3f" }, { at = "qps_2", format = ".3f" }, { at = "p95_3", format = ".3f" }, { at = "qps_3", format = ".3f" }]
+keys = ["s", "a", "b"]
+rows = [
+  ["bm25", "25", "stock"],
+  ["bm25", "25", "100"],
+  ["bm25", "100", "stock"],
+  ["ann", "25", "stock"],
+  ["ann", "25", "100"],
+  ["ann", "100", "stock"],
+  ["hybrid", "25", "stock"],
+  ["hybrid", "25", "100"],
+  ["hybrid", "100", "stock"],
+]
+
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "limits"
+text = "the same {} MiB memory limit and a populated {} GiB mirror"
+values = ["reader_mib", "mirror_gib"]
+
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "stock"
+text = "The concurrent passes read {} bytes for BM25 and {} bytes for hybrid."
+values = ["bm25_concurrent_disk_bytes", "hybrid_concurrent_disk_bytes"]
+
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "store"
+text = "The reader made {} GETs. Startup accounted for {} GETs and transferred {} bytes per process."
+values = ["gets", "startup_gets", "startup_bytes_per_reader"]
+
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "store"
+text = "All {} checks during search and warm-up returned unchanged, with {} API key checks and {} namespace head checks."
+values = ["phase_gets", "keys", "heads"]
+
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "stock"
+text = "Stock recorded {}, {} and {} mirror hits per serial ANN query in block order. Hybrid recorded {}, {} and {}."
+values = ["ann_hits_1", "ann_hits_2", "ann_hits_3", "hybrid_hits_1", "hybrid_hits_2", "hybrid_hits_3"]
+
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "samples"
+text = "All {} replies matched the first stock reply for each of {} search and query pairs, including warm-up. We compared {} hits"
+values = ["replies", "search_query_pairs", "hits"]
+
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "corpus"
+text = "This load had {} automatic compactions and left {} fragments, {} vector segments and {} text segments."
+values = ["automatic_compactions", "fragments", "vector_segments", "text_segments"]
+
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "corpus"
+text = "under `_indices/` ({} bytes here)"
+values = ["index_bytes"]
+
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "limits"
+text = "This gives {} and {} MiB."
+values = ["needed_index_mib", "needed_metadata_mib"]
+
+[[figure]]
+doc = "docs/investigations/reader-cache-capacity.md"
+results = "docs/investigations/reader-cache-capacity/report.json"
+row = "limits"
+text = "reserving {} MiB in total"
+values = ["reserved_mib"]
+
 [[derived]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
 text = "a 60 Hz screen needs {} ms to draw one frame"
@@ -1048,6 +1184,7 @@ values = ["1202 + 3 * 402 + 4", "(1202 + 3 * 402 + 4) * 0.1"]
 "docs/investigations/contract-load.md" = ["larger than the 32 MiB a reader process keeps (`ARTIFACT_BYTES_KEPT`)"]
 "docs/investigations/million-row-query.md" = ["`reader.memory_max_bytes` in three arms by default: the default **2304 MiB**,"]
 "docs/investigations/query-10m-s3.md" = ["its text is over 16 KiB", "or less than 95% of its rate answered", "alerts at 50% and 100% of the ceiling", "inbound from Hugging Face | $0 |", "We recommend a ceiling of **$100**.", "at the default 10 s request deadline", "| `reader.memory_max_bytes` | `98304MiB` | `2304MiB` |", "| `reader.dedup_max_bytes` | `\"4GiB\"` | `128MiB` |"]
+"docs/investigations/reader-cache-capacity.md" = ["of 64 MiB with a 48 MiB metadata floor"]
 "docs/investigations/reader-memory-budget.md" = ["the shared 128 MiB authorization-cache allowance"]
 "docs/investigations/reader-query-and-fetch.md" = ["across eight 64 KiB pages", "under the 5% and the former 10% Lance flat-search threshold", "Both revisions use the 5% Lance flat-search threshold by default"]
 "docs/investigations/write-latency.md" = ["answers `503 outcome_unknown` after `ANSWER_DEADLINE` (600 s)", "The SDK splits a batch at its default 8 MiB request bound."]
@@ -1085,6 +1222,7 @@ values = ["1202 + 3 * 402 + 4", "(1202 + 3 * 402 + 4) * 0.1"]
 "docs/investigations/directory-pull-ordering.md" = ["with the same 4 s membership delay on `4bb6d0c4a`", "Compare zero delay with a 4 s delay on each membership request."]
 "docs/investigations/million-row-query.md" = ["10,000,000 MS MARCO passages on AWS S3", "Three API keys read as `grp:all` (**100%** of the rows), `usr:p10` (**10%**, 300,000 rows) and `usr:p1` (**1%**, 30,000 rows).", "is reported next to it for the 100% subject.", "**6144 MiB** and **8192 MiB** (`--memory` takes the values in bytes).", "The reader's own `POST /recall` (10 samples taken from the stored rows, 100% subject)", "An even sample of 10% needs ten times the partitions, and one of 1% needs all of them,"]
 "docs/investigations/query-10m-s3.md" = ["Up to ~100 GB before cleanup", "with 60 s steps.", "The client timeout is 15 s", "--reader-setting 'dedup_max_bytes=\"4GiB\"'", "far below the 98,304 MiB budget the run set", "over 10,000,000 MS MARCO passages"]
+"docs/investigations/reader-cache-capacity.md" = ["at ten million rows with 4 GiB"]
 "docs/investigations/reader-memory-budget.md" = ["in four fresh-process arms: 2304 MiB, 1536 MiB, 1536 MiB, 2304 MiB.", "Vector capture has a separate $0.10 cap"]
 "docs/investigations/reader-query-and-fetch.md" = ["count stored UTF-8 bytes before it loads the next page of text", "A local HTTP embedding provider waits 350 ms per call.", "The connector fixture contains four dated documents and a 512 KiB document in 32 records.", "The local HTTP reranker waits 200 ms per call.", "an empty mirror and an 8 GiB reader memory limit", "over full traversals of the 512 KiB document", "The local provider waits 150 ms on success"]
 "docs/investigations/retrieval-evaluation.md" = ["twenty `ř` (40 UTF-8 bytes)"]

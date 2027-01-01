@@ -593,6 +593,11 @@ export const navigation = [
         "How the memory budget of the reader changes its answers and its speed."
       ],
       [
+        "investigations/reader-cache-capacity.md",
+        "Reader cache capacity",
+        "How smaller Lance caches affect latency, throughput and reads over one million synthetic rows."
+      ],
+      [
         "investigations/write-latency.md",
         "Write latency",
         "How long a write takes to be answered, and to be found."
