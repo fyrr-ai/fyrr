@@ -150,7 +150,7 @@ export const navigation = [
       [
         "software-factory.md",
         "Software factories",
-        "Find the review behind a payment retry and verify a failed check after the worker stops."
+        "Search past reviews and explore check recovery in a Python runner example."
       ]
     ]
   ],

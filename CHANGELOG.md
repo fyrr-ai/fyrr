@@ -20,7 +20,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
-- Both builds support [`fyrr remember`, `fyrr send` and `fyrr recall`](docs/cli.md#fyrr-remember) for private task notes and delivery to one assigned worker through a trusted runner (needs v0.3.0).
+- Both development builds include [`fyrr remember`, `fyrr send` and `fyrr recall`](docs/cli.md#fyrr-remember) as clients of a custom runner. You must supply the service for task notes and delivery (needs v0.3.0).
 - [Compare alternatives](docs/alternatives.md) covers permissions, hosting, prices and a side-by-side trial.
 - [HTTP reader auditing](docs/configuration.md#http-audit-log) optionally records returned document IDs. Look up people and API keys with `writer audit` (needs v0.3.0).
 - [API keys](docs/http-users.md#api-keys) can expire at a set time and read only selected sources (needs v0.3.0).
@@ -32,8 +32,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - A source can [mask or skip document text](docs/configuration.md#mask-text-before-indexing-needs-v030) through HTTPS before indexing or embedding it (needs v0.3.0).
 - The writer can index local files on Apple silicon Macs. See [worker limits on macOS](docs/security.md#worker-limits-on-apple-silicon-needs-v030) (needs v0.3.0).
 - The [offline setup](docs/network.md#run-offline) indexes and searches local notes with preloaded images and a model file.
-- The [context matrix](examples/software-factory/parity/MATRIX.md) checks calls and function references in C, C++, Go, JavaScript and JSX against compiler output. Both reader builds also replay check recovery, private findings, conflicting reviews, decision revalidation, evidence-backed learning, addressed handoffs and deletion of cached copies.
-- [Replay a payment ticket](docs/software-factory.md#what-the-examples-verify) from a lost sandbox through an authorized retry and independent review with one local command (needs v0.3.0).
+- The [context matrix](examples/software-factory/parity/MATRIX.md) separates installed tasks by client from compiler checks and example replays on both builds. All eight installed tasks remain untested.
+- The [payment ticket example](docs/software-factory.md#what-the-examples-verify) uses a checkout, a Python runner and synthetic workers to replay recovery and review (needs v0.3.0).
 - [`fyrr context read`](docs/cli.md#read-the-evidence) opens a cited record or pages through a source URI with fresh permission checks (needs v0.3.0).
 - [`file_uri`](docs/cli.md#read-one-file-in-parts) lets `fyrr context read` return several sections of one file per page, each with its record ID and revision (needs v0.3.0).
 - [`fyrr context`](docs/cli.md#fyrr-context) gives a worker up to 8 KiB of cited evidence from a shared reader (needs v0.3.0).
