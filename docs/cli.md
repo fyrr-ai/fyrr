@@ -562,8 +562,10 @@ fyrr init
 fyrr search charge_once
 ```
 
-On a terminal, the default excerpt shows `path:line` for the first
-matching token in the passage, including in plain text files.
+On a terminal, the default excerpt shows `path:line`, including in plain
+text files. It is the first line of the passage with your whole query as
+written, such as `charge_once` but not `charge_once_more`. If the passage
+has none, it is the line of the first matching token.
 Line numbers start at 1. Without a verified match position, the title
 shows just the path. The link still identifies the file at that commit.
 Use `--json` for the same structured output as a pipe.

@@ -24,7 +24,7 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
     let source = source(&config).unwrap();
     let path = "src/ž #%.txt";
     let file = project.root.join(path);
-    let text = "čaj 🫖\r\nŽluť\nšálek\n";
+    let text = "čaj 🫖\r\nŽluť\nšálek\nčaj_šálek te\u{301}\n";
     let bytes = format!("{}\n{text}", "z".repeat(4095));
     let blob = hex::encode(
         ring::digest::digest(
@@ -104,7 +104,7 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
     .unwrap();
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, &bytes).unwrap();
-    let verify = |h: &SearchHit| tree.verify(&project, h);
+    let verify = |h: &SearchHit| tree.verify(&project, h, "");
     assert_eq!(verify(&hit).unwrap(), None);
     let mut matched = hit.clone();
     let excerpt = matched.excerpt.as_mut().unwrap();
@@ -116,6 +116,30 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
         verify(&matched).unwrap().unwrap(),
         format!("{path}:4 [text only, no grammar]")
     );
+    // The whole query as written wins, but not inside a longer or a cut name.
+    for (start, end, first, query, line) in [
+        (0, 31, [0, 3], " čaj_šálek ", 5),
+        (0, 31, [0, 3], "Čaj_šálek", 2),
+        (0, 31, [0, 3], "čaj_šál", 2),
+        (0, 31, [0, 3], "te", 2),
+        (0, 25, [0, 3], "čaj_šál", 2),
+        (8, 17, [12, 17], "luť", 4),
+    ] {
+        let mut named = hit.clone();
+        let excerpt = named.excerpt.as_mut().unwrap();
+        (excerpt.start, excerpt.end) = (start, end);
+        excerpt.text = text
+            .chars()
+            .take(end as usize)
+            .skip(start as usize)
+            .collect();
+        excerpt.highlights = Some(vec![first]);
+        assert_eq!(
+            tree.verify(&project, &named, query).unwrap().unwrap(),
+            format!("{path}:{line} [text only, no grammar]"),
+            "{query} in {start}..{end}"
+        );
+    }
     for range in [[6, 7], [12, 12], [12, 18]] {
         matched.excerpt.as_mut().unwrap().highlights = Some(vec![range]);
         assert!(verify(&matched).is_err());

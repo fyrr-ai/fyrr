@@ -17,6 +17,7 @@ use serde_json::{Map, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 
 fn reopen(expected: &Project) -> Result<Project> {
@@ -419,6 +420,26 @@ fn current(project: &Project, path: &str, size: usize) -> io::Result<Option<Vec<
     Ok((data.len() == size).then_some(data))
 }
 
+/// Where the passage shows the whole query as written. The characters around a
+/// match come from the file, so neither a longer name nor one that the passage
+/// cuts counts.
+fn whole(file: &str, passage: Range<usize>, query: &str) -> Option<usize> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    // A combining accent belongs to the letter before it.
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\u{300}'..='\u{36f}');
+    file[passage.clone()]
+        .match_indices(query)
+        .map(|(at, _)| passage.start + at)
+        .find(|&at| {
+            let (before, after) = (&file[..at], &file[at + query.len()..]);
+            !(query.starts_with(word) && before.ends_with(word)
+                || query.ends_with(word) && after.starts_with(word))
+        })
+}
+
 impl Snapshot {
     pub(super) fn revision_and_file_count(&self) -> (&str, usize) {
         (&self.revision, self.files.len())
@@ -429,8 +450,14 @@ impl Snapshot {
     }
 
     /// Check one hit against the committed bytes, rendered again. Returns its
-    /// title with a line number when the search located a match.
-    fn verify(&self, project: &Project, hit: &SearchHit) -> io::Result<Option<String>> {
+    /// title with a line number when the search located a match: the line of the
+    /// whole query if the passage shows it, else of the first matching token.
+    fn verify(
+        &self,
+        project: &Project,
+        hit: &SearchHit,
+        query: &str,
+    ) -> io::Result<Option<String>> {
         let revision = self.revision.as_str();
         let denied = io::ErrorKind::PermissionDenied;
         let path = hit.root_id.as_str();
@@ -484,12 +511,14 @@ impl Snapshot {
                         if from < excerpt.start || from >= to || to > excerpt.end {
                             return Err(denied.into());
                         }
-                        let prefix = data[..start].iter().filter(|&&b| b == b'\n').count();
-                        let within = text
-                            .chars()
-                            .take(from as usize)
-                            .filter(|&c| c == '\n')
-                            .count();
+                        let file = str::from_utf8(&data).map_err(|_| denied)?;
+                        let offset = |chars: u32| {
+                            let at = text.char_indices().nth(chars as usize);
+                            start + at.map_or(text.len(), |(at, _)| at)
+                        };
+                        let passage = offset(excerpt.start)..offset(excerpt.end);
+                        let at = whole(file, passage, query).unwrap_or_else(|| offset(from));
+                        let line = 1 + data[..at].iter().filter(|&&b| b == b'\n').count();
                         let map = doc.metadata.and_then(|meta| meta.connector_map);
                         // Only a missing grammar sets this reason.
                         let text_only = map.is_some_and(|m| {
@@ -500,7 +529,7 @@ impl Snapshot {
                         } else {
                             ""
                         };
-                        return Ok(Some(format!("{path}:{}{suffix}", 1 + prefix + within)));
+                        return Ok(Some(format!("{path}:{line}{suffix}")));
                     }
                 }
                 return Ok(None);
@@ -511,7 +540,12 @@ impl Snapshot {
     }
 
     /// All hits must pass before any bytes or counts can be printed.
-    pub(super) fn authorize(&self, project: &Project, hits: &mut [SearchHit]) -> Result<()> {
+    pub(super) fn authorize(
+        &self,
+        project: &Project,
+        hits: &mut [SearchHit],
+        query: &str,
+    ) -> Result<()> {
         let denied = WriterError::AuthorizationUnavailable;
         if project.worktree_id != self.worktree
             || project.branch != self.branch
@@ -522,7 +556,7 @@ impl Snapshot {
         }
         reopen(project)?;
         for hit in hits {
-            if let Some(title) = self.verify(project, hit).map_err(|_| denied)? {
+            if let Some(title) = self.verify(project, hit, query).map_err(|_| denied)? {
                 hit.title = Some(title);
             }
         }

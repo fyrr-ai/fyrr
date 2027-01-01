@@ -112,9 +112,10 @@ impl Index {
                 value: serde_json::json!(skipped),
             }));
         }
+        let query = request.search.query.clone().unwrap_or_default();
         args.checked_search(&mut reader, request, skipped.len(), |hits| {
             hits.iter().all(|hit| hit.source_id == "folder")
-                && tree.authorize(&self.project, hits).is_ok()
+                && tree.authorize(&self.project, hits, &query).is_ok()
         })
         .await
         .map_err(fyrr_reader::ReaderError::as_str)

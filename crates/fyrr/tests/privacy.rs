@@ -137,7 +137,7 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     .unwrap();
     fs::write(
         repo.join("čaj.mts"),
-        "// čaj 🫖\r\nconst cup = 'bergamot';\r\n",
+        "// čaj 🫖\r\nconst cup = 'bergamot';\r\n// bergamot_čaj\r\n",
     )
     .unwrap();
     run_git(&repo, &["add", "platby.rs", "čaj.mts"]);
@@ -231,6 +231,10 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     for (term, expected) in [
         ("apricot", "1. platby.rs:3 (folder)"),
         ("bergamot", "1. čaj.mts:2 [text only, no grammar] (folder)"),
+        (
+            "bergamot_čaj",
+            "1. čaj.mts:3 [text only, no grammar] (folder)",
+        ),
     ] {
         let text = terminal(term);
         assert_eq!(text.lines().next(), Some(expected));
