@@ -48,7 +48,7 @@ search and the vector search ran. It needs an API key with the roles `admin` and
 | Searches are slow only for people who may read few documents | Lower [`probe_widening`](#callers-who-read-few-rows) | They can miss more results |
 | Vector searches are slow for everybody | Lower [`nprobes`](#tune-vector-search-for-a-namespace) in small steps | More missed results |
 | One text search is slow while CPU cores are idle | More [full-text partitions](#full-text-partitions) | A larger index and more CPU per search |
-| The reader fails with `preparation_budget_impossible` | Raise [`memory_max_bytes`](#reader-search-and-memory) to the logged `minimum_bytes` or more, then run `fyrr reader check` | Memory |
+| The reader fails with `preparation_budget_impossible` | [Check the minimum for the published version](#check-the-budget-after-a-load) | More memory, or time for maintenance |
 | Searches answer `busy` because memory is short | Raise [`memory_max_bytes`](#size-the-memory-of-a-reader), or lower [`concurrency`](reader-writer.md#reader) | Memory, or fewer searches at once |
 | The reader process outgrows its container | Raise the limit of the container, or lower `concurrency` | Memory, or fewer searches at once |
 
@@ -133,19 +133,35 @@ query can take longer, while the vectors are loaded from the local disk. Setting
 
 ## Size the memory of a reader
 
-`memory_max_bytes` limits what the reader **reserves**, not the memory of the process. Give
-the process or container more than that:
+Set `reader.memory_max_bytes` high enough to open the published version and still
+have room for requests. The minimum depends on how the rows are split across files
+and index segments. These examples each cover one namespace with 1,024 dimensions.
+
+- **1 million rows.** Try the [default budget](#reader-search-and-memory). It opened
+  [one fresh load](investigations/reader-cache-capacity.md#reproduce-the-comparison)
+  with automatic maintenance on. After [other loads](https://github.com/fyrr-ai/fyrr/issues/2343),
+  the default was too low until maintenance merged segments.
+- **10 million rows.** The [calculated minimum for one index](https://github.com/fyrr-ai/fyrr/issues/2343)
+  was about 4.6 times the [default budget](#reader-search-and-memory).
+  [Check your own version](#check-the-budget-after-a-load). The
+  [S3 trials](investigations/query-10m-s3.md#setup) used a much larger budget after
+  maintenance. Their [peak RSS](investigations/query-10m-s3.md#readiness-and-peak-memory)
+  was well below the estimate. The trials did not test how low the budget could go.
+
+The budget limits **reservations**. The process can use more memory. Give the
+container room above the budget.
 
 - **Up to 256 MiB** for all namespaces together. They hold concurrent
   [`aggregate` results](http-search.md#aggregate), and up to half of them can go to
   [searches beyond eight](reader-writer.md#searches-beyond-eight).
-- **Room for the rest:** running scans, embeddings, response buffers and freed memory that
-  the allocator keeps. Measure the peak memory (RSS) with your row counts, your number of
+- **Running scans, embeddings, response buffers** and freed memory that the allocator
+  keeps. Measure the peak memory (RSS) with your row counts, your number of
   concurrent searches, and a switch to a new version.
 
-If requests use up the budget, raise it together with the limit of the container, or lower
-[`concurrency`](reader-writer.md#reader) (1–64). The default is at least eight even on a
-two-core host, because requests also wait for storage and providers.
+If requests use up the budget, searches can return `busy`. Raise the budget together
+with the container limit, or lower [`concurrency`](reader-writer.md#reader) (1–64).
+The default is at least eight even on a two-core host, because requests also wait
+for storage and providers.
 
 What the budget has to hold:
 
@@ -158,6 +174,31 @@ What the budget has to hold:
 | [Vector index and caches](#the-open-index) of each served version | Grows with the index. Shared by all requests |
 | [`contains` and `phrase`](#memory-of-contains-and-phrase) | At least 16 MiB for each scan while it runs |
 | [Lists of vectors](#lists-of-vectors-in-memory) | Grows with the longest list |
+
+### Check the budget after a load
+
+Run [`fyrr reader check`](cli.md#check-and-prewarm-a-reader) with the reader's settings.
+If the published version opens, the output includes `minimum_memory_bytes`.
+
+Below the minimum, a new reader exits with `preparation_budget_impossible` before it
+can serve. Compare `minimum_bytes` in the log with `budget_bytes`, the configured budget.
+Raise `reader.memory_max_bytes` to at least the logged minimum and check again.
+If you can wait, retry the check after
+[maintenance](reader-writer.md#what-a-maintenance-step-does) merges segments. The
+minimum can fall even when the row count stays the same.
+
+Once the version opens, `fyrr reader prewarm` can fill the local mirror. For a running
+HTTP reader, ask [`GET /readyz`](operations.md#is-the-reader-healthy). It can answer
+`200` and serve searches while `warm_ready` is still `false`.
+
+### What a smaller cache costs
+
+The [one-million-row experiment](investigations/reader-cache-capacity.md#what-changed)
+kept the reader budget and reservation fixed. With a full mirror and a quarter of the
+usual cache capacity, peak RSS fell. Vector and hybrid searches each handled
+[less than a fifth as many queries per second](investigations/reader-cache-capacity.md#compare-within-each-block)
+with 16 clients in every run. Text throughput varied. The experiment did not test lowering
+`reader.memory_max_bytes`.
 
 ## Full-text partitions
 
@@ -387,9 +428,10 @@ one prepared reader until it is done. At 1,000,000 rows of 1,024 `f16` dimension
 ### The open index
 
 All requests of a version share its caches, its open vector index and its policy and
-identity. To open a version, the reader reserves the size of the vector index files and
-some working memory per thread. While it switches to a new version, it holds two such
-reservations.
+identity. The cache minimum grows with the size of **all** index files. To open a
+version, the reader also counts [row state](#row-state-of-prepared-readers), the size
+of the vector index files and working memory per vector segment per compute thread.
+It budgets for two such openings so it can switch versions.
 
 Once the index is open, the reader returns most of the reservation. It keeps a table that
 speeds up the first search of each caller. The table takes:
@@ -399,8 +441,7 @@ speeds up the first search of each caller. The table takes:
 - 392 bytes per data file, and 8 more for each 65,536 of its rows after the first,
 - 128 bytes per vector segment.
 
-Without room for the table, only the first search of each caller takes longer. The memory
-of a large namespace under concurrent clients is not measured.
+Without room for the table, only the first search of each caller takes longer.
 
 ### Memory of `contains` and `phrase`
 
