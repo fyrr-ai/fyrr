@@ -315,7 +315,8 @@ This makes the same single strong file request. The name stays on the client.
 The client checks the complete delivered text against the indexed Git blob
 and parses Rust, Python, TypeScript, TSX, JavaScript (`.js`, `.mjs`, `.cjs`)
 or JSX. It needs the GitHub connector's code locations, but not its `code`
-extra. It never follows a cursor. The first response must fit in
+extra. When their list stops at its size limit, the client still checks every
+delivered record. It never follows a cursor. The first response must fit in
 32 records and 64 KiB of text.
 
 An `ok` item gives `evidence` of `syntax` at the indexed commit (`revision`),
