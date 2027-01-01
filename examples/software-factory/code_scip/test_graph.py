@@ -389,6 +389,27 @@ def test_matrix():
         site(graph, "`api.x`/direct()."),
         site(graph, " api/local()."),
     ]
+    # scip-python reuses service/retry even in the alternate import clauses.
+    # Neither these nor the two conditional re-exports prove an exact target.
+    uncertain = {
+        ("api/service.py", (183, 188)),
+        ("compat.py", (115, 120)),
+        ("rebound.py", (320, 325)),
+        ("rebound.py", (19, 36)),  # from compat import retry as indirect
+        ("api/m.py", (41, 46)),  # from .service import retry
+    }
+    assert not [e for e in graph.edges if e.use[0] == API and e.use[1:] in uncertain]
+    for path, span, target in [
+        ("api/service.py", (97, 102), handler),
+        ("compat.py", (29, 34), handler),
+        ("rebound.py", (268, 273), handler),
+        ("rebound.py", (91, 106), handler),  # retry as direct
+        ("rebound.py", (161, 177), handler),  # retry as wrapped, later rebound
+        ("wildcard.py", (22, 27), site(graph, "alternate/retry().")),
+        ("api/m.py", (14, 19), site(graph, " api/local().")),
+        ("api/m.py", (62, 68), site(graph, "`api.x`/direct().")),
+    ]:
+        assert Edge(None, (API, path, span), target, "reference") in graph.edges
     public = (MATRIX / "public.ts").read_bytes()
     assert [
         public[slice(*e.use[2])]
