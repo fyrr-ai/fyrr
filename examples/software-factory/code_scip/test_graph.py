@@ -668,11 +668,25 @@ def test_untrusted_excerpts():
                     (A, hashes | {name: digest(changed)}, digest(data), data),
                 )
         elif name == "meter.c":
+            source = sources[name]
+            commented = source.replace(b"}\n\n", "}\n// měř\n".encode()).replace(b"\n", b"\r\n")
+            pins = hashes | {name: digest(commented)}
+            load_excerpt(name, A, sources | {name: commented}, (A, pins, *build[2:]))
+            # A new source pin can leave a stale call at exactly the same byte column.
+            quoted = b'char *s="??/";    retry(x) + fn_ptr(x);//";'
+            changes = [
+                (name, source.replace(b"}\n\n", b"}\n#define retry(x) 0\n")),
+                (name, source.replace(source.splitlines()[6], quoted)),
+                ("meter.h", sources["meter.h"] + b"#define retry(x) other(x)\n"),
+                ("meter.h", b"/*  retry */ " + sources["meter.h"]),
+                ("meter.h", b"int retry(// ??/\nint x\n);\n"),
+            ]
             for tail in (b"\\ ", b"??/", b"??/\t"):
-                changed = sources[name].replace(b"&retry;", b"&retry; // " + tail)
-                pins = hashes | {name: digest(changed)}
+                changes.append((name, source.replace(b"&retry;", b"&retry; // " + tail)))
+            for path, changed in changes:
+                pins = hashes | {path: digest(changed)}
                 with pytest.raises(ValueError):
-                    load_excerpt(name, A, sources | {name: changed}, (A, pins, *build[2:]))
+                    load_excerpt(name, A, sources | {path: changed}, (A, pins, *build[2:]))
             header, *rows = data.splitlines(keepends=True)
             invalid.extend(
                 [

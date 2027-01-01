@@ -124,14 +124,18 @@ module=$(mise exec go@1.27.3 -- go list -m)
 mise exec go@1.27.3 -- go run ../emit.go "$module" | diff - client.types
 ```
 
-In `meter.c` and `orders.cpp`, the loader rejects lines ending in a backslash,
-even with trailing whitespace. Clang can extend a `//` comment over the next
-call. In C17, `??/` also represents a backslash, so the same check applies.
+In `meter.c`, `meter.h` and `orders.cpp`, the loader rejects lines ending in
+a backslash, even with trailing whitespace. Clang can extend a `//` comment
+over the next call. In C17, `??/` also represents a backslash, so the same
+check applies.
 
 - In [C](fixtures/matrix/meter.c), the declaration in `meter.h` and the
   definition share a Clang unified symbol reference (USR). The direct call
   resolves to the definition. Taking its address is a reference. The call
-  through `fn_ptr` stays uncertain.
+  through `fn_ptr` stays uncertain. The excerpt omits preprocessing steps.
+  A macro in either file can remove a call without moving its name.
+  The loader checks the fixed token sequence in both files. UTF-8 comments
+  and LF or CRLF line endings are fine if Clang's positions still match.
 - In [C++](fixtures/matrix/orders.cpp), distinct USRs identify the static
   `int` and `double` overloads through a type alias. A current, readable
   view shows two distinct facts in `View.definitions`.
