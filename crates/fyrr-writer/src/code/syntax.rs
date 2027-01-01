@@ -1,9 +1,8 @@
+use fyrr_reader::cli::context::MAX_SOURCE;
 use serde_json::{Value, json};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 use tree_sitter::{Language, Node, ParseOptions, Parser};
-
-const PARSE_BYTES: usize = fyrr_reader::cli::context::MAX_SOURCE;
 
 /// Why a file has no complete list of declarations. Never a writer error code.
 pub(super) enum Reason {
@@ -55,7 +54,7 @@ pub(super) fn definitions(
     language: &Language,
     javascript: bool,
 ) -> Result<Vec<(usize, Value)>, Reason> {
-    if source.len() > PARSE_BYTES {
+    if source.len() as u64 > MAX_SOURCE {
         return Err(Reason::ParseLimit);
     }
     let deadline = Instant::now() + Duration::from_millis(250);

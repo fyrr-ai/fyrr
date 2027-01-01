@@ -185,6 +185,27 @@ fn start(
     Ok((page, lookup))
 }
 
+fn text_bytes(doc: &FetchedDocument) -> u64 {
+    doc.records.iter().map(|r| r.text.len() as u64).sum()
+}
+
+/// The size that the file has at least, when a cursor says that more follows.
+/// A connector map can end early, so the file may still be longer.
+fn known_bytes(doc: &FetchedDocument, omitted: u64) -> u64 {
+    let sections = doc
+        .connector_map
+        .as_ref()
+        .and_then(|map| map.get("sections")?.as_array());
+    let mapped = sections
+        .into_iter()
+        .flatten()
+        .filter_map(|section| section["source_span"]["end_byte"].as_u64())
+        .max();
+    text_bytes(doc)
+        .saturating_add(omitted.max(1))
+        .max(mapped.unwrap_or_default())
+}
+
 /// Join the file's remaining pages. The reader authorizes each one again.
 /// A page that does not continue the file leaves `next_cursor` set, and the
 /// lookup then withholds the result.
@@ -200,12 +221,12 @@ async fn finish(
             break;
         };
         let meta = &file.metadata;
-        let size: usize = doc.records.iter().map(|r| r.text.len()).sum();
         if meta.schema_version != MCP_CONTRACT_VERSION
             || meta.stale_version
             || !meta.degraded.is_empty()
             || file.document_changed
-            || size >= MAX_SOURCE
+            || file.window.is_some()
+            || known_bytes(doc, meta.omitted_bytes) > MAX_SOURCE
         {
             break;
         }
@@ -219,6 +240,10 @@ async fn finish(
             return Err(Error::Stale);
         }
         if let [next] = page.documents.as_mut_slice() {
+            // A short map can hide the size until this page has arrived.
+            if text_bytes(doc) + text_bytes(next) > MAX_SOURCE {
+                break;
+            }
             let mut records = std::mem::take(&mut doc.records);
             let mut rows = std::mem::take(&mut next.records).into_iter();
             let (Some(last), Some(row)) = (records.last_mut(), rows.next()) else {
@@ -226,8 +251,16 @@ async fn finish(
             };
             // Only a record that the byte limit cut can go on in the next page.
             let continues = if meta.omitted_bytes > 0 {
+                // The omitted bytes are the rest of that record, here or cut again.
+                let cut = if rows.len() == 0 {
+                    page.metadata.omitted_bytes
+                } else {
+                    0
+                };
                 last.text.push_str(&row.text);
-                (&last.record_id, &last.revision) == (&row.record_id, &row.revision)
+                (&last.record_id, &last.revision, &last.record_uri)
+                    == (&row.record_id, &row.revision, &row.record_uri)
+                    && meta.omitted_bytes.checked_sub(row.text.len() as u64) == Some(cut)
             } else {
                 let new = records.iter().all(|r| r.record_id != row.record_id);
                 records.push(row);

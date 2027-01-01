@@ -716,6 +716,7 @@ async fn context_definition_uses_one_complete_file() {
         reply["documents"][0]["records"] = json!(records);
         reply["metadata"]["omitted_bytes"] = json!(omitted);
         reply["next_cursor"] = json!(cursor);
+        reply["window"] = Value::Null;
         reply
     };
     // The first page ends inside record 16, the second after record 31.
@@ -723,6 +724,7 @@ async fn context_definition_uses_one_complete_file() {
     let (mut first, mut second) = (rows[..17].to_vec(), rows[16..32].to_vec());
     first[16]["text"] = json!(head);
     second[0]["text"] = json!(tail);
+    second[0]["record_uri"] = Value::Null;
     let pages = [
         page(&first, tail.len(), Some("a")),
         page(&second, 0, Some("b")),
@@ -762,9 +764,19 @@ async fn context_definition_uses_one_complete_file() {
     let absent = json!({"status":"not_found_in_file"});
     assert_eq!(follow("pos", &pages), (3, absent));
     assert_eq!(follow("Cup.café", &[marked]), (1, hit));
+    let window = json!({"record_id":"r","start":0,"end":1});
     for (n, field, value, count, status) in [
         (0, "/next_cursor", Value::Null, 1, "incomplete"),
         (0, "/metadata/omitted_bytes", json!(0), 2, "incomplete"),
+        (0, "/metadata/omitted_bytes", json!(1), 2, "incomplete"),
+        (
+            0,
+            "/metadata/omitted_bytes",
+            json!(u64::MAX),
+            1,
+            "incomplete",
+        ),
+        (1, "/window", window, 2, "incomplete"),
         (0, "/metadata/schema_version", json!("1.0"), 1, "incomplete"),
         (0, "/metadata/degraded", json!(["lexical"]), 1, "incomplete"),
         (0, "/metadata/stale_version", json!(true), 1, "stale_cursor"),
@@ -790,7 +802,14 @@ async fn context_definition_uses_one_complete_file() {
             1,
             "/documents/0/records/0/text",
             json!("x"),
-            3,
+            2,
+            "incomplete",
+        ),
+        (
+            1,
+            "/documents/0/records/0/record_uri",
+            json!("x"),
+            2,
             "incomplete",
         ),
         (
@@ -816,15 +835,72 @@ async fn context_definition_uses_one_complete_file() {
         let refused = (count, json!({"status":status}));
         assert_eq!(follow("poslední", &pages), refused, "{n} {field}");
     }
-    // An endless or oversized file stops at 64 requests or the parser's 256 KiB.
+    // Real pages of a file around the parser's 256 KiB limit, cut inside characters.
+    // The map lists every record or only the first one.
+    let exact = "6544ce16e98b30be0ca83755cc6c4221a2df29f0";
+    let over = "70cd25b789f323ff043e48815e350ff75c31e006";
+    let long = "b12dcadad6f3c55bf89a9888b3d8b75ade275ace";
+    for (size, whole_map, blob, count, status) in [
+        (262_144, true, exact, 5, "ok"),
+        (262_144, false, exact, 5, "ok"),
+        (262_145, true, over, 1, "incomplete"),
+        (262_145, false, over, 4, "incomplete"),
+        (326_028, true, long, 1, "incomplete"),
+        (326_028, false, long, 4, "incomplete"),
+    ] {
+        let end = "\nimpl Cup { fn brew() {} }";
+        let fill = size - 2 - end.len();
+        let source = format!("//{}{}{end}", "🍵".repeat(fill / 4), "x".repeat(fill % 4));
+        let (mut parts, mut rest, mut line) = (Vec::new(), source.as_str(), 1);
+        while !rest.is_empty() {
+            let (part, after) = rest.split_at(rest.floor_char_boundary(4096));
+            parts.push((line, part.to_owned()));
+            line += u32::from(part.contains('\n'));
+            rest = after;
+        }
+        let mut full = file(&uri, "č.rs", "rust", blob, &parts);
+        if !whole_map {
+            let map = &mut full["documents"][0]["connector_map"];
+            map["sections"].as_array_mut().unwrap().truncate(1);
+            map["extraction_status"] = json!("partial");
+            map["reason"] = json!("metadata_limit");
+        }
+        let (mut pages, mut records, mut room) = (Vec::new(), Vec::new(), 64 * 1024);
+        for row in full["documents"][0]["records"].as_array().unwrap() {
+            let mut rest = row["text"].as_str().unwrap();
+            while !rest.is_empty() {
+                let (now, later) = rest.split_at(rest.floor_char_boundary(room));
+                if !now.is_empty() {
+                    let mut row = row.clone();
+                    row["text"] = json!(now);
+                    records.push(row);
+                }
+                room -= now.len();
+                rest = later;
+                if !rest.is_empty() {
+                    let mut page = full.clone();
+                    page["documents"][0]["records"] = json!(std::mem::take(&mut records));
+                    page["next_cursor"] = json!(pages.len().to_string());
+                    page["metadata"]["omitted_bytes"] =
+                        json!(if now.is_empty() { 0 } else { rest.len() });
+                    pages.push(page);
+                    room = 64 * 1024;
+                }
+            }
+        }
+        full["documents"][0]["records"] = json!(records);
+        pages.push(full);
+        let (posts, item) = follow("Cup.brew", &pages);
+        let expected = (count, &json!(status));
+        assert_eq!((posts, &item["status"]), expected, "{size} {whole_map}");
+    }
+    // An endless file stops at 64 requests.
     let mut endless = vec![page(&rows[..1], 0, Some("more")); 65];
     for (n, page) in endless.iter_mut().enumerate() {
         page["documents"][0]["records"][0]["record_id"] = json!(n.to_string());
     }
     let incomplete = json!({"status":"incomplete"});
-    assert_eq!(follow("twin", &endless), (64, incomplete.clone()));
-    endless[0]["documents"][0]["records"][0]["text"] = json!("x".repeat(256 * 1024));
-    assert_eq!(follow("twin", &endless), (1, incomplete));
+    assert_eq!(follow("twin", &endless), (64, incomplete));
 }
 
 async fn check_cli_proxy(

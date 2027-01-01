@@ -9,7 +9,7 @@ use fyrr_core::limits::{
     record_revision,
 };
 use fyrr_core::mcp::{FetchOutput, FetchedDocument, MCP_CONTRACT_VERSION};
-use fyrr_reader::cli::context::Lookup;
+use fyrr_reader::cli::context::{Lookup, MAX_SOURCE};
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -212,12 +212,13 @@ impl File {
         {
             return None;
         }
+        let max = MAX_SOURCE.min(self.pages * u64::from(FETCH_MAX_CONTENT_BYTES));
         let mut text = String::new();
         let mut line = 1u32;
         for (index, row) in doc.records.iter().enumerate() {
             let start = text.len();
             let end = start + row.text.len();
-            if end as u64 > self.pages * u64::from(FETCH_MAX_CONTENT_BYTES)
+            if end as u64 > max
                 || !(1..=4096).contains(&row.text.len())
                 || row.record_uri.is_some()
                 || row.text.contains('\0')

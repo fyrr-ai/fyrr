@@ -339,8 +339,11 @@ jq -nc --arg uri "$FILE_URI" '{file_uri:$uri,definition:"Cup.brew",read_all:true
 This sends one more strong request for each further reader page, 64 requests at
 most, and each counts toward your request limit. Every page checks your access
 again. The client answers only after all pages of one publication add up to the
-indexed Git blob. It stops at 256 KiB, the most it can parse. `read_all` works
-only with `file_uri` and `definition`. If access ends or the index changes
+indexed Git blob. It parses at most 256 KiB and asks for no further page once a
+file is known to be longer. Usually the first page's code locations show that.
+If their list is cut short, the last page can pass the limit by less than one
+page (64 KiB of text) and the result is `incomplete`. `read_all` works only with
+`file_uri` and `definition`. If access ends or the index changes
 between pages, you get `unavailable`, `stale_cursor` or an error, and no part
 of the file.
 

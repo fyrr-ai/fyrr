@@ -13,7 +13,7 @@ use std::process::ExitCode;
 
 const MAX_REPLY: usize = 8192;
 /// The full client parses no longer file, so a lookup stops reading there.
-pub const MAX_SOURCE: usize = 256 * 1024;
+pub const MAX_SOURCE: u64 = 256 * 1024;
 // Room for two 4096-byte queries even with every ASCII byte escaped as \uXXXX.
 const MAX_INPUT: u64 = 64 * 1024;
 
