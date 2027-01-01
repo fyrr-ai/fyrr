@@ -91,24 +91,23 @@ fn receiver(method: Node<'_>) -> Option<Node<'_>> {
     (target.kind() == "type_identifier" && target.byte_range().len() <= 256).then_some(target)
 }
 
-/// Whether the last thing in a Go file, apart from comments, is a declaration.
-fn ends_in_declaration(file: Node<'_>) -> bool {
-    let last = file
-        .named_children(&mut file.walk())
+/// Whether a Go file holds only declarations and comments outside its functions.
+/// The grammar also accepts statements there, the language does not.
+fn only_declarations(file: Node<'_>) -> bool {
+    file.named_children(&mut file.walk())
         .filter(|child| !child.is_extra())
-        .last();
-    last.is_none_or(|last| {
-        matches!(
-            last.kind(),
-            "package_clause"
-                | "import_declaration"
-                | "const_declaration"
-                | "type_declaration"
-                | "var_declaration"
-                | "function_declaration"
-                | "method_declaration"
-        )
-    })
+        .all(|child| {
+            matches!(
+                child.kind(),
+                "package_clause"
+                    | "import_declaration"
+                    | "const_declaration"
+                    | "type_declaration"
+                    | "var_declaration"
+                    | "function_declaration"
+                    | "method_declaration"
+            )
+        })
 }
 
 pub(super) fn definitions(
@@ -146,8 +145,8 @@ pub(super) fn definitions(
             Some(options),
         )
         .ok_or(Reason::ParseLimit)?;
-    // The added newline would also complete a stray word, as in a file cut short.
-    if tree.root_node().has_error() || (add_newline && !ends_in_declaration(tree.root_node())) {
+    let root = tree.root_node();
+    if root.has_error() || (language == "go" && !only_declarations(root)) {
         return Err(Reason::IncompleteParse);
     }
 

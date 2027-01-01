@@ -710,7 +710,14 @@ async fn context_definition_uses_one_complete_file() {
             format!("type /*{}*/ T int", "x".repeat(754)),
             "ffeb9d4fa8e126159037f057e93bc82c7df7847b",
         ),
-        ("fu".to_owned(), "aa351d8a43b6a454fde28ae82d8c28cbb0274c50"),
+        (
+            "if true { type Brew int }\ntype T int".to_owned(),
+            "ec101c6a5926ce81d7151f12645aebdc44104e6f",
+        ),
+        (
+            "fu\n".to_owned(),
+            "688ff5d834114ca3332a96aff896d40e9815720a",
+        ),
     ] {
         let source = format!("package tea\nfunc Brew() {{}}\n{last}");
         let broken = file(&tea, "cup.go", "go", blob, &[(1, source)]);

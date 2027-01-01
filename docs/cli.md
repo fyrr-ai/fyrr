@@ -345,8 +345,8 @@ interface, also in parentheses. Those of an anonymous interface, such as the
 type of a struct field, are left out. `incomplete` withholds results when the
 file or parse cannot be verified. One Go method whose receiver is not a single
 plain, pointer or generic type name, with or without parentheses, is enough, for
-example `func (x A, y B) M()` or `func (x **A) M()`. Existing access and stale
-response handling still apply.
+example `func (x A, y B) M()` or `func (x **A) M()`. So is one Go statement
+outside a function. Existing access and stale response handling still apply.
 
 ## `fyrr remember`
 
