@@ -398,9 +398,31 @@ printf '%s\n' '{"text":"Review the prerequisites","reason":"Setup changed"}' | f
 fyrr remember --id "$id" --withdraw 2
 ```
 
-List 1 to 16 regular files relative to the worktree root, up to 8 MiB
-in total. Use `/` between components. Links, excluded names such as
-`.env` and `.git`, parent paths and external references are refused.
+In `evidence_refs`, list 1 to 16 regular files, up to 8 MiB in total.
+Give each path from the worktree root, even when you run the command in a
+subdirectory. Use `/` between components and spell each name as on disk.
+Spaces and Unicode letters work. Avoid the following path forms.
+
+| Refused | Examples |
+| --- | --- |
+| Absolute path, or an empty, `.` or `..` component | `/src/a.rs`, `src//a.rs`, `./README.md`, `../a.rs` |
+| Colon, backslash or control character, even if the file name contains it | `docs/10:30.md`, `src/a.rs:12`, `src\a.rs`, a tab |
+| File or directory name that [`fyrr mcp`](#fyrr-mcp) excludes by default | `.git/config`, `.env.local`, `target/a.txt` |
+| Directory, symbolic link, path through one, or file with several hard links | `src` |
+
+If any entry is refused or cannot be read, `remember` saves nothing, exits
+with code 1 and prints only `{"error":"withheld"}` on stderr. It does not
+name the entry. An empty list, a blank entry or a NUL character gives
+`invalid_request` with code 2.
+
+Local findings cannot cite team sources. An HTTPS URL or a source ID such
+as `incident:7` contains a colon and gives `withheld`. A local save treats an
+[`evidence_ref`](#read-the-evidence) from `fyrr context` as a literal file
+path. Even if that file exists, the finding cites only the local file.
+fyrr never contacts the team reader for a local save. For team evidence,
+use a [remote handoff](#remote-handoff) with a runner that accepts the
+references and checks access to every source.
+
 Every read checks the files in the receiving worktree. A missing,
 unreadable or changed file withholds the entire finding. Restoring the
 same bytes at the same path can make it readable again.
