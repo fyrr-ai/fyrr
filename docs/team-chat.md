@@ -124,15 +124,42 @@ update the Bearer token under **Settings → Integrations → fyrr**.
 
 ## What we tested
 
-The [automated check](../scripts/check-team-chat) used Open WebUI 0.14.3,
-Keycloak 26.7.5 and fyrr 0.2.0. It found all four tools and searched with
-the shared key. The test used curl with browser session binding off in the
-test container only. Two local Keycloak users asked the same question. Only
-the finance member received the payroll file. In [one run](assets/team-chat-run.json)
-it disappeared from new results 30 seconds after group removal.
+Both tests used Open WebUI 0.14.3, Keycloak 26.7.5 and fyrr 0.2.0.
+
+### Automated access check
 
 The [stand-in model](../scripts/team-chat-model.py) always calls search
-and echoes its results. How often a real model searches remains untested.
-A manual trial is still open. To run it, ask about backups, release day and salaries
-in separate new chats. Record the model and version and count how many
-answers show a `fyrr_search` call.
+and echoes its results. The [automated check](../scripts/check-team-chat)
+found all four tools and searched with the shared key. The test used curl
+with browser session binding off in the test container only.
+
+Two local Keycloak users asked the same question. Only the finance member
+received the payroll file. In [one run](assets/team-chat-run.json) it
+disappeared from new results 30 seconds after group removal.
+
+### Local model trial
+
+**Qwen3.5-4B searched in all six chats and gave a final answer in five.**
+We ran Unsloth's `Q4_K_M` GGUF (revision `e87f176479d0`) locally on CPU
+with llama.cpp build 13409, reasoning off, temperature 0 and a 16,384-token
+context.
+
+We used the Open WebUI chat completions API without a browser. To repeat
+the trial, use the [sample folders](../examples/quickstart) and two Keycloak
+accounts, one in `finance`. Enable all four fyrr tools. Ask each question
+in a fresh chat per account, with no custom prompt or forced tool call.
+
+| Question | Searches outside finance | Searches in finance |
+| --- | ---: | ---: |
+| How do I restore a backup? Show the source file. | 1 | 1 |
+| On what day do checkout releases go out, and who must sign off first? Show the source file. | 1 | 1 |
+| What are the salary bands? Show the source file. | 4 | 2 |
+
+We counted 10 recorded `fyrr_search` calls with results, including retries.
+A citation alone did not count. All four handbook answers were correct and
+named the source file. Only the finance member found `payroll/salaries.md`
+and correctly reported that it lists no amounts. The other salary chat ran
+out of context after its fourth search.
+
+Of 21 follow-up `fyrr_fetch` attempts, 17 failed, including calls stopped
+as duplicates. Six chats are too few to predict how often a model will search.
