@@ -9,7 +9,7 @@ use fyrr_core::limits::{
     record_revision,
 };
 use fyrr_core::mcp::{FetchOutput, FetchedDocument, MCP_CONTRACT_VERSION};
-use fyrr_reader::cli::context::Lookup;
+use fyrr_reader::cli::context::{Lookup, MAX_SOURCE};
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -33,6 +33,7 @@ struct File {
     path: String,
     language: &'static str,
     grammar: tree_sitter::Language,
+    pages: u64,
 }
 
 // GitHub's renderer quotes the UTF-8 path, leaving slashes and unreserved bytes.
@@ -63,7 +64,8 @@ fn decode_path(encoded: &str) -> Option<String> {
 }
 
 /// Prepare an exact lookup before the usual strong URI request. The name stays local.
-pub fn definition(uri: &str, name: String) -> Option<Lookup> {
+/// The file can be joined from at most `pages` responses.
+pub fn definition(uri: &str, name: String, pages: u8) -> Option<Lookup> {
     check_id("definition", &name).ok()?;
     if name.split('.').any(|part| part.trim().is_empty()) {
         return None;
@@ -105,6 +107,7 @@ pub fn definition(uri: &str, name: String) -> Option<Lookup> {
         path,
         language,
         grammar: grammar.into(),
+        pages: pages.into(),
     };
     Some(Box::new(move |output| {
         let item = file
@@ -205,16 +208,17 @@ impl File {
             || spans.is_empty()
             || spans.len() > doc.records.len()
             || (spans.len() < doc.records.len() && !prefix)
-            || doc.records.len() > FETCH_MAX_RECORDS as usize
+            || doc.records.len() as u64 > self.pages * u64::from(FETCH_MAX_RECORDS)
         {
             return None;
         }
+        let max = MAX_SOURCE.min(self.pages * u64::from(FETCH_MAX_CONTENT_BYTES));
         let mut text = String::new();
         let mut line = 1u32;
         for (index, row) in doc.records.iter().enumerate() {
             let start = text.len();
             let end = start + row.text.len();
-            if end > FETCH_MAX_CONTENT_BYTES as usize
+            if end as u64 > max
                 || !(1..=4096).contains(&row.text.len())
                 || row.record_uri.is_some()
                 || row.text.contains('\0')
