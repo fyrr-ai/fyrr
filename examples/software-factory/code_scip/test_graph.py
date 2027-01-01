@@ -632,6 +632,12 @@ def test_untrusted_excerpts():
             load_excerpt(name, replace(A, config="changed"), sources, build)
         with pytest.raises(ValueError):
             load_excerpt(name, A, sources, (A, hashes, "wrong", data))
+        with pytest.raises(ValueError):
+            load_excerpt(name, A, sources, (A, hashes | {artifact: "wrong"}, *build[2:]))
+        missing = hashes.copy()
+        del missing[artifact]
+        with pytest.raises(ValueError):
+            companion(name, A, missing, lambda _: pytest.fail("unexpected read"))
         shifted = (
             data.replace(b"152 retry", b"151 retry")
             .replace(b"loc: 7:19", b"loc: 7:18")
@@ -689,8 +695,6 @@ def test_untrusted_excerpts():
                 ]
             )
         elif name == "orders.cpp":
-            with pytest.raises(ValueError):
-                load_excerpt(name, A, sources, (A, hashes | {artifact: "wrong"}, *build[2:]))
             for changed in (
                 sources[name].replace(b"retry(1);", b"retry(1); // \\ \t"),
                 sources[name].replace(b"Client::retry(1.0)", b"Client::retry(1  )"),
