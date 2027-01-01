@@ -623,9 +623,11 @@ async fn context_definition_uses_one_complete_file() {
         assert_eq!(find("cup"), json!({"status":"not_found_in_file"}));
     }
     let source = "// č\r\npackage tea\r\ntype Čaj[T any] struct{}\r\ntype (\r\n\tPot interface{ Brew(č T) error }\r\n\
-        \tMug = Čaj[int]\r\n)\r\nfunc (c *Čaj[T]) Brew() { type Leaf int }\r\nfunc (m Mug) pour() {}\r\nfunc Brew() {}\r\n";
+        \tMug = Čaj[int]\r\n)\r\nfunc (c *Čaj[T]) Brew() { type Leaf int }\r\nfunc (m Mug) pour() {}\r\nfunc Brew() {}\r\n\
+        type // č\r\n/* č */ Box struct{ lid interface{ Shut() } }\r\nfunc (Box) Shut() {}\r\n\
+        type Tap interface{ Open(to interface{ Fill() }); Drip() }\r\ntype /* č */ ( /* č */ Cup int )\r\n";
     let uri = uri_of("cup.go");
-    let blob = "d6fba5e41e29104e0ed5beb5480c0fb5613c1b6b";
+    let blob = "5087a59a6e70408dfdce9a6e49af028488f13b7b";
     let reply = file(&uri, "cup.go", "go", blob, &[(1, source.into())]);
     let go = |name| read(json!({"file_uri":uri,"definition":name}), &reply).1;
     for (name, kind, parent, signature, line) in [
@@ -642,6 +644,10 @@ async fn context_definition_uses_one_complete_file() {
         ),
         ("Leaf", "type", Some("Čaj.Brew"), "type Leaf int", 8),
         ("pour", "method", Some("Mug"), "func (m Mug) pour()", 9),
+        ("Box", "struct", None, "type // č\r\n/* č */ Box struct", 11),
+        ("Shut", "method", Some("Box"), "func (Box) Shut()", 13),
+        ("Drip", "method", Some("Tap"), "Drip()", 14),
+        ("Cup", "type", None, "Cup int", 15),
     ] {
         let item = go(name);
         let start = source.find(signature).unwrap();
@@ -663,16 +669,35 @@ async fn context_definition_uses_one_complete_file() {
     let rows = brew["candidates"].as_array().unwrap();
     let names: Vec<_> = rows.iter().map(|s| &s["qualified_name"]).collect();
     assert_eq!(names, ["Pot.Brew", "Čaj.Brew", "Brew"]);
-    let blob = "1ff80e7a04d48af0b0e2819231974fa8b1acdb87";
-    let broken = file(
-        &uri,
-        "cup.go",
-        "go",
-        blob,
-        &[(1, "package tea\nfunc Brew() {}\nfunc (".into())],
-    );
-    let (_, item) = read(json!({"file_uri":uri,"definition":"Brew"}), &broken);
-    assert_eq!(item, json!({"status":"incomplete"}));
+    // Methods of anonymous interfaces belong to no name.
+    assert_eq!(go("Fill"), json!({"status":"not_found_in_file"}));
+    for (last, blob) in [
+        (
+            "func (".to_owned(),
+            "1ff80e7a04d48af0b0e2819231974fa8b1acdb87",
+        ),
+        (
+            "func (x A, y B) M() {}".to_owned(),
+            "14a01db7a1266bdfd6c140c75cc98551bfd174ec",
+        ),
+        (
+            "func (x, y B) M() {}".to_owned(),
+            "70dba2952dd026da1c7786430e75eac10ace73f9",
+        ),
+        (
+            "func (x A, y ...B) M() {}".to_owned(),
+            "b1b61d11d5b5de182a67dd334a7be8edbbd9bb7b",
+        ),
+        (
+            format!("type /*{}*/ T int", "x".repeat(760)),
+            "cb47de2eda572bd2b414367d1a60ab69b1c84eb5",
+        ),
+    ] {
+        let source = format!("package tea\nfunc Brew() {{}}\n{last}");
+        let broken = file(&uri, "cup.go", "go", blob, &[(1, source)]);
+        let (_, item) = read(json!({"file_uri":uri,"definition":"Brew"}), &broken);
+        assert_eq!(item, json!({"status":"incomplete"}), "{last}");
+    }
     response["next_cursor"] = json!("more");
     assert_eq!(find("Cup", &response), json!({"status":"incomplete"}));
     response["next_cursor"] = Value::Null;

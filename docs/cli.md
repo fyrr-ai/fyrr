@@ -328,9 +328,13 @@ For multiple matches, `ambiguous` includes all candidates in source order
 when they fit in 8192 bytes. Otherwise it gives just the status. Try a
 qualified name. `not_found_in_file` applies only to recognized declarations
 in that file. For example, arrow functions assigned to `const` are
-recognized in JavaScript and JSX but not in TypeScript or TSX. `incomplete`
-withholds results when the file or parse cannot be verified. Existing access
-and stale response handling still apply.
+recognized in JavaScript and JSX but not in TypeScript or TSX. In Go, the
+methods of an interface are recognized only when a type declaration names that
+interface. Those of an anonymous interface, such as the type of a struct field,
+are left out. `incomplete` withholds results when the file or parse cannot be
+verified. One Go method whose receiver is not a single plain, pointer or generic
+type name is enough, for example `func (x A, y B) M()` or `func (x (A)) M()`.
+Existing access and stale response handling still apply.
 
 ## `fyrr remember`
 

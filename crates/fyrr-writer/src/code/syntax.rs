@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
-use tree_sitter::{Language, Node, ParseOptions, Parser};
+use tree_sitter::{Language, Node, ParseOptions, Parser, TreeCursor};
 
 const PARSE_BYTES: usize = 256 * 1024;
 
@@ -52,13 +52,29 @@ fn kind(node: Node<'_>, javascript: bool) -> Option<&'static str> {
     })
 }
 
-/// The type that a Go method belongs to, also for `*Cup[T]`.
+/// Whether the Go interface around this method is the whole type of a declaration.
+/// The methods of an anonymous interface belong to no name.
+fn in_named_interface(method: &TreeCursor<'_>) -> bool {
+    let mut owner = method.clone();
+    owner.goto_parent()
+        && owner.goto_parent()
+        && matches!(owner.node().kind(), "type_spec" | "type_alias")
+}
+
+/// The type that a Go method belongs to, also for `*Cup[T]`. The grammar accepts
+/// several receivers, the language only one with at most one name.
 fn receiver(method: Node<'_>) -> Option<Node<'_>> {
     let list = method.child_by_field_name("receiver")?;
-    let mut target = list
-        .named_children(&mut list.walk())
-        .find(|child| child.kind() == "parameter_declaration")?
-        .child_by_field_name("type")?;
+    let mut cursor = list.walk();
+    let mut parameters = list.named_children(&mut cursor).filter(|c| !c.is_extra());
+    let parameter = parameters.next()?;
+    let names = parameter
+        .children_by_field_name("name", &mut parameter.walk())
+        .count();
+    if parameter.kind() != "parameter_declaration" || names > 1 || parameters.next().is_some() {
+        return None;
+    }
+    let mut target = parameter.child_by_field_name("type")?;
     if target.kind() == "pointer_type" {
         // A comment can precede the type.
         target = target.named_children(&mut target.walk()).last()?;
@@ -107,16 +123,30 @@ pub(super) fn definitions(
     // Match the connector's limit precedence. Count declarations before
     // inspecting individual names so an early long name cannot mask overflow.
     let mut declarations = Vec::new();
+    // A standalone Go type includes `type` and any comment after it. One in a
+    // group, which opens with a parenthesis, does not.
+    let mut standalone = None;
     'walk: loop {
         if Instant::now() >= deadline {
             return Err(Reason::ParseLimit);
         }
         let node = cursor.node();
-        if let Some(kind) = kind(node, javascript) {
+        match node.kind() {
+            "type_declaration" => standalone = Some(node),
+            "(" => standalone = None,
+            _ => {}
+        }
+        if let Some(kind) = kind(node, javascript)
+            && (node.kind() != "method_elem" || in_named_interface(&cursor))
+        {
             if declarations.len() == 512 {
                 return Err(Reason::ParseLimit);
             }
-            declarations.push((node, kind));
+            let whole = match node.kind() {
+                "type_spec" | "type_alias" => standalone.take().unwrap_or(node),
+                _ => node,
+            };
+            declarations.push((node, whole, kind));
         }
         if !cursor.goto_first_child() {
             while !cursor.goto_next_sibling() {
@@ -129,11 +159,11 @@ pub(super) fn definitions(
 
     let mut symbols = Vec::with_capacity(declarations.len());
     let mut scopes: Vec<(usize, String, &str)> = Vec::new();
-    for (mut node, mut kind) in declarations {
+    for (node, whole, mut kind) in declarations {
         if Instant::now() >= deadline {
             return Err(Reason::ParseLimit);
         }
-        let mut start = node.start_byte();
+        let start = whole.start_byte();
         while scopes.last().is_some_and(|scope| scope.0 <= start) {
             scopes.pop();
         }
@@ -158,13 +188,6 @@ pub(super) fn definitions(
                         body = target.child(1);
                     }
                 }
-                // A standalone declaration includes `type`, a spec in a group does not.
-                if node.prev_sibling().is_some_and(|s| s.kind() == "type")
-                    && let Some(declaration) = node.parent()
-                {
-                    node = declaration;
-                    start = node.start_byte();
-                }
             }
             "variable_declarator" => {
                 // A function assigned to a variable keeps its body in the value.
@@ -174,7 +197,7 @@ pub(super) fn definitions(
             }
             _ => {}
         }
-        let stop = body.map_or(node.end_byte(), |body| body.start_byte());
+        let stop = body.map_or(whole.end_byte(), |body| body.start_byte());
         let signature = &source[start..stop];
         if local.len() > 256 || signature.len() > 768 || scopes.len() >= 16 {
             return Err(Reason::SymbolLimit);
@@ -188,7 +211,7 @@ pub(super) fn definitions(
             kind = "method";
         }
         let qualified = parent.map_or_else(|| local.to_owned(), |p| format!("{p}.{local}"));
-        let end = node.end_position();
+        let end = whole.end_position();
         symbols.push((
             start,
             json!({
@@ -197,13 +220,13 @@ pub(super) fn definitions(
                 "signature": signature.trim_end(),
                 "enclosing_symbol": parent,
                 "source_span": {
-                    "start_byte": start, "end_byte": node.end_byte(),
-                    "start_line": node.start_position().row + 1,
+                    "start_byte": start, "end_byte": whole.end_byte(),
+                    "start_line": whole.start_position().row + 1,
                     "end_line": end.row + usize::from(end.column > 0),
                 },
             }),
         ));
-        scopes.push((node.end_byte(), qualified, kind));
+        scopes.push((whole.end_byte(), qualified, kind));
     }
     Ok(symbols)
 }
