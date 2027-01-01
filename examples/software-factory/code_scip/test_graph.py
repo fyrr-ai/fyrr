@@ -263,7 +263,12 @@ def matrix():
         build = A, hashes, hashes[artifact], (MATRIX / artifact).read_bytes()
         indexes[project] = load(A, sources, parse, artifact=build)
     for project, path in [(C, "meter.c"), (CPP, "orders.cpp"), (GO, "client.go")]:
-        indexes[project] = companion(path, A, hashes, lambda source: source)
+        index = companion(path, A, hashes, lambda source: source)
+        # The mixed HTTP fixture publishes only files with a supported grammar.
+        indexes[project] = replace(
+            index,
+            includes={k: v for k, v in index.includes.items() if Path(v[0]).suffix in GRAMMARS},
+        )
     sources = {path: data for path, data, _, _ in probes()}
     sources["calls.rs"] = (MATRIX / "calls.rs").read_bytes()
     indexes[SYNTAX] = load(A, sources, parse, pins=dict.fromkeys(indexes, A))
@@ -547,6 +552,27 @@ def test_excerpt_visibility(path, coverage):
         )
         assert len({e.target for e in current.edges if e.target}) == coverage[0]
 
+    if path == "meter.c":
+        use = APP, path, (10, 17)
+        target = APP, "meter.h", (0, 18)
+        assert current.includes == {use: target}
+        assert target not in current.definitions and not current.walk(target, incoming=True)
+        assert [e.kind for e in current.edges] == [
+            "reference",
+            "confirmed_call",
+            "possible_invocation",
+        ]
+        for blocked in ({"meter.h"}, {path}, {path, "meter.h"}):
+            filtered = View(
+                {APP: index}, {APP: A}, lambda _, name, blocked=blocked: name not in blocked
+            )
+            assert not filtered.includes and "meter.h" not in repr(vars(filtered))
+            if path not in blocked:
+                assert filtered.edges == current.edges
+        assert view(index).includes == current.includes
+        missing = view(load(A, {path: (MATRIX / path).read_bytes()}, parse))
+        assert not missing.includes
+
     if path == "orders.cpp":
         derived = site(current, "c:@S@Child")
         service = site(current, "c:@S@Service")
@@ -600,14 +626,14 @@ def test_excerpt_visibility(path, coverage):
         stale = view(index, head)
         coverage = stale.coverage[APP, path]
         assert coverage.compiler == "stale" and coverage.semantic_coverage is None
-        assert not stale.definitions
+        assert not stale.definitions and not stale.includes
         assert len(stale.edges) == current.coverage[APP, path].syntax_calls
         assert all(
             e.kind == "possible_invocation" and not e.target and not e.caller for e in stale.edges
         )
     changed = view(index, replace(A, revision="new"))
     assert changed.coverage[APP, path].compiler == "stale"
-    assert not changed.edges and not changed.definitions
+    assert not changed.edges and not changed.definitions and not changed.includes
 
 
 def test_excerpt_size(tmp_path, monkeypatch):
@@ -691,13 +717,26 @@ def test_untrusted_excerpts():
         elif name == "meter.c":
             source = sources[name]
             body = source.split(b"\n", 2)[2]
-            commented = '#include /* měř\n */ "meter.h" // π\n'.encode() + body
+            commented = '#include /* měř meter.h\n */ "meter.h" // π\n'.encode() + body
             commented = commented.replace(b"\n", b"\r\n")
-            pins = hashes | {name: digest(commented)}
-            load_excerpt(name, A, sources | {name: commented}, (A, pins, *build[2:]))
+            for prefix, column in [(b"", 1), ("/* ž 🧪 */ ".encode(), 15)]:
+                edited = prefix + commented
+                excerpt = data.replace(b"hash loc: 1:1", f"hash loc: 1:{column}".encode())
+                pins = hashes | {name: digest(edited), artifact: digest(excerpt)}
+                index = load_excerpt(
+                    name, A, sources | {name: edited}, (A, pins, digest(excerpt), excerpt)
+                )
+                start = edited.index(b'"meter.h"') + 1
+                assert view(index).includes == {
+                    (APP, name, (start, start + 7)): (APP, "meter.h", (0, 18))
+                }
+            with pytest.raises(ValueError):
+                load_excerpt(name, A, {name: source}, build)
             # A new source pin can leave a stale call at exactly the same byte column.
             quoted = b'char *s="??/";    retry(x) + fn_ptr(x);//";'
             changes = [
+                (name, source.replace(b'"meter.h"', b'"other.h"')),
+                (name, source.replace(b"#include", b" #include")),
                 (name, b'#include\n"meter.h"\n' + body),
                 (name, b'#include // comment\n"meter.h"\n' + body),
                 (name, b'#include\n/*x*/"meter.h"\n' + body),
@@ -714,9 +753,17 @@ def test_untrusted_excerpts():
                 pins = hashes | {path: digest(changed)}
                 with pytest.raises(ValueError):
                     load_excerpt(name, A, sources | {path: changed}, (A, pins, *build[2:]))
-            header, *rows = data.splitlines(keepends=True)
+            include, header, *rows = data.splitlines(keepends=True)
             invalid.extend(
                 [
+                    data.removeprefix(include),
+                    include + data,
+                    data.replace(b"./meter.h", b"./other.h", 1),
+                    data.replace(b'"meter.h"', b'"other.h"'),
+                    data.replace(b"hash loc: 1:1", b"hash loc: 1:2"),
+                    data.replace(b"isImport: 0", b"isImport: 1"),
+                    data.replace(b"isAngled: 0", b"isAngled: 1"),
+                    data.replace(b"isModule: 0", b"isModule: 1"),
                     data.replace(b"./meter.h", b"../meter.h"),
                     data.replace(b"lang: C", b"lang: unknown"),
                     data.replace(b"USR: c:@", b"USR: x:@"),
@@ -727,10 +774,15 @@ def test_untrusted_excerpts():
                     data.replace(b"isDef: 1", b"isDef: 0"),
                     data.replace(b"isDef: 0", b"isDef: 1"),
                     data.replace(b"./meter.h:1:5", b"./meter.h:1:6"),
+                    data.replace(b"retry:1:5", b"retry:1:6"),
+                    data.replace(b"isRedecl: 1", b"isRedecl: 0"),
+                    data.replace(b"DeclRefExpr=retry:3:17", b"DeclRefExpr=retry:1:5"),
+                    data.replace(b"c:@F@retry", b"c:@F@other"),
+                    data.removesuffix(rows[-1]),
                     data.replace(b"c:@F@retry", b"c:@F@missing", 1),
-                    header + data,
-                    header,
-                    b"".join(rows),
+                    include + header + header + b"".join(rows),
+                    include + header,
+                    include + b"".join(rows),
                     # The token is the right length and the symbol still resolves.
                     data.replace(rows[-1], rows[-1].replace(b"name: retry", b"name: other")),
                 ]
