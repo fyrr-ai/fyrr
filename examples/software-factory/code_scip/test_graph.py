@@ -669,17 +669,23 @@ def test_untrusted_excerpts():
                 )
         elif name == "meter.c":
             source = sources[name]
-            commented = source.replace(b"}\n\n", "}\n// měř\n".encode()).replace(b"\n", b"\r\n")
+            body = source.split(b"\n", 2)[2]
+            commented = '#include /* měř\n */ "meter.h" // π\n'.encode() + body
+            commented = commented.replace(b"\n", b"\r\n")
             pins = hashes | {name: digest(commented)}
             load_excerpt(name, A, sources | {name: commented}, (A, pins, *build[2:]))
             # A new source pin can leave a stale call at exactly the same byte column.
             quoted = b'char *s="??/";    retry(x) + fn_ptr(x);//";'
             changes = [
+                (name, b'#include\n"meter.h"\n' + body),
+                (name, b'#include // comment\n"meter.h"\n' + body),
+                (name, b'#include\n/*x*/"meter.h"\n' + body),
                 (name, source.replace(b"}\n\n", b"}\n#define retry(x) 0\n")),
                 (name, source.replace(source.splitlines()[6], quoted)),
                 ("meter.h", sources["meter.h"] + b"#define retry(x) other(x)\n"),
                 ("meter.h", b"/*  retry */ " + sources["meter.h"]),
                 ("meter.h", b"int retry(// ??/\nint x\n);\n"),
+                ("meter.h", b"int retry(int x); // c\r#define retry(x) 0\n"),
             ]
             for tail in (b"\\ ", b"??/", b"??/\t"):
                 changes.append((name, source.replace(b"&retry;", b"&retry; // " + tail)))

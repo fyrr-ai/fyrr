@@ -214,6 +214,14 @@ def _check_meter_tokens(root, source, expected):
     end = 0
     while pending:
         node = pending.pop()
+        if node.type == "preproc_include":
+            # Only a newline outside a comment ends the directive. Tree-sitter
+            # also accepts one between #include and the header name.
+            previous = node.start_byte
+            for part in node.children:
+                require(b"\n" not in source[previous : part.start_byte])
+                previous = part.end_byte
+            require(b"\n" in source[previous : node.end_byte])
         if node.child_count and node.type != "string_literal":
             pending.extend(reversed(node.children))
             continue
