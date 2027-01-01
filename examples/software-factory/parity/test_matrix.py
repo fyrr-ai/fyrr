@@ -112,6 +112,11 @@ def test_reader(rows):
         assert rows[f"fyrr/{path}/import"]["status"] == "passed", path
         for arm in ("native", "Loom"):
             assert rows[f"{arm}/{path}/import"]["status"] == "untested"
+    for path in ("a.ts", "a.mts", "a.cts", "a.tsx", "a.js", "a.jsx"):
+        for arm in ("native", "Loom", "fyrr"):
+            status = "passed" if (arm, path) == ("fyrr", "a.ts") else "untested"
+            assert rows[f"{arm}/{path}/inherit"]["status"] == status
+            assert rows[f"{arm}/{path}/override"]["status"] == "untested"
     for key in (
         "fyrr/a.go/embed",
         "fyrr/a.go/implement",
@@ -576,14 +581,24 @@ def test_release_controls(rows, monkeypatch, tmp_path):
                 assert changed[key] == rows[key]
         assert changed["fyrr/a.rs/resolved"] == rows["fyrr/a.rs/resolved"]
 
-    def damage_import(view, indexes, heads, allowed, **kwargs):
-        view_init(view, indexes, heads, allowed, **kwargs)
+    def damage_web(view, indexes, heads, allowed, **kwargs):
         project = matrix.PROJECT
         if project not in heads or heads[project].revision != revision:
-            return
+            return view_init(view, indexes, heads, allowed, **kwargs)
+        if fault == "hidden":
+            return view_init(
+                view, indexes, heads, lambda p, f: allowed(p, f) and f != path, **kwargs
+            )
+        if fault == "outdated":
+            return view_init(
+                view, indexes, {project: replace(heads[project], config="old")}, allowed, **kwargs
+            )
+        view_init(view, indexes, heads, allowed, **kwargs)
         edge = next(e for e in view.edges if e.use == (project, path, span))
         if fault == "duplicate":
             view.edges.append(edge)
+        elif fault == "extra":
+            view.edges.append(replace(edge, use=(project, path, (280, 287))))
         elif fault == "missing":
             view.edges.remove(edge)
         elif fault == "identity":
@@ -605,7 +620,26 @@ def test_release_controls(rows, monkeypatch, tmp_path):
                 )
             view.edges.append(edge)
 
-    monkeypatch.setattr(matrix.graph.View, "__init__", damage_import)
+    monkeypatch.setattr(matrix.graph.View, "__init__", damage_web)
+    path = "app.ts"
+    key = "fyrr/a.ts/inherit"
+    for revision, span, fault in (
+        ("ts", (288, 292), "caller"),
+        ("ts-rebound", (288, 292), "identity"),
+        ("ts", (288, 292), "extra"),
+        ("ts-rebound", (339, 344), "missing"),
+        ("ts", (386, 391), "duplicate"),
+        ("ts-rebound", (392, 397), "occurrence"),
+        ("ts", (374, 379), "call"),
+        ("ts-rebound", (392, 397), "call"),
+        ("ts", None, "hidden"),
+        ("ts-rebound", None, "outdated"),
+    ):
+        changed = rows | matrix.task_rows()
+        matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+        assert changed[key]["status"] == "failed", (revision, span, fault)
+        assert matrix.release(clean | {key: changed[key]}) == "blocked"
+
     imports = {"app.ts": "a.ts", "form.tsx": "a.tsx", "worker.js": "a.js", "panel.jsx": "a.jsx"}
     for revision, path, span, fault in (
         ("ts", "app.ts", (17, 22), "span"),
