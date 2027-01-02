@@ -39,6 +39,7 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
             &Origin {
                 branch: p.branch.clone(),
                 upgrade: false,
+                slow: BTreeSet::new(),
             },
             &revision,
             path,
@@ -46,6 +47,7 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
             bytes.as_bytes(),
         )
         .unwrap()
+        .0
     };
     let doc = make(&project);
     let map = doc
@@ -84,6 +86,7 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
         origin: Origin {
             branch: project.branch.clone(),
             upgrade: false,
+            slow: BTreeSet::new(),
         },
         revision: revision.clone(),
         files: [(path.to_owned(), (blob.clone(), bytes.len()))].into(),
@@ -175,4 +178,87 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
     assert!(readable(&project, path).is_err());
     project.branch = None;
     assert!(make(&project).metadata.unwrap().connector_map.unwrap()["ref"].is_null());
+}
+
+#[tokio::test]
+async fn an_upgrade_keeps_published_syntax_when_parsing_takes_too_long() {
+    let (_, dir) = crate::lease::tests::local_config("git-slow");
+    let loaded = fyrr_core::config::parse(&format!(
+        "[namespace]\nname='folder'\n[storage]\nuri='file://{}'\n\
+         [identity]\nstdio_user='me'\nstdio_readers=['usr:me']\nhashing_key={{env='PATH'}}\n\
+         [[sources]]\nid='folder'\ntype='local-files'\npermissions='fixed'\nreaders=['usr:me']\n",
+        dir.display()
+    ))
+    .unwrap();
+    let config = &loaded.config;
+    crate::commit::create(config).await.unwrap();
+    let revision = "a".repeat(40);
+    let project = Project {
+        root: dir.join("root"),
+        state: dir.join("state"),
+        shared: dir.join("b".repeat(64)),
+        worktree_id: "c".repeat(64),
+        branch: None,
+        revision: Some(revision.clone()),
+    };
+    let origin = |upgrade: bool, slow: &[&str]| Origin {
+        branch: None,
+        upgrade,
+        slow: slow.iter().map(|&path| path.to_owned()).collect(),
+    };
+    let text = "# 🍵\ndef sip(): pass\n";
+    let blob = hex::encode(ring::digest::digest(
+        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        format!("blob {}\0{text}", text.len()).as_bytes(),
+    ));
+    let render = |origin: &Origin, path: &str, text: &str| {
+        document(&project, origin, &revision, path, &blob, text.as_bytes()).unwrap()
+    };
+
+    // What the older renderer published, before it knew scripts without a suffix.
+    let old = crate::folder::project::Renderers(&[1]);
+    let fast = origin(false, &[]);
+    let late = origin(false, &["slow's.py", "sip"]);
+    let changes = [
+        render(&late, "slow's.py", text),
+        render(&fast, "sip", text),
+        render(&fast, "čaj.py", text),
+        render(&fast, "broken.py", "def sip(\n"),
+    ]
+    .map(|(mut change, _)| {
+        change.source_revision = Some(old.revision(&revision));
+        change
+    });
+    crate::python::sync_git_snapshot(&loaded, old, &revision, changes.into())
+        .await
+        .unwrap();
+    for (slow, expected) in [
+        (&["slow's.py", "sip"][..], Ok(())),
+        (&["čaj.py"], Err(WriterError::BatchInvalid)),
+        (&["sip", "čaj.py"], Err(WriterError::BatchInvalid)),
+        (&["broken.py"], Err(WriterError::BatchInvalid)),
+        (&["unknown.py"], Err(WriterError::BatchInvalid)),
+    ] {
+        let kept = keeps_syntax(config, &origin(true, slow), &revision).await;
+        assert_eq!(kept, expected, "{slow:?}");
+    }
+    // Without both an upgrade and a slow file, nothing is read from storage.
+    let missing =
+        fyrr_core::config::parse("[namespace]\nname='folder'\n[storage]\nuri='file:///missing'\n")
+            .unwrap()
+            .config;
+    for origin in [origin(true, &[]), origin(false, &["čaj.py"])] {
+        assert_eq!(keeps_syntax(&missing, &origin, &revision).await, Ok(()));
+    }
+
+    // A file published as text stays text, even if it could be parsed by now.
+    let python = "#!/usr/bin/env python3\n".to_owned() + text;
+    let (parsed, timeout) = render(&fast, "sip", &python);
+    assert!(!timeout && parsed.sections.len() == 2);
+    let (kept, timeout) = render(&late, "sip", &python);
+    assert!(timeout && kept.sections.len() == 1);
+    assert_eq!(kept.sections[0].text, python);
+    let map = kept.metadata.unwrap().connector_map.unwrap();
+    assert_eq!(map["extraction_status"], "text_fallback");
+    assert_eq!(map["reason"], "parse_limit");
 }

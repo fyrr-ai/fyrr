@@ -24,6 +24,56 @@ fn section(text: &str, location: Location) -> Section {
     }
 }
 
+/// The program that `env` starts with these arguments. None if that is not plain,
+/// so the caller must not guess a language.
+fn env_program(args: &str) -> Option<&str> {
+    let args = args.trim_ascii_start();
+    let split = args.strip_prefix("--split-string=").or_else(|| {
+        let (flags, rest) = args.strip_prefix('-')?.split_once('S')?;
+        flags.bytes().all(|b| b == b'v').then_some(rest)
+    });
+    let mut words = split.unwrap_or(args).split_ascii_whitespace();
+    // Quotes, escapes, comments and variables can move the end of a word.
+    let mut next = || {
+        words.next().filter(|word| {
+            !word.starts_with('#')
+                && !word.contains(['\'', '"', '\\'])
+                && (!word.contains('$') || word.contains('='))
+        })
+    };
+    let mut word = next()?;
+    if split.is_none() {
+        // Linux passes the rest of the line as one argument, others split it.
+        return (!word.starts_with('-') && !word.contains('=')).then_some(word);
+    }
+    while let Some(option) = word.strip_prefix('-') {
+        let short = option.trim_start_matches(['i', 'v']);
+        match option.split_once('=').map_or(option, |(name, _)| name) {
+            "" | "-" => {
+                word = next()?;
+                break;
+            }
+            "-ignore-environment"
+            | "-debug"
+            | "-default-signal"
+            | "-ignore-signal"
+            | "-block-signal"
+            | "-list-signal-handling" => {}
+            "-unset" | "-chdir" | "-argv0" if option.contains('=') => {}
+            "-unset" | "-chdir" | "-argv0" => _ = next()?,
+            _ if option.starts_with('-') => return None,
+            _ if matches!(short, "u" | "C" | "a") => _ = next()?,
+            _ if short.is_empty() || short.starts_with(['u', 'C', 'a']) => {}
+            _ => return None,
+        }
+        word = next()?;
+    }
+    while word.contains('=') {
+        word = next()?;
+    }
+    Some(word)
+}
+
 /// Whether the first line starts Python, directly or through `env`. Python in a
 /// directory name, an argument of another program or a comment does not count.
 fn python_script(data: &[u8]) -> bool {
@@ -34,12 +84,12 @@ fn python_script(data: &[u8]) -> bool {
     else {
         return false;
     };
-    let mut words = line.split_ascii_whitespace();
-    let mut program = words.next().unwrap_or_default();
+    let line = line.trim_ascii();
+    let (mut program, args) = line
+        .split_once(|c: char| c.is_ascii_whitespace())
+        .unwrap_or((line, ""));
     if program.rsplit('/').next() == Some("env") {
-        program = words
-            .find(|w| *w != "-S" && (w.starts_with('-') || !w.contains('=')))
-            .unwrap_or_default();
+        program = env_program(args).unwrap_or_default();
     }
     program
         .rsplit('/')
@@ -56,12 +106,15 @@ fn adjacent(source: &str, from: usize, to: usize) -> bool {
 /// The caller supplies an authorized repo-relative path, immutable commit and
 /// original bytes from that tree, plus a fresh map with repository, ref and blob ID.
 /// Empty blobs have no sections and must be skipped by the producer.
+/// Also returns whether parsing ran out of time. With `slow`, renders the same
+/// text as then without parsing, because another attempt could finish in time.
 /// Also returns whether the parser ran out of time, so a repeat could differ.
 pub(crate) fn extract(
     path: &str,
     revision: &str,
     data: &[u8],
     metadata: &mut Map<String, Value>,
+    slow: bool,
 ) -> (Vec<Section>, bool) {
     let file = Path::new(path);
     let extension = match file.extension() {
@@ -117,6 +170,9 @@ pub(crate) fn extract(
     let symbols = grammar
         .ok_or(Reason::UnsupportedGrammar)
         .and_then(|grammar| {
+            if slow {
+                return Err(Reason::ParseTimeout);
+            }
             syntax::inspect(source, &grammar, language, |node| {
                 if language != "go" || node.kind() != "comment" {
                     return;

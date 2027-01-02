@@ -602,6 +602,7 @@ Tree-sitter to split text at recognized declarations. To read the
 matching section, run `fyrr search charge_once --output content`.
 A file without an extension is read as Python if its first line starts
 Python directly or through `env`, such as `#!/usr/bin/env python3`.
+If `env` options leave the program unclear, the file stays text.
 In Go, a comment directly above a declaration stays in its section unless
 it is too long. An empty line between them keeps it out.
 Other UTF-8 text stays searchable. When a file has no supported grammar,
@@ -662,6 +663,12 @@ build refuses to search or update that index and stops with
 `cursor_invalid`. A new commit does not help: use the newer build in that
 worktree. No released version uses this index, and the rebuild does not
 touch team namespaces.
+
+A file that takes too long to parse is indexed as text. During a rebuild at
+the same commit, this applies only to files that the old index also held as
+text. Otherwise the command stops with `batch_invalid` and keeps the old
+index. Repeat it when the computer is less busy. If that does not help,
+make a new commit.
 
 An explicit `--config`, `FYRR_CONFIG`, an existing `fyrr.toml` in the
 current directory, or any of `FYRR_READER`, `FYRR_NAMESPACE` and

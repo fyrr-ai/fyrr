@@ -80,6 +80,15 @@ fn source_uri(worktree: &str, revision: &str, path: &str) -> io::Result<String> 
     Ok(uri.to_string())
 }
 
+/// The rows of this commit from any renderer that this build knows.
+fn known_rows(revision: &str) -> String {
+    let known: Vec<_> = RENDERERS
+        .revisions(revision)
+        .map(|known| format!("source_revision = {}", fyrr_storage::sql(&known)))
+        .collect();
+    format!("source_id = 'folder' AND ({})", known.join(" OR "))
+}
+
 fn content_rows(revision: &str) -> String {
     format!(
         "source_id = 'folder' AND source_revision = {}",
@@ -96,6 +105,38 @@ struct Origin {
     branch: Option<String>,
     /// An older renderer published this commit.
     upgrade: bool,
+    /// Paths that took too long to parse, so their text is published instead.
+    /// A later attempt could finish in time and must not differ from that.
+    slow: BTreeSet<String>,
+}
+
+/// The source revision and connector map of one published row.
+async fn stored(
+    dataset: &lance::Dataset,
+    rows: &str,
+) -> Result<Option<(String, serde_json::Value)>> {
+    let bad = WriterError::PublicationUnavailable;
+    let row = dataset
+        .scan()
+        .project(&["connector_map", "source_revision"])?
+        .filter(rows)?
+        .limit(Some(1), None)?
+        .try_into_batch()
+        .await?;
+    if row.num_rows() == 0 {
+        return Ok(None);
+    }
+    let revision = crate::apply::strings(&row, "source_revision")?.value(0);
+    let maps = row
+        .column_by_name("connector_map")
+        .and_then(|column| {
+            column
+                .as_any()
+                .downcast_ref::<arrow_array::LargeBinaryArray>()
+        })
+        .ok_or(bad)?;
+    let map = serde_json::from_slice(maps.value(0)).map_err(|_| bad)?;
+    Ok(Some((revision.to_owned(), map)))
 }
 
 async fn origin(project: &Project, config: &Config) -> Result<Origin> {
@@ -105,39 +146,16 @@ async fn origin(project: &Project, config: &Config) -> Result<Origin> {
     let new = Origin {
         branch: project.branch.clone(),
         upgrade: false,
+        slow: BTreeSet::new(),
     };
     if head.content.is_none() {
         return Ok(new);
     }
-    let known: Vec<_> = RENDERERS
-        .revisions(revision)
-        .map(|known| format!("source_revision = {}", fyrr_storage::sql(&known)))
-        .collect();
     let dataset = fyrr_storage::pinned(config, &head).await?;
-    let row = dataset
-        .scan()
-        .project(&["connector_map", "source_revision"])?
-        .filter(&format!(
-            "source_id = 'folder' AND ({})",
-            known.join(" OR ")
-        ))?
-        .limit(Some(1), None)?
-        .try_into_batch()
-        .await?;
-    if row.num_rows() == 0 {
+    let Some((rendered, map)) = stored(&dataset, &known_rows(revision)).await? else {
         return Ok(new);
-    }
-    let upgrade =
-        crate::apply::strings(&row, "source_revision")?.value(0) != RENDERERS.revision(revision);
-    let maps = row
-        .column_by_name("connector_map")
-        .and_then(|column| {
-            column
-                .as_any()
-                .downcast_ref::<arrow_array::LargeBinaryArray>()
-        })
-        .ok_or(bad)?;
-    let map: serde_json::Value = serde_json::from_slice(maps.value(0)).map_err(|_| bad)?;
+    };
+    let upgrade = rendered != RENDERERS.revision(revision);
     if map["worktree_id"] != project.worktree_id || map["commit_sha"] != revision {
         return Err(bad);
     }
@@ -148,9 +166,35 @@ async fn origin(project: &Project, config: &Config) -> Result<Origin> {
         }
         _ => return Err(bad),
     };
-    Ok(Origin { branch, upgrade })
+    Ok(Origin {
+        branch,
+        upgrade,
+        ..new
+    })
 }
 
+/// A slow machine is no reason to replace published syntax. An older renderer's
+/// text has none to lose, so only such a file may become text in an upgrade.
+async fn keeps_syntax(config: &Config, origin: &Origin, revision: &str) -> Result<()> {
+    if !origin.upgrade || origin.slow.is_empty() {
+        return Ok(());
+    }
+    let head = fyrr_storage::optional_head(config)
+        .await?
+        .ok_or(WriterError::PublicationUnavailable)?;
+    let dataset = fyrr_storage::pinned(config, &head).await?;
+    for path in &origin.slow {
+        let id = fyrr_storage::sql(path);
+        let rows = format!("{} AND root_id = {id}", known_rows(revision));
+        let prior = stored(&dataset, &rows).await?;
+        if prior.is_none_or(|(_, map)| map["extraction_status"] != "text_fallback") {
+            return Err(WriterError::BatchInvalid);
+        }
+    }
+    Ok(())
+}
+
+/// Also returns whether parsing ran out of time. See [`crate::code::extract`].
 fn document(
     project: &Project,
     origin: &Origin,
@@ -158,7 +202,7 @@ fn document(
     path: &str,
     blob: &str,
     data: &[u8],
-) -> io::Result<DocumentChange> {
+) -> io::Result<(DocumentChange, bool)> {
     let invalid = io::ErrorKind::InvalidData;
     // The local connector map is private to this worktree. Never store absolute paths.
     let repo = project
@@ -172,11 +216,8 @@ fn document(
         ("worktree_id".to_owned(), json!(project.worktree_id)),
         ("blob_sha".to_owned(), json!(blob)),
     ]);
-    let (sections, timeout) = crate::code::extract(path, revision, data, &mut map);
-    // A slow machine is no reason to replace a published rendering.
-    if timeout && origin.upgrade {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
+    let slow = origin.slow.contains(path);
+    let (sections, timeout) = crate::code::extract(path, revision, data, &mut map, slow);
     // Syntax may fall back to text. Losing bytes or introducing a placeholder
     // instead of the committed file would be a partial scan.
     if sections.is_empty()
@@ -187,7 +228,7 @@ fn document(
     {
         return Err(invalid.into());
     }
-    Ok(DocumentChange {
+    let document = DocumentChange {
         op: ChangeOp::Upsert,
         root_id: path.to_owned(),
         source_revision: Some(RENDERERS.revision(revision)),
@@ -211,7 +252,8 @@ fn document(
         }),
         attributes: Vec::new(),
         sections,
-    })
+    };
+    Ok((document, timeout))
 }
 
 /// One complete scan of the commit. Every blob was verified and every file was
@@ -238,6 +280,7 @@ struct Receipt {
     cursor: String,
     publication_id: String,
     rows: u64,
+    slow: BTreeSet<String>,
 }
 
 /// Everything besides the Git objects that decides how a commit is rendered.
@@ -308,7 +351,7 @@ impl Stage {
 fn collect(
     project: &Project,
     config: &Config,
-    origin: Origin,
+    mut origin: Origin,
     render: bool,
 ) -> Result<(Snapshot, Vec<DocumentChange>)> {
     let revision = project
@@ -346,11 +389,11 @@ fn collect(
             if !render {
                 return Ok(());
             }
-            stage.push(
-                config,
-                source,
-                document(project, &origin, revision, path, blob, data)?,
-            )
+            let (document, timeout) = document(project, &origin, revision, path, blob, data)?;
+            if timeout {
+                origin.slow.insert(path.to_owned());
+            }
+            stage.push(config, source, document)
         },
     )
     .map_err(|err| match err.kind() {
@@ -489,7 +532,7 @@ impl Snapshot {
         let data = current(project, path, *size)?
             .filter(|data| git::matches_oid(blob, "blob", data))
             .ok_or(denied)?;
-        let doc = document(project, &self.origin, revision, path, blob, &data)?;
+        let (doc, _) = document(project, &self.origin, revision, path, blob, &data)?;
         let mut start = 0;
         for section in &doc.sections {
             let text = section.text.as_str();
@@ -578,12 +621,19 @@ pub(super) async fn refresh(index: &Index) -> Result<Snapshot> {
     let current = reopen(project)?;
     check_config(&current, &loaded.config)?;
     let config = loaded.config.clone();
-    let origin = origin(&current, &config).await?;
+    let mut origin = origin(&current, &config).await?;
     let inputs = inputs(&current, &config, &origin);
     let path = project.state.join("snapshot.json");
     let receipt = fs::read(&path)
         .ok()
         .and_then(|data| serde_json::from_slice::<Receipt>(&data).ok());
+    // Render a commit the same way again, also in another build of this renderer.
+    if let Some(receipt) = &receipt
+        && let Some(oid) = &current.revision
+        && RENDERERS.cursor_revision(&receipt.cursor).ok() == Some(&RENDERERS.revision(oid))
+    {
+        origin.slow.clone_from(&receipt.slow);
+    }
     // A receipt can only confirm. Anything else is decided by a full scan.
     if let Some(receipt) = &receipt
         && inputs.as_ref() == Some(&receipt.inputs)
@@ -631,6 +681,7 @@ async fn publish(
     }
     reopen(project)?;
     check_config(project, &loaded.config)?;
+    keeps_syntax(&loaded.config, &snapshot.origin, &snapshot.revision).await?;
     // The sync owner binds this exact document set to the OID, finishes
     // reconciliation and confirms the commit before returning success.
     let scanned = documents.iter().map(|d| d.sections.len() as u64).sum();
@@ -670,6 +721,7 @@ async fn publish(
         cursor,
         publication_id: manifest.publication_id,
         rows,
+        slow: snapshot.origin.slow.clone(),
     };
     Ok((snapshot, Some(receipt)))
 }

@@ -5,7 +5,7 @@ const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 fn check(path: &str, source: &str, status: &str) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert("ref".into(), "main".into());
-    let (sections, _) = extract(path, REVISION, source.as_bytes(), &mut map);
+    let (sections, _) = extract(path, REVISION, source.as_bytes(), &mut map, false);
     assert_eq!(map["path"], path);
     assert_eq!(map["ref"], "main");
     assert_eq!(map["revision"], REVISION);
@@ -148,6 +148,34 @@ fn fallback_and_limits_do_not_publish_spurious_definitions() {
         ("sip", "#!/opt/python3/bin/bash", "unknown"),
         ("sip", "#!/usr/bin/python3-config", "unknown"),
         ("sip", "\n#!/usr/bin/python3", "unknown"),
+        // `env` runs another program here, or nothing that is certain.
+        (
+            "sip",
+            "#!/usr/bin/env -S --chdir=./python3 /bin/cat",
+            "unknown",
+        ),
+        (
+            "sip",
+            "#!/usr/bin/env -S --chdir ./python3 /bin/cat",
+            "unknown",
+        ),
+        ("sip", "#!/usr/bin/env -S -C ./python3 /bin/cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S -iC./python3 /bin/cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S -u python3 cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S --argv0 python3 cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S P=/bin/python3 cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S -- cat python3", "unknown"),
+        ("sip", "#!/usr/bin/env -S -u FOO\\_cat python3", "unknown"),
+        ("sip", "#!/usr/bin/env -S P='a python3' cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S -u ${X} python3 cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S -u # python3", "unknown"),
+        ("sip", "#!/usr/bin/env -S -0 python3", "unknown"),
+        ("sip", "#!/usr/bin/env -S --unknown python3", "unknown"),
+        ("sip", "#!/usr/bin/env -S -u", "unknown"),
+        ("sip", "#!/usr/bin/env -u python3", "unknown"),
+        ("sip", "#!/usr/bin/env -iS python3", "unknown"),
+        ("sip", "#!/usr/bin/env P=1 python3", "unknown"),
+        ("sip", "#!/usr/bin/env", "unknown"),
         ("sip.in", python, "unknown"),
         ("sip.json", python, "json"),
         ("Makefile", python, "unknown"),
@@ -188,7 +216,7 @@ fn fallback_and_limits_do_not_publish_spurious_definitions() {
     check("empty.rs", "", "parsed");
     for (bytes, reason) in [(b"\x00", "binary"), (b"\xff", "invalid_utf8")] {
         let mut map = Map::new();
-        let (sections, _) = extract("bad.rs", REVISION, bytes, &mut map);
+        let (sections, _) = extract("bad.rs", REVISION, bytes, &mut map, false);
         assert_eq!(map["reason"], reason);
         assert_eq!(map["extraction_status"], "text_fallback");
         assert!(!map.contains_key("sections"));
@@ -230,6 +258,19 @@ fn python_methods_and_nested_functions_keep_original_offsets() {
         ("bin/sip", "#!/usr/bin/env python3"),
         ("čaj.d/v1.2/sip", "#! /usr/bin/python3.12 -u"),
         (".sip", "#!/usr/bin/env -S LANG=C python -u"),
+        ("sip", "#!/usr/bin/env python3 -u"),
+        ("sip", "#!/usr/bin/env -S -u FOO python3"),
+        (
+            "sip",
+            "#!/usr/bin/env -S -uFOO --unset BAR --unset=BAZ python3",
+        ),
+        ("sip", "#!/usr/bin/env -S -C /čaj --chdir=/bin/cat python3"),
+        ("sip", "#!/usr/bin/env -S -- python3"),
+        ("sip", "#!/usr/bin/env -S - P=${HOME}/čaj python3"),
+        ("sip", "#!/usr/bin/env -S -i --default-signal=PIPE python3"),
+        ("sip", "#!/usr/bin/env -vS python3"),
+        ("sip", "#!/usr/bin/env -Spython3 -u"),
+        ("sip", "#!/usr/bin/env --split-string=python3 -u"),
     ] {
         let map = check(path, &format!("{line}\r\n{source}"), "parsed");
         assert_eq!(map["language"], "python");
