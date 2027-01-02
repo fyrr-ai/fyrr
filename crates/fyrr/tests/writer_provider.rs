@@ -193,6 +193,14 @@ fn embedding_refusals_isolate_documents_on_storage() {
             record
         );
     }
+    // The first chunk is over the limit, and its second half is only white space,
+    // which the service refuses.
+    let gap = "\n".repeat(17_000);
+    std::fs::write(notes.join("gap.txt"), format!("brew{gap}tea")).unwrap();
+    let halved = run(sync);
+    assert_eq!(halved["stats"]["upserts"], 1);
+    assert_eq!(halved["stats"]["quarantined"], 0);
+    run(commit);
     limit.store(1, SeqCst);
     std::fs::write(notes.join("new.txt"), "different").unwrap();
     let out = sandbox.configured(&config, sync, &[]);

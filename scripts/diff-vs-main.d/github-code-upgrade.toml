@@ -1,4 +1,5 @@
-# A change to notebook extraction must leave an existing Python revision untouched.
+# Source files indexed by main's connector: the next one reads each file at most once
+# more, serves the old text until then and is idle afterwards.
 storage = ["local"]
 
 [fixture]
@@ -24,42 +25,55 @@ api_endpoint = "{endpoint}"
 id = 1
 branch = "main"
 code = true
-code_paths = ["*"]
 """
 
+[[expect]]
+match = '^sync after the upgrade \| (provider_requests: .*/git/blobs/230907679c129e90aceaa7f57560e4098dba45dd".*|report\[0\]: .*"upserts": 1.*|(request (GET|PUT) ok |requests by kind (GET|PUT) )dataset\.lance.*: \d+ -> \d+)$'
+why = "the new format reads each source file once more"
+
+[[expect]]
+match = '^(publish after the upgrade|sync the unchanged file) \| (provider_requests: .*/git/blobs/230907679c129e90aceaa7f57560e4098dba45dd".*|report\[0\]: .*"lance_version": 13.*|state\.(head\.content|status)\.lance_version: 11 -> 13|state\.history: .*"#3 v13 rows=3 files=68 deletions=0 .*|state\.objects: .*"policy/2-\{hex\}\.json".*)$'
+why = "the file read once more is published in place of the old row"
+
+[[expect]]
+match = '^publish after the upgrade \| (request|requests by kind) (GET|HEAD|PUT) .*: \d+ -> \d+$'
+why = "publishing the file read once more costs the same requests as any edit"
+
+[[expect]]
+match = '^sync the unchanged file \| request (GET|HEAD) ok (dataset\.lance/_versions/1[13]\.manifest|policy/[12]-\{hex\}\.json): \d -> \d$'
+why = "an idle sync makes as many requests as on main and reads the newer version"
+
+[[expect]]
+match = '^[^|]+ \| state\.rows\.github/github:repo:1:file:[0-9a-f]{32}:[0-9a-f]{64}: \["sha256:[0-9a-f]{64} [0-9a-f]{12}"\] -> \["sha256:[0-9a-f]{64} [0-9a-f]{12}"\]$'
+why = "the one row of the file keeps its exact bytes and its first line, and no stored definitions"
+
 [[step]]
-name = "index window.pyw on main"
+name = "index a file on main"
 fake = [
-  { op = "branch", args = { repo_id = 1, files = { "window.pyw" = "def window(): pass" } } },
+  { op = "branch", args = { repo_id = 1, files = { "window.py" = "def window():\r\n    pass\r\n" } } },
 ]
 connector = "base"
 run = ["writer", "sync", "github", "--kind", "content"]
-snapshot = false
 
 [[step]]
-name = "publish window.pyw"
+name = "publish the file"
 host = "commit"
 run = ["writer", "commit"]
-snapshot = false
 
 [[step]]
 name = "verify idle scan on main"
 connector = "base"
 run = ["writer", "sync", "github", "--kind", "content"]
-snapshot = false
 
 [[step]]
-name = "resume with unchanged Python source"
+name = "sync after the upgrade"
 run = ["writer", "sync", "github", "--kind", "content"]
-snapshot = false
 
 [[step]]
-name = "commit after deployment"
+name = "publish after the upgrade"
 host = "commit"
 run = ["writer", "commit"]
-snapshot = false
 
 [[step]]
-name = "rescan unchanged window.pyw"
+name = "sync the unchanged file"
 run = ["writer", "sync", "github", "--kind", "content"]
-snapshot = false

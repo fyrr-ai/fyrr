@@ -19,33 +19,6 @@ documents = ["pypdf>=6.8,<8", "openpyxl>=3.1,<4", "defusedxml>=0.7,<1"]
 google-drive = ["google-auth>=2.40,<3", "requests>=2.32,<3", "openpyxl>=3.1,<4"]
 # Notion uses REST only; requests is already locked for Google Drive.
 notion = ["requests>=2.32,<3"]
-# Optional syntax extraction. Bump EXTRACTOR_VERSION when any pin changes.
-code = [
-    "tree-sitter==0.27.0",
-    "tree-sitter-rust==0.24.2",
-    "tree-sitter-python==0.25.0",
-    "tree-sitter-typescript==0.23.2",
-    "tree-sitter-javascript==0.25.0",
-    "tree-sitter-go==0.25.0",
-    "tree-sitter-java==0.23.5",
-    "tree-sitter-c-sharp==0.25.1",
-    "tree-sitter-kotlin==1.2.0",
-    "tree-sitter-php==0.26.0",
-    "tree-sitter-bash==0.25.1",
-    "tree-sitter-c==0.24.2",
-    "tree-sitter-cpp==0.23.4",
-    "tree-sitter-lua==0.5.0",
-    "tree-sitter-ruby==0.23.1",
-    "tree-sitter-scala==0.26.15",
-    "tree-sitter-swift==0.7.6",
-    "tree-sitter-sql==0.3.13",
-    "tree-sitter-hcl==1.2.0",
-    "tree-sitter-make==1.1.1",
-    "tree-sitter-yaml==0.7.2",
-    "tree-sitter-markdown==0.5.4",
-    # Upstream publishes only these two wheels and no source distribution.
-    "tree-sitter-dockerfile==0.2.0; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'darwin' and platform_machine == 'arm64')",
-]
 # App installation signing and REST; cryptography is already present for Drive.
 github = ["requests>=2.32,<3", "PyJWT[crypto]>=2.10,<3"]
 slack = ["requests>=2.32,<3"]
@@ -185,11 +158,28 @@ dev = [
     "pytest==9.2.0",
     "ruff==0.17.6",
     "jsonschema>=4.23,<5",
-    "fyrr-connectors[code,documents,google-drive,github,postgresql,s3,smb]",
+    "fyrr-connectors[documents,google-drive,github,postgresql,s3,smb]",
     "mypy==2.4.1",
     "types-openpyxl>=3.1,<4",
     "types-jsonschema>=4.23,<5",
     "types-requests>=2.32,<3",
+    # Only the SCIP examples in examples/software-factory/code_scip parse with these.
+    "tree-sitter==0.27.0",
+    "tree-sitter-rust==0.24.2",
+    "tree-sitter-python==0.25.0",
+    "tree-sitter-typescript==0.23.2",
+    "tree-sitter-go==0.25.0",
+    "tree-sitter-java==0.23.5",
+    "tree-sitter-c-sharp==0.25.1",
+    "tree-sitter-kotlin==1.2.0",
+    "tree-sitter-php==0.26.0",
+    "tree-sitter-bash==0.25.1",
+    "tree-sitter-c==0.24.2",
+    "tree-sitter-cpp==0.23.4",
+    "tree-sitter-lua==0.5.0",
+    "tree-sitter-ruby==0.23.1",
+    "tree-sitter-scala==0.26.15",
+    "tree-sitter-swift==0.7.6",
 ]
 
 [build-system]

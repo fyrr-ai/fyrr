@@ -444,17 +444,19 @@ def test_empty_tree_sha256_blobs_and_whitespace_delete(env_token, provider):
         head = "d" * 64
         fx["respond"]("branches/main", {"name": "main", "commit": {"id": head}})
         sub = fx["add_blob"]("sub/code.py", "print('hi')\n", algo="sha256")
+        # Only GitHub reads source files of this type.
+        other = fx["add_blob"]("sub/code.cs", "class Code {}", algo="sha256")
         fx["respond"](
             f"git/trees/{head}",
             {
                 "sha": "e" * 64,
                 "page": 1,
-                "total_count": 1,
+                "total_count": 2,
                 "truncated": False,
-                "tree": [{**sub, "size": 0}],
+                "tree": [{**sub, "size": 0}, other],
             },
             params={"page": 1, "per_page": 1000, "recursive": "true"},
-            **{"X-Total-Count": "1"},
+            **{"X-Total-Count": "2"},
         )
         res = testkit.run_sync(
             provider,

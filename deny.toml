@@ -1,9 +1,6 @@
 # License and advisory verdicts for every dependency (new
 # dependencies get a license and advisory verdict). Run by scripts/ci.
 
-# Optional Python code extra: tree-sitter-yaml 0.7.2 and tree-sitter-markdown
-# 0.5.4 are MIT. PyPI lists no advisories for either pinned release.
-
 # Website build (site/bun.lock): Fumadocs, Next and React are MIT;
 # TypeScript is Apache-2.0 and Geist fonts use OFL-1.1.
 # These build dependencies are separate from the Rust graph and never enter

@@ -48,9 +48,8 @@ six-line windows. Each passed native text lookup, fyrr text lookup and
 fyrr freshness. None earned syntax or
 reference credit. The other 138 file reports were unchanged.
 
-The explicitly selected GitHub fixture tree admits all 141 paths. With
-no `code_paths`, the legacy filter still admits only 31. Neither result
-measures parser coverage.
+The GitHub connector admits 51 of the 141 paths by their extension. Discovery
+of the other 90 is unavailable. Neither number measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable |
 | --- | ---: | ---: | ---: | ---: |
@@ -65,8 +64,8 @@ ripgrep and uv. Supply a full executable in `FYRR_BINARY`. Set
 deployment. Empty and unset both look for `../reader/fyrr` relative to the
 full executable's directory. Without either, only the full build runs.
 An explicit missing path or directory stops the run before publication.
-Both locked environments are required. The runner imports the grammars
-from the connector environment and the HTTP client from the client environment.
+Both locked environments are required. The runner imports the grammars of
+the SCIP example from the connector environment and the HTTP client from the client environment.
 
 ```sh
 export FYRR_BINARY="${FYRR_BINARY:-$PWD/target/debug/fyrr}"
@@ -117,36 +116,21 @@ HTTP errors by status.
 compiler column describes Loom. A dash in edges means text only. Source
 samples test literal visibility. [Held-out inputs](held_out.tsv) pin whole-file
 SHA-256 and one six-line window starting at the labelled declaration per repo.
-Discovery tests only these paths with prose, code and `code_paths = ["*"]`
-in the disposable tree. The JSON also records the legacy selection. Native
+Discovery tests only these paths with prose and code
+in the disposable tree. Native
 fixed-string line lookup runs first. Both identities must find the literal
 and fetch its revision-checked excerpt (two hits, 512 characters, lexical
 only). A private duplicate tests search and fetch denial including metadata.
 
-Of 138 offline texts, 51 parse and 87 fall back to text. Adding the
-three windows gives 52 parses and two partial files (Click and TypeScript).
-Unsupported grammar fallback has a reason and earns no syntax or resolution
-credit. The Helm fixture parses as YAML. Its template expression and the
-three windows have no structural labels. Null means unmeasured.
+No text is parsed when it is indexed, so the fyrr syntax rows stay untested.
+[`fyrr context read`](../../../docs/cli.md#find-a-declaration-in-one-indexed-github-file)
+finds declarations in five languages on request. Null means unmeasured.
 
 - Fifty-one paths round-trip through [code publication](../code_publication/README.md)
-  with a multibyte comment before the declaration. Both versions must match
-  the qualified name, signature, kind, UTF-8 bytes and lines. Syntax
-  is scored beyond discovery and text for `a.pyw`, `a.ipynb`, `a.js`, `a.mjs`, `a.cjs`, `a.jsx`,
-  `a.go`, `A.java`, `A.cs`, `A.kt`, `A.kts`, `a.php`, all 19 C, C++, Scala,
-  Swift, Ruby and Lua paths, and fourteen more paths. These cover functions
-  in Vue, Svelte and Astro, a SQL table, a Terraform variable, two HCL
-  assignments, a Make target and a Docker stage. The expected component
-  ranges exclude tags and fences. Also check a Markdown heading, a workflow
-  job and the Kubernetes resource `job`. Its label value `Needle` tests text
-  lookup only. In `query.py` and `query.sh`, check the SQL relation name
-  inside the literal. Neither table reference earns resolution credit.
-  The notebook variant inserts a separate `# π` source string and a physical
-  CRLF before the definition. Its span must match the original JSON bytes.
-  The frozen `include/a.h` contains only
-  `int Needle() { return 1; }`. Both passes use a `cpp` language override
-  for that path. The plain `a.h` uses automatic detection.
-- Check freshness on all 138 local texts, including 87 text fallbacks.
+  with a multibyte comment before the declaration. The notebook variant
+  inserts a separate `# π` source string and a physical CRLF before the
+  definition.
+- Check freshness on all 138 local texts.
   The three public windows stay untested offline. With `--held-out`,
   all 141 paths go through the same publication. One reader opens each
   original and loses access before any content changes. Move each path
@@ -158,8 +142,7 @@ three windows have no structural labels. Null means unmeasured.
   namespace. A miss fails that file's freshness row. These checks give
   no syntax or reference credit.
 - Two repositories share a path. Native Python AST controls also check
-  the notebook definition and use spans. Only the definition earns fyrr
-  syntax credit.
+  the notebook definition and use spans.
 - For `repo.add`, give upstream, fork and a branch separate publication
   directories. Upstream and fork must reject each other's pins for both
   fetch and search. Removing the branch blocks both its saved and current pins
@@ -376,15 +359,15 @@ three windows have no structural labels. Null means unmeasured.
   stale pin and a fresh trace adds only the backport. No date filtering,
   line blame, bisect ranking, build attribution, context packs, review
   briefs, conventions, bulk backport checks or setting facts are scored.
-- [Symbol lookup](../code_symbols/README.md) uses extracted declarations
+- [Symbol lookup](../code_symbols/README.md) uses hand-labelled declarations
   in a closed namespace. `symbol` returns both complete `B.run` signatures
   and ignores a comment decoy. `outline` checks declaration order, signatures,
   byte offsets and line bounds in a CRLF file. `enclosing` finds
   `outer.inner` under `outer`. For `read`, compare the exact pinned bytes,
   stop before a split UTF-8 character, reject an edited blob and check the
   4 KiB response limit across two pages. `file_selection` runs the GitHub
-  tree filter over extensionless and Kotlin paths, excludes generated
-  files and checks repository isolation through HTTP. Grep, file listings,
+  tree filter over an extensionless, a Kotlin and a Python path
+  and checks repository isolation through HTTP. Grep, file listings,
   maps, traces, uses, previews, ranked search, patterns and calibration
   remain untested.
 - [Tasks](tasks.tsv) require the opposite of the named failure. Replay

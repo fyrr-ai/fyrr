@@ -6,7 +6,6 @@ import base64
 import hashlib
 import re
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import quote
@@ -51,6 +50,29 @@ CODE = {
     ".yml",
     ".json",
 }
+#: The source files of GitHub. GitLab, Gitea and Forgejo read those of `CODE`.
+SOURCE = CODE | {
+    ".pyi",
+    ".pyw",
+    ".mjs",
+    ".cjs",
+    ".mts",
+    ".cts",
+    ".cc",
+    ".cxx",
+    ".hxx",
+    ".cs",
+    ".kt",
+    ".kts",
+    ".scala",
+    ".swift",
+    ".php",
+    ".lua",
+    ".bash",
+    ".vue",
+    ".svelte",
+    ".astro",
+}
 
 
 def sha(value: object) -> str:
@@ -59,12 +81,11 @@ def sha(value: object) -> str:
     return value
 
 
-def eligible(path: str, *, prose: bool, code: bool, code_paths: tuple[str, ...] = ()) -> bool:
+def eligible(path: str, *, prose: bool, code: bool, suffixes: set[str] = CODE) -> bool:
     name = PurePosixPath(path)
     suffix = name.suffix.lower()
     return (prose and (suffix in PROSE or name.name.lower() in BASENAMES)) or (
-        code
-        and (any(fnmatchcase(path, glob) for glob in code_paths) if code_paths else suffix in CODE)
+        code and suffix in suffixes
     )
 
 
@@ -76,8 +97,6 @@ class FileRef:
     blob: str
     commit: str
     size: int | None
-    # None for the legacy renderer, empty for automatic language detection.
-    language: str | None = None
 
     @property
     def root(self) -> str:
@@ -192,7 +211,6 @@ class Tree:
         levels: list[tuple[str, str, dict[str, Any] | None, frozenset[str]]] = [
             ("", tree_sha, result if not result["truncated"] else None, frozenset())
         ]
-        overrides = {item.path: item.language for item in scope.language_overrides}
         seen: set[str] = set()
         count = 0
         while levels:
@@ -238,18 +256,12 @@ class Tree:
                 elif (
                     kind == "blob"
                     and entry.get("mode") in ("100644", "100755")
-                    and not any(fnmatchcase(path, g) for g in scope.code_exclude)
-                    and eligible(
-                        path, prose=scope.prose, code=scope.code, code_paths=scope.code_paths
-                    )
+                    and eligible(path, prose=scope.prose, code=scope.code, suffixes=SOURCE)
                 ):
                     size = entry.get("size")
                     if "size" in entry and (type(size) is not int or size < 0):
                         raise ValueError("github_tree_invalid")
-                    language = None
-                    if scope.code and any(fnmatchcase(path, g) for g in scope.code_paths):
-                        language = overrides.get(path, "")
-                    yield FileRef(repo.id, scope.branch, path, blob, commit, size, language)
+                    yield FileRef(repo.id, scope.branch, path, blob, commit, size)
                 elif kind not in ("tree", "blob", "commit"):
                     raise ValueError("github_tree_invalid")
 

@@ -1,3 +1,5 @@
+# Source files of a repository: the first sync, an idle one and an edit of one file.
+# An idle sync asks GitHub and storage for no more than main.
 storage = ["local"]
 
 [fixture]
@@ -23,48 +25,52 @@ api_endpoint = "{endpoint}"
 id = 1
 branch = "main"
 code = true
-code_paths = ["*"]
 """
 
-[[step]]
-name = "read selected Python files"
-fake = [
-  { op = "branch", args = { repo_id = 1, files = { "window.pyw" = "def window(): pass", "book.ipynb" = '{"cells":[{"cell_type":"code","source":["def book(): pass"]}]}' } } },
-]
-run = ["writer", "sync", "github", "--kind", "content"]
-snapshot = false
+[[expect]]
+match = '^(read the source files|edit one file) \| report\[0\]: (.*"text_bytes": )\d+(,.*"text_bytes": )\d+(,.*) -> \2\d+\3\d+\4$'
+why = "the text keeps every byte of the file, such as CRLF line ends and the last line end"
+
+[[expect]]
+match = '^[^|]+ \| state\.rows\.github/github:repo:1:file:[0-9a-f]{32}:[0-9a-f]{64}: \["sha256:[0-9a-f]{64} [0-9a-f]{12}"\] -> \["sha256:[0-9a-f]{64} [0-9a-f]{12}"\]$'
+why = "the one row of a file keeps its exact bytes and its first line, and no stored definitions"
 
 [[step]]
-name = "publish both files"
+name = "read the source files"
+fake = [
+  { op = "branch", args = { repo_id = 1, files = { "čaj.py" = "def čaj():\r\n    return '🍵'\r\n\r\n\r\ndef voda():\r\n    return 1\r\n", "query.sql" = "SELECT 1;\n", "notes.unknown" = "Not selected." } } },
+]
+run = ["writer", "sync", "github", "--kind", "content"]
+
+[[step]]
+name = "publish the files"
 host = "commit"
 run = ["writer", "commit"]
-# Successful auxiliary index reads vary between runs of the same commit.
-ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
-snapshot = false
 
 [[step]]
-name = "rescan unchanged Python files"
+name = "read unchanged files"
 run = ["writer", "sync", "github", "--kind", "content"]
-snapshot = false
 
 [[step]]
-name = "edit one notebook cell"
+name = "edit one file"
 fake = [
-  { op = "branch", args = { repo_id = 1, files = { "window.pyw" = "def window(): pass", "book.ipynb" = '{"cells":[{"cell_type":"code","source":["def book(): pass"]},{"cell_type":"code","source":"def broken("},{"cell_type":"code","source":"def book(): pass"}]}' } } },
+  { op = "branch", args = { repo_id = 1, files = { "čaj.py" = "def čaj():\r\n    return '🫖'\r\n", "query.sql" = "SELECT 1;\n", "notes.unknown" = "Not selected." } } },
 ]
 run = ["writer", "sync", "github", "--kind", "content"]
-snapshot = false
 
 [[step]]
 name = "publish the edit"
 host = "commit"
 run = ["writer", "commit"]
-# Auxiliary index reads can also increase with more sections. Count them
-# separately from the stable data reads when comparing total commit costs.
-ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
-snapshot = false
 
 [[step]]
-name = "rescan the partial notebook"
+name = "delete one file"
+fake = [
+  { op = "branch", args = { repo_id = 1, files = { "čaj.py" = "def čaj():\r\n    return '🫖'\r\n" } } },
+]
 run = ["writer", "sync", "github", "--kind", "content"]
-snapshot = false
+
+[[step]]
+name = "publish the deletion"
+host = "commit"
+run = ["writer", "commit"]

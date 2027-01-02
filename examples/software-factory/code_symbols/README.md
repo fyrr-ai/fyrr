@@ -2,7 +2,7 @@
 
 This offline experiment needs v0.3.0. From the repository root, set
 `FYRR_BIN` and `FYRR_READER_BIN` to the absolute paths of the full and
-reader-only builds. Run both replays in the connector development environment.
+reader-only builds. Run the replay in the connector development environment.
 
 ```sh
 cd connectors
@@ -13,7 +13,7 @@ uv run --locked --all-extras pytest -qs ../examples/software-factory/code_symbol
 
 The tests start disposable closed namespaces on loopback. Each layout gets
 the same files, passages and readers. The first write measures initial load,
-followed by a one-file edit, a move with an extractor upgrade and a clean
+followed by a one-file edit, a move with a new symbol version and a clean
 import. Each write is one HTTP request. The exact lookup report counts
 HTTP calls, object-store operations and mean compact JSON bytes for both
 the reader response and the final answer over 50 ambiguous names. Timing
@@ -61,68 +61,3 @@ hits and 75 literal occurrences. Narrow by path for partial results.
 [Hand annotations](labelled_sources.py) exercise retrieval independently of a
 parser. The hybrid test uses synthetic vectors and a labelled resolved import
 to check routing. It does not measure compiler resolution or model quality.
-
-## Check the installed producer and CLI
-
-[The producer replay](test_producer.py) serves the same files from a local
-GitHub fixture. It runs `writer sync` and `writer commit`, then compares every
-symbol in the HTTP response with the hand labels. Rust, Python, TypeScript,
-TSX, JavaScript, JSX, Go, Java, C#, Kotlin, PHP, C, C++, Scala, Swift,
-Ruby and Lua publish syntax. Shell functions stay text. Python covers `.pyw` and Jupyter
-code cells with identical text in metadata, Markdown and outputs.
-Vue, Svelte and Astro fixtures check
-nested symbols in separate script blocks, including a literal `</script>`.
-SQL, Terraform, HCL, Make and Docker fixtures check named declarations.
-YAML and Markdown check a workflow job and a heading outside a code fence.
-Python and shell check SQL table names inside literal arguments. The
-interpolated SQL example uses manual labels only. Each case includes a
-duplicate path, CRLF, Unicode, decoys and an unfinished edit. Syntax errors
-drop symbols but keep the text. In notebooks this applies only to the
-broken cell. The replay checks duplicate names on either side of the edit
-and the corrected cell after sync. An open Markdown fence hides headings
-through the end of the file. Zig exercises text fallback.
-
-The [matrix](../parity/MATRIX.md) checks 51 syntax paths. Both builds
-agree on 519 passes offline and 525 with held-out files, with zero failures
-and the release still open. The lookup replay checks the hand labels on
-the full reader and a clean reader-only deployment.
-
-Both CLI builds reopen `v1.` citations with `fyrr context read`. A citation
-ends at the record boundary. A source URI lets the test follow cursors
-across records and compare the entire file with its pinned blob. The replay
-checks two identities, an edit, a move and a clean rebuild. A test-only
-dialect registers a query for Rust constants in the worker's private grammar
-registry while the same reader keeps serving.
-
-## Locate a top-level TypeScript arrow in a file you just read
-
-In the connector development environment, use the same trusted GitHub
-`Repository` and immutable `FileRef` you already have for this path.
-Keep the language policy from that entry, including any override.
-Pass the decoded `fyrr context read` replies in order from one authorized
-traversal for this caller, either `uri` or the optional
-[`file_uri` mode](../../../docs/cli.md#read-one-file-in-parts).
-Use only replies you already have. Do not fetch missing pages or derive
-the pin from the text.
-
-With this directory on the Python import path, set `name` to the exact
-identifier (for example `"Tea"`) and `replies` to the list of JSON responses.
-
-```python
-from const_arrow import find_arrow
-
-hit = find_arrow(repo, ref, replies, name)
-if hit:
-    print(f'{hit["uri"]}#L{hit["start_line"]}-L{hit["end_line"]}')
-```
-
-The [local matcher](const_arrow.py) checks the source URI, page completion
-and Git blob ID before parsing. It returns a syntax location for a direct
-top-level `const` arrow, optionally exported. The UTF-8 byte range starts
-at the name and ends after the body. Lines are one-based and inclusive.
-A missing result means no safe answer. Other uses of the same identifier
-apart from direct calls can suppress a match, as can escapes or parse limits.
-The helper checks at most 64 pages of 8192 bytes each, including the final
-newline. Only the CLI authenticates cursors and rechecks access on each read.
-This does not resolve references, discover files or check later revocations.
-Keep the result within the authorized read.

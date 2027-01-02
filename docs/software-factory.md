@@ -679,7 +679,7 @@ promotion and a combined answer still need one walkthrough from release artifact
 
 - For other interruption points, try the [crash fixture](../examples/software-factory/cross_client_recovery/README.md)
   and [working brief replay](#resume-after-a-worker-stops).
-- For code evidence, [index selected files](../examples/software-factory/code_index/README.md),
+- For code evidence, [find a declaration in an indexed file](cli.md#find-a-declaration-in-one-indexed-github-file),
   [publish one revision](../examples/software-factory/code_publication/README.md),
   [locate a declaration](../examples/software-factory/code_symbols/README.md)
   or [check a resolved reference](../examples/software-factory/code_scip/README.md).

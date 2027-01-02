@@ -17,18 +17,27 @@ from .._filters import name as field_name
 from ..arrow import Location, Metadata, Section
 from ..local_files import _FRONTMATTER_TITLE, _frontmatter, _strip_inline_comment
 from ..validate import MAX_ATTRIBUTES, MAX_LABELS, MAX_METADATA_VALUE_BYTES
-from . import code_extract
 from .client import instant
 from .feeds import ConversationRef, Repository
-from .tree import FileRef
+from .tree import SOURCE, FileRef
 
 FORMAT = "1"
-#: How a file becomes sections; a new value republishes every file once.
+#: How a file becomes sections; a new value republishes every file once. GitLab, Gitea
+#: and Forgejo share it, and their permission sync hides a file until it is read again.
 FILE_FORMAT = "3"
+#: The same for the source files of GitHub, which `code_sections` cuts.
+SOURCE_FORMAT = "4"
 #: Include the short SHA as a separate term for the default analyzer.
 COMMIT_FORMAT = "2"
 #: The files split at their Markdown headings; any other file is one section.
 MARKDOWN = {".md", ".markdown"}
+#: The bytes of one piece of a source file. A smaller piece ranks closer to the
+#: place a question asks about and costs more rows and vectors.
+PIECE_BYTES = 1024
+#: The writer stores a longer section as several records and cuts it itself.
+MAX_RECORD_BYTES = 16384
+#: White space that could fill a piece of its own.
+GAP = re.compile(rf"(\s{{{PIECE_BYTES},}})")
 
 
 class InvalidDocument(Exception):
@@ -297,35 +306,97 @@ def file_sections(path: str, source: str, limit: int) -> list[Section]:
     return sections
 
 
-def oversized(ref: FileRef, limit: int) -> bool:
-    # Use the same tree information before and after the blob read, even if size is absent.
-    return ref.size is not None and ref.size > min(limit, code_extract.PARSE_BYTES)
+def cut(source: str) -> list[str]:
+    """Cut after a blank line, else after a line, a sentence or a word, in the
+    second half of the piece. The pieces join to the exact source."""
+    data, start = source.encode(), 0
+    result: list[str] = []
+    while start < len(data):
+        head = data[start : start + PIECE_BYTES]
+        if start + PIECE_BYTES < len(data):
+            # Do not end inside a character.
+            head = head.decode("utf-8", "ignore").encode()
+            for marks in ((b"\n\n", b"\n\r\n"), (b"\n",), (b". ",), (b" ",)):
+                end = max(at + len(mark) if (at := head.rfind(mark)) >= 0 else 0 for mark in marks)
+                if end > len(head) // 2:
+                    head = head[:end]
+                    break
+        piece = head.decode()
+        if result and not (piece.strip() and result[-1].strip()):
+            # An embedding service can refuse a text without a word.
+            result[-1] += piece
+        else:
+            result.append(piece)
+        start += len(head)
+    return result
+
+
+def pieces(header: str, source: str) -> list[str]:
+    """The source in short pieces, the first below the header. An embedding service can
+    refuse a record without text. So long white space goes to the text on both sides, and
+    gets records of its own only if it is longer than two records."""
+
+    def size(text: str) -> int:
+        return len(text.encode())
+
+    first, *rest = GAP.split(source)
+    result = cut(first) or [""]
+    result[0] = header + result[0]
+    for gap, text in zip(rest[::2], rest[1::2], strict=True):
+        last, after = result.pop(), cut(text) or [""]
+        room = MAX_RECORD_BYTES * (bool(last.strip()) + bool(text))
+        # The last character of a record may not fit.
+        if size(last + gap + after[0]) > room - 4:
+            # One character on each side leaves the most room for the white space.
+            if last[-1:].strip() and last[:-1].strip():
+                result.append(last[:-1])
+                last = last[-1]
+            if text[1:].strip():
+                after = [text[0], *cut(text[1:])]
+        if last.strip():
+            fits = gap.encode()[: MAX_RECORD_BYTES - size(last)].decode("utf-8", "ignore")
+            result.append(last + fits)
+            gap = gap[len(fits) :]
+        while size(gap + after[0]) > MAX_RECORD_BYTES:
+            result.append(gap.encode()[:MAX_RECORD_BYTES].decode("utf-8", "ignore"))
+            gap = gap[len(result[-1]) :]
+        after[0] = gap + after[0]
+        result += filter(None, after)
+    return result
+
+
+def is_source(path: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in SOURCE
+
+
+def code_sections(path: str, source: str, limit: int) -> list[Section]:
+    """The exact bytes of a source file, so that `fyrr context read` can check them
+    against the blob ID. Only the path above the first piece is added."""
+    if not source.removeprefix("\ufeff").strip():
+        return []
+    header = f"{path}\n\n"
+    if len(header.encode()) + len(source.encode()) > limit:
+        header = ""
+    # The path is not part of the file, whose lines are counted here.
+    sections, line = [], 1 - header.count("\n")
+    for number, piece in enumerate(pieces(header, source), 1):
+        # The writer stores the line with the record. Pieces of one long line share
+        # it, so their number keeps the locations apart.
+        location = Location(kind="line", label=f"piece {number}", index=max(line, 1))
+        sections.append(Section(text=piece, location=location))
+        line += piece.count("\n")
+    return sections
 
 
 def file(
-    repo: Repository, ref: FileRef, data: bytes | None, commit: dict[str, Any] | None, limit: int
+    repo: Repository, ref: FileRef, data: bytes, commit: dict[str, Any] | None, limit: int
 ) -> Rendered:
-    fields: dict[str, Any] = {
-        "repository_id": repo.id,
-        "branch": ref.branch,
-        "path": ref.path,
-        "blob_sha": ref.blob,
-        "commit_sha": ref.commit,
-    }
-    if ref.language is not None:
-        fields.update(
-            tenant=f"github.com:{repo.owner_id}", repo=repo.id, ref=ref.branch, revision=ref.commit
-        )
-        sections = code_extract.extract(
-            ref.path, data, ref.language, fields, oversized=oversized(ref, limit)
-        )
-    else:
-        assert data is not None
-        try:
-            source = text(data.decode("utf-8"), limit)
-        except UnicodeError:
-            raise InvalidDocument from None
-        sections = file_sections(ref.path, source, limit)
+    try:
+        source = text(data.decode("utf-8"), limit)
+    except UnicodeError:
+        raise InvalidDocument from None
+    cut = code_sections if is_source(ref.path) else file_sections
+    sections = cut(ref.path, source, limit)
     facts = commit.get("commit") if isinstance(commit, dict) else None
     author = facts.get("author") if isinstance(facts, dict) else None
     committer = facts.get("committer") if isinstance(facts, dict) else None
@@ -336,7 +407,13 @@ def file(
         project=repo.name,
         author=fit(text(author.get("name"), 320)) if isinstance(author, dict) else None,
         updated_at=instant(committer.get("date")) if isinstance(committer, dict) else None,
-        connector_map=fields,
+        connector_map={
+            "repository_id": repo.id,
+            "branch": ref.branch,
+            "path": ref.path,
+            "blob_sha": ref.blob,
+            "commit_sha": ref.commit,
+        },
     )
     return replace(
         finish(metadata, sections, ref.blob, limit),

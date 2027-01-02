@@ -395,70 +395,36 @@ def test_changed_files_request_count(github, index, monkeypatch):
     assert projects == ["synthetic/renamed"] * 9
 
 
-def test_grammar_upgrade_reindexes_an_unchanged_blob_once(github, index, monkeypatch):
-    index.scope["repositories"][0].update(code=True, code_paths=["src/*"])
-    github.branch(1, {"src/app.yaml": "# 🍵\r\nbrew: true"})
+def test_source_files_are_read_again_once_and_resume(github, index, monkeypatch):
+    index.mode = "sync"
+    index.scope["repositories"][0].update(code=True)
+    files = {f"{number}.py": "x = 1\r\n" for number in range(20)}
+    github.branch(1, files | {"prose.md": "Not read again."})
     with monkeypatch.context() as old:
-        old.setattr(render.code_extract, "EXTRACTOR_VERSION", "ts-5")
-        old.delitem(render.code_extract._grammars(), "yaml", raising=False)
-        [before] = index.sync().values()
-        assert before["metadata"]["connector_map"]["reason"] == "unsupported_grammar"
-    github.requests.clear()
-    [after] = index.sync().values()
-    meta = after["metadata"]["connector_map"]
-    assert meta["blob_sha"] == before["metadata"]["connector_map"]["blob_sha"]
-    assert meta["extractor_version"] == "ts-7"
-    assert meta["sections"][1]["code_symbol"]["qualified_name"] == "brew"
-    assert not index.sync()
-    assert sum("/git/blobs/" in path for _, path, _ in github.requests) == 1
-
-    # Simulate the original stamp for selected files at the same commit.
-    index.scope["repositories"][0].update(
-        language_overrides=[
-            {"path": "src/book.json", "language": "ipynb"},
-            {"path": "src/script.ipynb", "language": "python"},
-        ]
+        # fyrr 0.2.1 dropped the line breaks of a file as one section.
+        old.setattr(render, "SOURCE_FORMAT", "2")
+        old.setattr(render, "SOURCE", set())
+        assert len(index.sync()) == 21
+    # A run that stops keeps what it read, and no file leaves the index meanwhile.
+    blob = REPO + "/git/blobs/" + next(iter(github.commits[github.heads[1, "main"]].values()))
+    passed, reads = iter(range(12)), []
+    github.after(
+        lambda method, path, params: path == blob and next(passed, None) is None,
+        lambda: github.fail(REPO + "/commits", 400),
     )
-    notebook = '{"cells":[{"cell_type":"code","source":"def ok(): pass"}]}'
-    script = "def window(): pass"
-    github.branch(
-        1,
-        {
-            "src/app.yaml": "# 🍵\r\nbrew: true",
-            "src/window.pyw": script,
-            "src/script.ipynb": script,
-            "src/book.IPYNB": notebook,
-            "src/book.json": notebook,
-            "src/large.ipynb": " " * (index.limits.document_max_bytes + 1),
-        },
-    )
-    with monkeypatch.context() as old:
-        old.setattr(render.code_extract, "NOTEBOOK_VERSION", "ts-7")
-        assert len(index.sync()) == 5
-    github.requests.clear()
-    changed = index.sync()
-    assert {doc["metadata"]["title"] for doc in changed.values()} == {
-        "src/book.IPYNB",
-        "src/book.json",
-    }
-    for doc in index.published.values():
-        meta = doc["metadata"]["connector_map"]
-        version = "ts-8" if doc["root_id"] in changed else "ts-7"
-        assert meta["extractor_version"] == version
-        assert f":{version}:" in doc["source_revision"]
-    assert not index.sync()
-    assert sum("/git/blobs/" in path for _, path, _ in github.requests) == 2
-
-    with monkeypatch.context() as missing:
-        missing.setitem(render.code_extract._grammars(), "python", None)
-        fallback = index.sync()[file_root("src/book.json")]
-        meta = fallback["metadata"]["connector_map"]
-        assert meta["reason"] == "missing_extra"
-        assert meta["extractor_version"].startswith("ts-7-")
-        assert f":{meta['extractor_version']}:" in fallback["source_revision"]
-        assert not index.sync()
-    restored = index.sync()[file_root("src/book.json")]["metadata"]["connector_map"]
-    assert (restored["extraction_status"], restored["extractor_version"]) == ("parsed", "ts-8")
+    for stops in (True, False, False):
+        github.requests.clear()
+        with pytest.raises(ApiError) if stops else contextlib.nullcontext():
+            index.sync()
+        reads.append(sum(path == blob for _, path, _ in github.requests))
+        assert len(index.published) == 21
+        # Permissions alone never hide a file that is not read again yet.
+        grants = [grant for batch in index.run("permissions") for grant in batch.documents]
+        assert {grant.root_id for grant in grants if grant.containers} == index.published.keys()
+    assert reads == [13, 8, 0]
+    prose = index.published.pop(file_root("prose.md"))
+    assert prose["sections"][0]["text"] == "prose.md\n\nNot read again."
+    assert {d["sections"][0]["text"][-7:] for d in index.published.values()} == {"x = 1\r\n"}
 
 
 def test_title_opens_the_first_section_so_it_is_searchable(github, index):
@@ -602,9 +568,7 @@ def test_only_markdown_headings_outside_fenced_blocks_open_a_section(github, ind
         "Intro.\n```sh\n# not a heading\n```\n#hashtag\n####### seven\n"
         "## Žluťoučký kůň ##\n~~~\n# fenced\n~~~\nText.\n# Last"
     )
-    code = "#!/bin/sh\n# comment\necho 1\n# another\n"
-    github.branch(1, {"a.md": markdown, "b.MARKDOWN": "x\n# B", "c.py": code, "d.txt": "# T\nx"})
-    index.scope = {"repositories": [{"id": 1, "branch": "main", "code": True}]}
+    github.branch(1, {"a.md": markdown, "b.MARKDOWN": "x\n# B", "d.txt": "# T\nx"})
     index.sync()
 
     def sections(path):
@@ -617,8 +581,52 @@ def test_only_markdown_headings_outside_fenced_blocks_open_a_section(github, ind
         ("Last (line 12)", "# Last"),
     ]
     assert sections("b.MARKDOWN") == [("b.MARKDOWN (line 1)", "x"), ("B (line 2)", "# B")]
-    assert sections("c.py") == [("c.py (line 1)", "c.py\n\n" + code.rstrip("\n"))]
     assert sections("d.txt") == [("d.txt (line 1)", "d.txt\n\n# T\nx")]
+
+
+def test_source_files_keep_their_bytes_in_short_pieces(github, index):
+    block = "def čaj():\r\n    return '🍵🍵🍵'\r\n\r\n"
+    files = {
+        "crlf.py": "\ufeff" + block * 75,
+        "lines.rs": "// žluťoučký kůň\n" * 200,
+        "minified.js": "var č='🍵';" * 600,
+        "one-word.json": "茶" * 3000 + "\n\n\nx",
+        "spaces.kt": "a\n" + " \n" * 2000 + "b",
+        "late.php": "\n" * 2100 + "<?php",
+        "gap.ts": "let brew" + "\n" * 17500 + "let tea",
+        # Only one character on each side leaves room for so much.
+        "wide.ts": "let brew" + "\n" * 32760 + "let tea",
+        "short.cs": "class Čaj {}",
+    }
+    github.branch(1, files | {"blank.go": "\ufeff\r\n \n", "main.tf": "x"})
+    index.scope["repositories"][0].update(code=True)
+    index.sync()
+    assert set(index.published) == {file_root(path) for path in files}
+    for path, source in files.items():
+        sections = index.published[file_root(path)]["sections"]
+        texts = [section["text"] for section in sections]
+        assert texts[0].startswith(path + "\n\n")
+        texts[0] = texts[0].removeprefix(path + "\n\n")
+        assert "".join(texts) == source
+        before = ""
+        for number, (text, section) in enumerate(zip(texts, sections, strict=True), 1):
+            assert section["location"] == {
+                "kind": "line",
+                "label": f"piece {number}",
+                "index": 1 + before.count("\n"),
+            }
+            assert section["text"].strip()
+            # A longer section is cut again by the writer.
+            assert len(section["text"].encode()) <= 16384
+            # Only blank space makes a piece longer.
+            assert len(text.strip().encode()) <= render.PIECE_BYTES
+            before += text
+        ends = {"crlf.py": "\r\n\r\n", "lines.rs": "\n", "minified.js": ""}.get(path, "")
+        assert all(text.endswith(ends) for text in texts)
+        assert len(texts) <= 1 + 2 * len(source.encode()) // render.PIECE_BYTES
+    # A file as large as a document may be has no room for the path.
+    source = "\n" * 16000 + "x"
+    assert [s.text for s in render.code_sections("a.py", source, len(source))] == [source]
 
 
 def test_control_character_in_an_inline_comment_path_only_changes_the_label(github, index):

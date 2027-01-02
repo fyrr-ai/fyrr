@@ -624,9 +624,9 @@ impl<'a> DocumentRows<'a> {
         page: &Page<'_>,
         records: &[String],
         text: &str,
-        tokens: &[String],
-        own: bool,
+        own: Option<&[String]>,
         uri: Option<&str>,
+        line: Option<u32>,
     ) -> Result<String> {
         use std::io::Write as _;
         let source = page.source;
@@ -638,8 +638,8 @@ impl<'a> DocumentRows<'a> {
             records.last().ok_or(WriterError::DocumentInvalid)?,
             text,
         );
-        let include_own = source.permissions != PermissionsMode::Fixed && own;
-        let extra = 160 + if include_own { tokens.len() * 74 } else { 0 };
+        let own = own.filter(|_| source.permissions != PermissionsMode::Fixed);
+        let extra = 160 + own.map_or(0, |tokens| tokens.len() * 74);
         let mut out = Vec::with_capacity(base.len() + extra);
         out.extend_from_slice(base.as_bytes());
         out.extend_from_slice(br#","_fyrr_record_revision":""#);
@@ -650,7 +650,10 @@ impl<'a> DocumentRows<'a> {
             out.extend_from_slice(br#","_fyrr_record_uri":"#);
             serde_json::to_writer(&mut out, uri).map_err(|_| WriterError::DocumentInvalid)?;
         }
-        if include_own {
+        if let Some(line) = line {
+            let _ = write!(out, r#","_fyrr_line":{line}"#);
+        }
+        if let Some(tokens) = own {
             // The section's own statement, kept so that its row stays
             // within it whenever the document's readers change.
             out.extend_from_slice(br#",""#);
@@ -716,6 +719,10 @@ impl RowColumns {
                 (None, Some(shared)) => (shared, &shared[..]),
                 (None, None) => return Err(WriterError::DocumentInvalid),
             };
+            // Where a section of a text file starts, counted from 1.
+            let mut line = (section.location.as_ref())
+                .filter(|location| location.kind == "line")
+                .and_then(|location| location.index);
             for (chunk_number, text) in crate::chunk::chunks(&section.text).into_iter().enumerate()
             {
                 if !config.embedding.omitted {
@@ -751,9 +758,10 @@ impl RowColumns {
                     page,
                     &self.records,
                     text,
-                    statement,
-                    section.readers.is_some(),
+                    section.readers.is_some().then_some(statement),
                     record_uri(&source.provider, change, section),
+                    // The start of a later chunk is not known here.
+                    line.take(),
                 )?);
                 let common = common.as_ref().ok_or(WriterError::DocumentInvalid)?;
                 self.record_orders
@@ -932,7 +940,7 @@ mod tests {
                 {"text": "a".repeat(crate::chunk::MAX_BYTES + 1),
                  "location": {"kind": "heading", "label": "a"}},
                 {"text": "b".repeat(crate::chunk::MAX_BYTES + 1),
-                 "location": {"kind": "heading", "label": "b"},
+                 "location": {"kind": "line", "label": "b", "index": 7},
                  "readers": ["usr:other", "usr:outside"]},
                 {"text": "c", "location": {"kind": "heading", "label": "c"},
                  "readers": ["usr:outside"]},
@@ -981,6 +989,12 @@ mod tests {
         let rows = columns.readers.iter().zip(&columns.metadata);
         let owns = [None, None, own.clone(), own, Some(vec![outside])];
         assert_eq!(columns.metadata.len(), owns.len());
+        // Only the chunk that starts on the stated line names it.
+        let lines = columns.metadata.iter().map(|row| {
+            let metadata: serde_json::Value = serde_json::from_str(row).unwrap();
+            metadata["_fyrr_line"].as_u64()
+        });
+        assert!(lines.eq([None, None, Some(7), None, None]));
         for ((readers, row), own) in rows.zip(owns) {
             let metadata: serde_json::Value = serde_json::from_str(row).unwrap();
             assert_eq!(
@@ -1345,7 +1359,8 @@ mod tests {
                          record: &str,
                          text: &str,
                          tokens: &[String],
-                         own: bool| {
+                         own: bool,
+                         line: Option<u32>| {
             let mut base = serde_json::to_value(&rows.common).unwrap();
             base["_fyrr"] = serde_json::to_value(crate::apply::DocumentState {
                 revision: rows.change.source_revision.clone(),
@@ -1385,6 +1400,9 @@ mod tests {
             )
             .into();
             base["_fyrr_text_utf8_bytes"] = (text.len() as u64).into();
+            if let Some(line) = line {
+                base["_fyrr_line"] = line.into();
+            }
             if page.source.permissions != PermissionsMode::Fixed && own {
                 base[crate::apply::OWN_READERS] = serde_json::json!(tokens);
             }
@@ -1445,7 +1463,7 @@ mod tests {
             };
             let rows = DocumentRows::new(&page, change).unwrap();
             let tokens = vec!["tok:a".to_owned(), "tok:ž\"\\".to_owned()];
-            for own in [false, true] {
+            for (own, line) in [(false, None), (true, Some(7))] {
                 let record = "rec:0".to_owned();
                 let text = "text žluťoučký 中文";
                 assert_eq!(
@@ -1453,12 +1471,12 @@ mod tests {
                         &page,
                         std::slice::from_ref(&record),
                         text,
-                        &tokens,
-                        own,
-                        None
+                        own.then_some(&tokens[..]),
+                        None,
+                        line
                     )
                     .unwrap(),
-                    reference(&page, &rows, &record, text, &tokens, own),
+                    reference(&page, &rows, &record, text, &tokens, own, line),
                     "source={} own={own}",
                     source.id
                 );

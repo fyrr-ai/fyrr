@@ -822,8 +822,11 @@ async fn embed_text(
             return Ok(Vec::new());
         }
         let (left, right) = part.split_at(middle);
-        pending.push((right, depth + 1));
-        pending.push((left, depth + 1));
+        // A blank half says nothing, and the service can refuse it for that.
+        let blank = |text: &str| text.trim().is_empty();
+        let halves = [right, left].into_iter();
+        let halves = halves.filter(|half| blank(part) || !blank(half));
+        pending.extend(halves.map(|half| (half, depth + 1)));
     }
     let divisor = if metric == DenseMetric::Cosine {
         sum.iter().map(|x| x * x).sum::<f32>().sqrt()

@@ -71,8 +71,8 @@ echo "http://127.0.0.1:$SECOND" > "$COUNTERS/url"
 
 @pytest.fixture
 def producer() -> Iterator[subprocess.Popen[str]]:
-    # Keep Tree-sitter and the GitHub SDK in their own locked environment.
-    script = ROOT / "examples/software-factory/code_index/publication.py"
+    # Keep the GitHub SDK in its own locked environment.
+    script = ROOT / "examples/software-factory/code_publication/producer.py"
     with subprocess.Popen(
         ["uv", "run", "--locked", "--all-extras", "python", script],
         cwd=ROOT / "connectors",
@@ -120,7 +120,7 @@ def test_publish(deployment: Deployment, tmp_path: Path, producer: subprocess.Po
     source = Source(tmp_path / "main")
     old = {
         "čaj a.py": "def sample(): return '茶'\ndef removed(): pass\n",
-        "gone.rs": "fn sample() { obsolete(); }",
+        "gone.mts": "fn sample() { obsolete(); }",
         "move.ts": "function sample() { return 'moved'; }",
     }
     new = {"čaj a.py": "def sample(): return 42\n", "renamed.ts": old["move.ts"]}
@@ -186,6 +186,9 @@ def test_publish(deployment: Deployment, tmp_path: Path, producer: subprocess.Po
             files = {p: File(sha, tuple(parts)) for p, (sha, parts) in tree["files"].items()}
             source.publish(writer, event, tree["head"], tree["expected"], files, limit=limit)
 
+        def rows(files: dict[str, str]) -> dict[str, list[str]]:
+            return {f"file:{path}": [f"{path}\n\n{text}"] for path, text in files.items()}
+
         def snapshot(user: Client, code: Client) -> dict[str, list[str]]:
             version, stage = source.status()
             assert stage is None
@@ -209,11 +212,7 @@ def test_publish(deployment: Deployment, tmp_path: Path, producer: subprocess.Po
         first_tree = produce(files=old)
         publish(1, first_tree)
         original = snapshot(ann, writer)
-        assert original == {
-            "file:čaj a.py": ["def sample(): return '茶'\n", "def removed(): pass\n"],
-            "file:gone.rs": [old["gone.rs"]],
-            "file:move.ts": [old["move.ts"]],
-        }
+        assert original == rows(old)
         assert not ann.fetch(
             namespace, {"source_id": "_api", "root_id": "file:move.ts", "consistency": "strong"}
         )["documents"]
@@ -246,7 +245,7 @@ def test_publish(deployment: Deployment, tmp_path: Path, producer: subprocess.Po
         with measure("grouped"):
             publish(5, produce(files=new), limit=4)
         batch = json.loads(wire.bodies[-1])
-        assert set(batch["deletes"]) == {"file:move.ts", "file:gone.rs"}
+        assert set(batch["deletes"]) == {"file:move.ts", "file:gone.mts"}
         assert len(batch["upserts"]) == 2
         previous = produce(files=old)
         publish(6, previous, limit=4)
@@ -287,7 +286,7 @@ def test_publish(deployment: Deployment, tmp_path: Path, producer: subprocess.Po
         publish(7, produce())
         assert len(wire.bodies) == retry + 2
         assert wire.bodies[retry] == lost and json.loads(lost)["idempotency_key"]
-        assert set(json.loads(lost)["deletes"]) == {"file:move.ts", "file:gone.rs"}
+        assert set(json.loads(lost)["deletes"]) == {"file:move.ts", "file:gone.mts"}
         writer.write(cached.namespace, late)
         current, _ = source.status()
         assert (current.event, current.revision, current.grant) == (7, target["head"], 3)
@@ -298,11 +297,11 @@ def test_publish(deployment: Deployment, tmp_path: Path, producer: subprocess.Po
                 source.fetch(denied, code, current, "renamed.ts")
             with pytest.raises(Unavailable):
                 source.fetch(denied, code, cached, "move.ts")
-            for path in ("move.ts", "gone.rs"):
+            for path in ("move.ts", "gone.mts"):
                 assert not source.fetch(allowed, code, current, path)["documents"]
             for query in ("removed", "obsolete"):
                 assert not source.search(allowed, code, current, query)["hits"]
-            assert snapshot(allowed, code) == {"file:" + p: [text] for p, text in new.items()}
+            assert snapshot(allowed, code) == rows(new)
         recovered = snapshot(bob, mirror)
         with pytest.raises(ValueError, match="stale"):
             publish(6, previous)
@@ -317,7 +316,7 @@ def test_publish(deployment: Deployment, tmp_path: Path, producer: subprocess.Po
         assert source.status()[0].revision == base["head"]
         with pytest.raises(ValueError, match="stale"):
             publish(7, target)
-        assert snapshot(bob, mirror) == {"file:renamed.ts": [new["renamed.ts"]]}
+        assert snapshot(bob, mirror) == rows({"renamed.ts": new["renamed.ts"]})
         wire.race = lambda: access(4, [7], 8)
         with pytest.raises(Unavailable):
             source.search(bob, mirror, source.status()[0], "sample")

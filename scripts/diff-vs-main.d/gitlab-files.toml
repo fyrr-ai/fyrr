@@ -25,7 +25,8 @@ prose = true
 """
 
 [[step]]
-name = "read repository files"
+name = "read repository files on main"
+connector = "base"
 run = ["writer", "sync", "gitlab", "--kind", "content"]
 want = 0
 snapshot = false

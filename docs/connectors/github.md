@@ -65,8 +65,8 @@ code = false
 - **`branch`** selects the branch for files and commits. In 0.2 you must name it.
 - **`prose`** reads `.md`, `.markdown`, `.rst`, `.txt` and `.text` files, and files named
   such as `README`, `LICENSE` or `CHANGELOG`.
-- **`code`** also reads source files, such as `.py`, `.rs`, `.ts`, `.go`, `.java`, `.sql`
-  and `.yaml`.
+- **`code`** also reads [source files](#source-files), such as `.py`, `.rs`, `.ts`, `.go`,
+  `.java`, `.sql` and `.yaml`.
 - **Without a line of its own**, each of `issues`, `pull_requests` and `prose` is on, and
   `code` is off. Enable at least one of these or [commit history](#commit-history-needs-v030).
 
@@ -134,7 +134,7 @@ For history alone, turn off `issues`, `pull_requests`, `prose` and `code`.
 | | Issue or pull request | File | Commit (needs v0.3.0) |
 | --- | --- | --- | --- |
 | ID | `github:repo:<repository>:issue:<id>:<number>`, with `pr` for a pull request | `github:repo:<repository>:file:` and hashes of the branch and the path | `github:repo:<repository>:commit:<SHA>` |
-| Text | Title, description, comments, reviews and comments on lines, from the oldest | The file. Markdown is split at its headings | Full SHA, 12-character SHA, message and changed paths |
+| Text | Title, description, comments, reviews and comments on lines, from the oldest | The file. Markdown is split at its headings, [source files](#source-files) into short pieces | Full SHA, 12-character SHA, message and changed paths |
 | `source_type` | `github-issue` or `github-pr` | `github-file` | `github-commit` |
 | `title` | The title | The path | First message line or full SHA |
 | `project` | `<owner>/<repository>` | `<owner>/<repository>` | `<owner>/<repository>` |
@@ -165,6 +165,40 @@ For history alone, turn off `issues`, `pull_requests`, `prose` and `code`.
   would exceed `writer.document_max_bytes`, fyrr keeps the file text without it.
 - **A file links to the commit** at which it was read.
 - **Archived repositories** are read like any other.
+
+### Source files
+
+With `code = true` the connector reads files by their extension:
+
+- `.py`, `.rs`, `.js`, `.ts`, `.tsx`, `.jsx`, `.c`, `.h`, `.cpp`, `.hpp`, `.java`, `.go`,
+  `.rb`, `.sh`, `.sql`, `.css`, `.toml`, `.yaml`, `.yml` and `.json`
+- With v0.3.0 also `.pyi`, `.pyw`, `.mjs`, `.cjs`, `.mts`, `.cts`, `.cc`, `.cxx`, `.hxx`,
+  `.cs`, `.kt`, `.kts`, `.scala`, `.swift`, `.php`, `.lua`, `.bash`, `.vue`, `.svelte`
+  and `.astro`
+
+The path does not matter: files under `vendor/` or `node_modules/` are read too. You
+cannot leave out single files or directories. Keep `code = false` for a repository where
+that is a problem.
+
+**With v0.3.0** fyrr stores the exact text of a source file and cuts it into pieces of
+about 1 KiB, after a blank line where there is one. A search shows the piece that
+matches. [`fyrr context read`](../cli.md#find-a-declaration-in-one-indexed-github-file)
+joins the pieces and finds a declaration by name in Rust, Python, TypeScript, JavaScript
+and Go. Files in the other languages are searchable as text.
+
+**After the upgrade to v0.3.0**, the first content sync of a repository with `code = true`
+reads each of its source files once more and adds the files of the new types. Until then
+the old text stays searchable for the same people.
+
+**Short pieces need more rows.** Version 0.2 cut a file only every 16 KiB. The 1,185
+source files of three public repositories (`just`, `rich` and `hono`) took 1,372 rows then
+and take 9,243 now. The index for keyword search stayed about as large. With vectors of
+256 dimensions it grew by about half.
+
+- The text to embed stays the same, in more and shorter parts. After an edit, fyrr embeds
+  only the pieces that changed.
+- Large generated files such as lock files in JSON or YAML count too. Files over
+  [`writer.document_max_bytes`](../reader-writer.md#document-size) stay out.
 
 ### When changes arrive
 

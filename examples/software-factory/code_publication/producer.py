@@ -6,13 +6,11 @@ import sys
 from pathlib import Path
 
 from fyrr_connectors.github.client import ApiError
-from fyrr_connectors.github.tree import eligible
+from fyrr_connectors.github.tree import SOURCE, eligible
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "connectors/tests/github"))
 from fake_github import FakeGitHub, FakeServer  # type: ignore[import-not-found]
 from github_kit import Index  # type: ignore[import-not-found]
-
-PATHS = ("*.py", "*.rs", "*.ts")
 
 
 def producer(world):
@@ -26,7 +24,6 @@ def producer(world):
             pull_requests=False,
             prose=False,
             code=True,
-            code_paths=list(PATHS),
         )
     ]
     return index
@@ -53,7 +50,7 @@ def scan(world, index, request):
     expected = {
         path: sha
         for path, sha in manifest.items()
-        if eligible(path, prose=False, code=True, code_paths=PATHS)
+        if eligible(path, prose=False, code=True, suffixes=SOURCE)
     }
     if "fail" in request:
         blob = expected[request["fail"]]
@@ -68,7 +65,6 @@ def scan(world, index, request):
     files = {}
     for doc in index.published.values():
         meta = doc["metadata"]["connector_map"]
-        assert meta["extraction_status"] == "parsed"
         files[meta["path"]] = (meta["blob_sha"], [s["text"] for s in doc["sections"]])
     return {"head": head, "expected": expected, "files": files, "changes": len(changes)}
 

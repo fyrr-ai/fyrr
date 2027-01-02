@@ -370,6 +370,9 @@ Sections are the text of the document, in order.
 - **Location:** give every section a stable `Location`, with a kind such as `heading`,
   `sheet`, `slide`, `page` or `message`, and a label or an index. Choose one that
   survives edits elsewhere in the document, because fyrr builds the record's ID from it.
+  For kind `line`, the index is the number of the section's first line in the file,
+  counted from 1. fyrr stores it with the record. The GitHub connector does not count a
+  carriage return without a line feed as the end of a line.
   Two sections with the same location are refused.
 - **`readers`** restricts one section, such as an internal comment. A section is never open
   to more people than its document.

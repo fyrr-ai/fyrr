@@ -170,7 +170,7 @@ class FakeGitHub:
         paths = {}
         for path, content in files.items():
             data = content.encode() if isinstance(content, str) else content
-            blob = hashlib.sha1(data).hexdigest()
+            blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
             self.blobs[blob] = data
             paths[path] = blob
         commit = hashlib.sha1(
