@@ -1052,8 +1052,39 @@ class Run:
         # Lease renewals (every third of the TTL) would make writes depend on time.
         settings = "# fyrr-test-head-check = every\n# fyrr-test-lease-ttl = 15m\n"
         self.configs = self.write_configs(fixture, store + settings)
+        self.home = self.root / "home"
+        if "git" in fixture:
+            self.commit_files(fixture["git"])
 
     # -- fixture
+
+    def commit_files(self, files):
+        """A repository with one commit of `files`, and empty home and temporary directories."""
+        repository = self.root / "git"
+        self.home.mkdir()
+        (self.root / "tmp").mkdir()
+        for name, content in files.items():
+            path = (repository / name).resolve()
+            if not path.is_relative_to(repository):
+                die(f"[fixture] git: {name} is outside the repository")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        identity = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test"]
+        for args in (
+            ["init", "-q", "--template="],
+            ["add", "."],
+            [*identity, "commit", "-qm", "fixture"],
+        ):
+            subprocess.run(["git", *args], cwd=repository, env=self.git_environment(), check=True)
+
+    def git_environment(self):
+        """Nothing of the caller's: no home, state, temporary files, Git or fyrr settings."""
+        return {
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root / "tmp"),
+            "PATH": os.environ["PATH"],
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
 
     def write_configs(self, fixture, storage):
         sources = self.root / "sources"
@@ -1247,6 +1278,14 @@ fixture = "{self.root / "input.json"}"
             self.launched += 1
             record = self.directory / "diagnostics" / f"{self.launched:03d}.jsonl"
             environment["FYRR_OBJECT_STORE_DIAGNOSTICS"] = str(record)
+        if host == "git":
+            # No `--config`: only the default one lets a command use the worktree.
+            environment = self.git_environment() | {
+                name: environment[name]
+                for name in ("FYRR_OBJECT_STORE_DIAGNOSTICS", *step.get("env", {}))
+                if name in environment
+            }
+            return [str(binary), *step["run"]], environment, self.root / "git", record, None
         config, proxy = self.configs[host], None
         if self.s3:
             proxy = S3Proxy(self, events)
@@ -2320,6 +2359,7 @@ SCENARIO = {
                 "nprobes",
                 *("reader", "reader_live", "mirror_max_bytes", "append", "env", "copy", "sibling"),
                 "unsynced",
+                "git",
             ]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
