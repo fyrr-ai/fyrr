@@ -478,14 +478,16 @@ fn resolve(create: bool) -> io::Result<Project> {
         fs::rename(&pending, &active)?;
         lock.sync_all()?;
     }
-    Ok(Project {
+    let project = Project {
         root: root.path,
         state,
         shared: active.join(id),
         worktree_id,
         branch,
         revision,
-    })
+    };
+    let _ = crate::confirmed::expire_unasked(&project);
+    Ok(project)
 }
 
 /// Revalidate the binding without initializing a missing project.

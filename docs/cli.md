@@ -239,7 +239,8 @@ are also missing if the commit, branch or files changed while fyrr read them or
 while the command ran. This includes a report that the command writes, such as
 `junit.xml`, unless you add it to `.gitignore` or `.git/info/exclude`.
 It never stores output or environment variables. The command itself is kept only
-with its approval. The first check or list after 24 hours deletes old results.
+with its approval. After 24 hours, the next `fyrr init`, `check`, `mcp`, `remember` or
+`recall` in the repository deletes old results.
 
 The last line compares what Git reports in the current worktree with what it
 reported when the check ran: the commit, each changed or untracked file and its

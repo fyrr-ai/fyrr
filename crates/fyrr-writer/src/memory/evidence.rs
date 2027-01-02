@@ -16,7 +16,7 @@ const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK);
 
-fn excluded(name: &str) -> bool {
+pub(crate) fn excluded(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     crate::folder::EXCLUDES
         .split_ascii_whitespace()
