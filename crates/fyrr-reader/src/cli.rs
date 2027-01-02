@@ -305,7 +305,7 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
 }
 
 /// Document fields are untrusted. Only the renderer may emit terminal controls.
-pub fn line(text: &str) -> String {
+pub(crate) fn line(text: &str) -> String {
     text.replace(char::is_control, " ")
 }
 

@@ -74,31 +74,6 @@ pub struct Project {
     pub revision: Option<String>,
 }
 
-impl Project {
-    /// The ID and name of every worktree that still exists. The name is the
-    /// shortest end of its path that no other worktree of the repository has.
-    pub(crate) fn worktrees(&self) -> Option<Vec<(String, String)>> {
-        let repository = format!("sha256:{}", self.shared.file_name()?.to_str()?);
-        let list = ["worktree", "list", "--porcelain", "-z"];
-        let list = git(&env::home_dir()?, &self.root, &list).ok()?;
-        let all: Vec<_> = paths(&list).collect();
-        let named = all.iter().filter_map(|path| {
-            let peer = Identity::identify(Root::open(path)?).ok()?;
-            let name = path
-                .ancestors()
-                .skip(1)
-                .filter_map(|parent| path.strip_prefix(parent).ok())
-                .find(|name| all.iter().filter(|other| other.ends_with(name)).count() == 1)
-                .unwrap_or(path);
-            Some((
-                tree_id(&repository, &peer),
-                name.to_string_lossy().into_owned(),
-            ))
-        });
-        Some(named.collect())
-    }
-}
-
 fn git(home: &Path, cwd: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
     // Inherited GIT_DIR, GIT_WORK_TREE and configuration overrides must not
     // select another project's state. Never forward Git diagnostics to a client.

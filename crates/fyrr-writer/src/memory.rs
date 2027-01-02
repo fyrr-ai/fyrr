@@ -5,7 +5,6 @@ use crate::project::Project;
 use fyrr_core::clock::now;
 use fyrr_core::limits::{Json, digest, digest_json, json_len};
 use fyrr_reader::cli::handoff::{Edit, Finding, valid_id};
-use fyrr_reader::cli::line;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,15 +46,17 @@ impl Record {
         })
     }
 
-    /// Where the finding was saved. Git allows terminal controls in names.
-    fn origin(&self, worktrees: &[(String, String)]) -> Value {
-        let worktree = worktrees.iter().find(|(id, _)| *id == self.worktree_id);
-        let branch = self.branch.as_deref();
+    /// Where the finding was first saved, from the record alone. A lookup of
+    /// that worktree would delay the reply after its last permission check.
+    fn origin(&self, project: &Project) -> Value {
+        let branch = self.branch.as_deref().map(|name| {
+            // Git allows C1 terminal controls in branch names.
+            let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+            name.replace(char::is_control, " ")
+        });
         json!({
-            "worktree":worktree.map(|(_, name)| line(name)),
-            "worktree_exists":worktree.is_some(),
-            "branch":branch.map(|name| line(name.strip_prefix("refs/heads/").unwrap_or(name))),
-            "commit":self.revision
+            "this_worktree":self.worktree_id == project.worktree_id,
+            "branch":branch,"commit":self.revision
         })
     }
 }
@@ -384,14 +385,6 @@ fn decide(
     {
         return Err(Stop::Expired(vec![(id.to_owned(), *expires)]));
     }
-    // Name the worktrees before the last check of the files and the version.
-    let worktrees = match action {
-        Action::Recall => project.worktrees(),
-        _ => Some(Vec::new()),
-    };
-    let Some(worktrees) = worktrees else {
-        return Ok(withheld());
-    };
     let hashes = match (&observed, action) {
         (None, Action::Remember(note)) => evidence::revisions(&project.root, &note.evidence_refs),
         (Some((owner, _, _, Some(checksum))), _)
@@ -418,7 +411,7 @@ fn decide(
     if !withdraw && stored != observed {
         return Err(Stop::Changed);
     }
-    apply(tx, project, actor, id, action, stored, hashes, &worktrees)
+    apply(tx, project, actor, id, action, stored, hashes)
 }
 
 fn expire(tx: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
@@ -433,7 +426,6 @@ fn expire(tx: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply(
     tx: rusqlite::Transaction<'_>,
     project: &Project,
@@ -442,7 +434,6 @@ fn apply(
     action: &Action,
     stored: Option<Head>,
     hashes: Option<Vec<String>>,
-    worktrees: &[(String, String)],
 ) -> Result<Value, Stop> {
     let Some(revision) = &project.revision else {
         return Ok(withheld());
@@ -509,7 +500,7 @@ fn apply(
         Action::Inspect => Ok(finding(id, version, note)),
         Action::Recall => {
             let mut reply = finding(id, version, note);
-            reply["origin"] = record.origin(worktrees);
+            reply["origin"] = record.origin(project);
             Ok(reply)
         }
         Action::Remember(input) if version == 1 && note == input => Ok(saved(id, version)),
@@ -602,8 +593,7 @@ fn list(db: &Connection, project: &Project, actor: &str, after: &str) -> Result<
         }
         // The scan may have been slow. Reopen the worktree and prove only
         // the bounded page again, then fence edits that raced those checks.
-        let worktrees = project.worktrees();
-        let (Some(worktrees), Some(current)) = (worktrees, current_project(project)) else {
+        let Some(current) = current_project(project) else {
             return Ok(withheld());
         };
         let mut rows = Vec::new();
@@ -612,7 +602,7 @@ fn list(db: &Connection, project: &Project, actor: &str, after: &str) -> Result<
                 rows.push((id, proof));
             }
         }
-        let findings = finish_page(db, actor, rows, &worktrees)?;
+        let findings = finish_page(db, &current, actor, rows)?;
         if exhausted || !findings.is_empty() {
             return Ok(json!({"findings":findings}));
         }
@@ -774,13 +764,13 @@ fn retire(db: &Connection, rows: &[(String, i64)]) -> rusqlite::Result<()> {
 
 fn finish_page(
     db: &Connection,
+    project: &Project,
     actor: &str,
     rows: Vec<(String, Head)>,
-    worktrees: &[(String, String)],
 ) -> Result<Vec<Value>, Stop> {
     let receipt = |(id, head, record): &(String, Head, Record)| {
         let mut receipt = saved(id, head.1);
-        receipt["origin"] = record.origin(worktrees);
+        receipt["origin"] = record.origin(project);
         receipt
     };
     Ok(fence(db, actor, rows)?.iter().map(receipt).collect())
@@ -871,9 +861,6 @@ fn private_scope_and_expiry_survive_reopening() {
     fs::create_dir(&root).unwrap();
     fyrr_storage::private_directory(&state).unwrap();
     fs::write(root.join("file"), "text").unwrap();
-    let mut git = std::process::Command::new("git");
-    let git = git.args(["init", "-q"]).current_dir(&root);
-    assert!(git.status().unwrap().success());
     let project = Project {
         root: root.path().to_owned(),
         shared: state.path().to_owned(),
@@ -949,7 +936,7 @@ fn private_scope_and_expiry_survive_reopening() {
         .unwrap();
         let expires = row.2;
         assert_eq!(
-            finish_page(&db, &owner, vec![(id.clone(), row)], &[]).unwrap(),
+            finish_page(&db, &project, &owner, vec![(id.clone(), row)]).unwrap(),
             empty
         );
         // An edit keeps the deadline. A withdrawal is already final.
@@ -968,11 +955,9 @@ fn private_scope_and_expiry_survive_reopening() {
     });
     clock.advance(chrono::Duration::seconds(LIFETIME - 5));
     let mut receipt = saved(&newer, 1);
-    receipt["origin"] = json!({
-        "worktree":null,"worktree_exists":false,"branch":null,"commit":project.revision
-    });
+    receipt["origin"] = json!({"this_worktree":true,"branch":null,"commit":project.revision});
     assert_eq!(
-        finish_page(&db, &owner, rows.into(), &[]).unwrap(),
+        finish_page(&db, &project, &owner, rows.into()).unwrap(),
         [receipt]
     );
     clock.advance(chrono::Duration::seconds(-10));
@@ -1131,22 +1116,12 @@ fn private_scope_and_expiry_survive_reopening() {
             let id = &ids[0];
             let stop = match case {
                 "list" => list(db, &project, &owner, "").err(),
-                "page" => finish_page(db, &owner, rows.into(), &[]).err(),
+                "page" => finish_page(db, &project, &owner, rows.into()).err(),
                 "proof" => qualify(db, &project, &owner, id).err(),
                 _ => {
                     let tx = db.unchecked_transaction()?;
                     let stored = Some(observed(db, id));
-                    apply(
-                        tx,
-                        &project,
-                        &owner,
-                        id,
-                        &Action::Withdraw(1),
-                        stored,
-                        None,
-                        &[],
-                    )
-                    .err()
+                    apply(tx, &project, &owner, id, &Action::Withdraw(1), stored, None).err()
                 }
             };
             clock.advance(chrono::Duration::seconds(-LIFETIME));
