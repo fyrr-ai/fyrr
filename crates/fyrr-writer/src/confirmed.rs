@@ -32,14 +32,20 @@ pub struct CheckArgs {
     /// Run the command approved under this name. Without a name, list recent results.
     #[arg(value_parser = name)]
     name: Option<String>,
-    /// Show the command after `--` and approve it under this name for this repository.
-    #[arg(long, requires_all = ["name", "command"])]
-    approve: bool,
+}
+
+/// A command of its own. A client that no longer asks about commands that start
+/// with `fyrr check` must still ask before it approves one.
+#[derive(Debug, clap::Args)]
+pub struct ApproveArgs {
+    /// Name for `fyrr check`.
+    #[arg(value_parser = name)]
+    name: String,
     /// Approve without a question, as needed without a terminal.
-    #[arg(long, requires = "approve")]
+    #[arg(long)]
     yes: bool,
     /// Program and arguments to approve. No shell reads them.
-    #[arg(last = true, requires = "approve")]
+    #[arg(last = true, required = true)]
     command: Vec<String>,
 }
 
@@ -325,6 +331,17 @@ fn fail(code: u8, message: impl fmt::Display) -> ExitCode {
 }
 
 pub fn run(args: &CheckArgs) -> ExitCode {
+    with_project(|project| match &args.name {
+        None => list(project),
+        Some(name) => check(project, name),
+    })
+}
+
+pub fn run_approve(args: &ApproveArgs) -> ExitCode {
+    with_project(|project| approve(project, args))
+}
+
+fn with_project(act: impl FnOnce(&Project) -> rusqlite::Result<ExitCode>) -> ExitCode {
     let project = match crate::project::open() {
         Ok(project) => project,
         Err(e) if e.kind() == ErrorKind::Other => return fail(exit::CONFIG, e),
@@ -336,12 +353,7 @@ pub fn run(args: &CheckArgs) -> ExitCode {
     {
         return fail(exit::CONFIG, e);
     }
-    match &args.name {
-        None => list(&project),
-        Some(name) if args.approve => approve(&project, name, &args.command, args.yes),
-        Some(name) => check(&project, name),
-    }
-    .unwrap_or_else(|e| {
+    act(&project).unwrap_or_else(|e| {
         fail(
             exit::FAILURE,
             format_args!("the private check store failed: {e}"),
@@ -415,12 +427,8 @@ fn approved(db: &Connection, name: &str) -> rusqlite::Result<Option<String>> {
 }
 
 #[allow(clippy::print_stderr)]
-fn approve(
-    project: &Project,
-    name: &str,
-    argv: &[String],
-    yes: bool,
-) -> rusqlite::Result<ExitCode> {
+fn approve(project: &Project, args: &ApproveArgs) -> rusqlite::Result<ExitCode> {
+    let (name, argv) = (&args.name, &args.command);
     if argv.first().is_none_or(|program| program.trim().is_empty()) {
         return Ok(fail(exit::USAGE, "name the program to approve"));
     }
@@ -433,7 +441,7 @@ fn approve(
     if let Some(old) = old.and_then(|old| serde_json::from_str::<Vec<String>>(&old).ok()) {
         eprintln!("It replaces this command.\n  {old:?}");
     }
-    if !yes {
+    if !args.yes {
         if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
             return Ok(fail(exit::USAGE, "add --yes to approve without a terminal"));
         }
@@ -459,7 +467,7 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
         return Ok(fail(
             exit::CONFIG,
             "no command is approved under this name in this repository. \
-             Approve one with `fyrr check NAME --approve -- PROGRAM ARGUMENTS`",
+             Approve one with `fyrr approve NAME -- PROGRAM ARGUMENTS`",
         ));
     };
     let id = crate::random_hex_16().map_err(failed)?;

@@ -1110,6 +1110,8 @@ fn query_like_input_is_never_echoed() {
         vec!["send", &bare, &secret],
         vec!["recall", &bare, &secret],
         vec!["recall", &bare, "--same-evidence"],
+        vec!["approve", &bare, &secret],
+        vec!["approve", &bare, "--yes", "--", &secret],
         vec!["reader", "search", query.as_str()],
         vec!["reader", "search", "--", query.as_str()],
         vec!["reader", "search", "--limit", query.as_str()],

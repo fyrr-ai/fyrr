@@ -28,7 +28,7 @@ fyrr reader search "refund policy" --limit 5
 | --- | --- |
 | Validate or inspect the configuration | [`fyrr config`](#fyrr-config) |
 | Set up private findings for a Git repository | [`fyrr init`](#fyrr-init) (needs v0.3.0) |
-| Run an approved command and keep its confirmed result | [`fyrr check`](#fyrr-check) (needs v0.3.0) |
+| Run an approved command and keep its confirmed result | [`fyrr approve`](#fyrr-approve), [`fyrr check`](#fyrr-check) (needs v0.3.0) |
 | Search one local folder from an agent | [`fyrr mcp`](#fyrr-mcp) (needs v0.3.0) |
 | Give an agent the findings of this Git repository | [`fyrr mcp`](#give-an-agent-the-findings-of-a-repository) (needs v0.3.0) |
 | Give a worker cited passages from a shared reader | [`fyrr context`](#fyrr-context) (needs v0.3.0) |
@@ -46,7 +46,7 @@ fyrr reader search "refund policy" --limit 5
 ## Global options and exit codes
 
 - **`--config FILE`**, or the variable `FYRR_CONFIG`, names the configuration file. The
-  default is `fyrr.toml`. The `init`, `check`, `mcp`, `context`, `remember`, `send` and `recall` commands ignore this file.
+  default is `fyrr.toml`. The `init`, `check`, `approve`, `mcp`, `context`, `remember`, `send` and `recall` commands ignore this file.
 - **`fyrr --version`** prints the version and the build: `full build` or
   `reader-only build`.
 - **`--help`** works on every command.
@@ -163,33 +163,21 @@ started.
 To disconnect, run `claude mcp remove --scope local fyrr` in the repository or
 `codex mcp remove fyrr`.
 
-## `fyrr check`
+## `fyrr approve`
 
-**Needs v0.3.0.** The full binary runs a command that you approved once by name
-and records how it ended. A client hook cannot confirm that. Run
-[`fyrr init`](#fyrr-init) in the worktree first.
+**Needs v0.3.0.** The full binary approves a command under a name, so that
+[`fyrr check`](#fyrr-check) can run it. Run [`fyrr init`](#fyrr-init) in the
+worktree first.
 
 | Command | Effect |
 | --- | --- |
-| `check NAME --approve [--yes] -- COMMAND…` | Shows the program and its arguments, asks, then approves them under this name. `--yes` skips the question and is required without a terminal. |
-| `check NAME` | Runs the approved command. |
-| `check` | Lists the latest 20 results from the last 24 hours, from all worktrees of the repository. |
+| `approve NAME [--yes] -- COMMAND…` | Shows the program and its arguments, asks, then approves them under this name. `--yes` skips the question and is required without a terminal. |
 
 ```sh
-fyrr check test --approve -- cargo test --workspace
-fyrr check test
-fyrr check
+fyrr approve test -- cargo test --workspace
 ```
 
-The list shows the result, where it ran and what Git reports now.
-
-```text
-test: failed with exit code 101. Started 2027-01-02 07:11:41 UTC, took 12 s.
-  feat/retries at 4213bfb03fa4382f5c643a836f6b67d009f52423 with uncommitted changes, "/work/pay"
-  Git reports the same commit and changes in this worktree.
-```
-
-**Approval.** It applies to this repository and its linked worktrees on this
+The approval applies to this repository and its linked worktrees on this
 computer. It is stored with the private state from `fyrr init`, outside the
 worktrees. No file in the repository can add or change one. A separate clone
 starts without any. To change a command, approve the name again.
@@ -203,7 +191,31 @@ fyrr passes the arguments on exactly as shown, without a shell. For pipes,
 variables or `&&`, approve the shell itself.
 
 ```sh
-fyrr check lint --approve -- sh -c 'npm run lint && npm run types'
+fyrr approve lint -- sh -c 'npm run lint && npm run types'
+```
+
+## `fyrr check`
+
+**Needs v0.3.0.** The full binary runs a command that you
+[approved](#fyrr-approve) once by name and records how it ended. A client hook
+cannot confirm that.
+
+| Command | Effect |
+| --- | --- |
+| `check NAME` | Runs the approved command. |
+| `check` | Lists the latest 20 results from the last 24 hours, from all worktrees of the repository. |
+
+```sh
+fyrr check test
+fyrr check
+```
+
+The list shows the result, where it ran and what Git reports now.
+
+```text
+test: failed with exit code 101. Started 2027-01-02 07:11:41 UTC, took 12 s.
+  feat/retries at 4213bfb03fa4382f5c643a836f6b67d009f52423 with uncommitted changes, "/work/pay"
+  Git reports the same commit and changes in this worktree.
 ```
 
 **Running.** The command starts at the root of the current worktree, even from a
@@ -218,10 +230,13 @@ are not included. On macOS the command keeps running.
 **Sandboxes.** `fyrr check` has to write its result to the private state directory.
 The default sandbox of Codex does not allow that. The command then exits with `78`,
 names what it cannot write and runs nothing. Codex can ask you to run it outside the
-sandbox. Answer `Yes, proceed` each time. Do not pick the answer that stops asking
-for commands that start with `fyrr check`, because it also covers
-`fyrr check NAME --approve --yes` with any command. `codex exec` cannot ask, so it
-cannot run a check in its default sandbox.
+sandbox. `codex exec` cannot ask, so it cannot run a check in its default sandbox.
+
+If you let a client stop asking about commands that start with `fyrr check`, it can
+run every approved command outside its sandbox, with files that the agent has just
+edited. It still has to ask about [`fyrr approve`](#fyrr-approve), which needs the
+same access. Answer that question each time and read the command in it. Never allow
+all commands that start with `fyrr`.
 
 **Results.** A result is `passed`, `failed with exit code N`, `killed by signal N`
 or `no result`. A check has no result while it runs, if the program did not start,

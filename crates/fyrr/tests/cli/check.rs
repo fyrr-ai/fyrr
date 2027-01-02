@@ -76,7 +76,7 @@ impl Lab {
     }
 
     fn approve(&self, name: &str, argv: &[&str]) {
-        let args = [&["check", name, "--approve", "--yes", "--"], argv].concat();
+        let args = [&["approve", name, "--yes", "--"], argv].concat();
         self.ok(&self.repo, &args);
     }
 
@@ -147,7 +147,7 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     let lab = Lab::new("check");
     let repo = &lab.repo;
     assert_eq!(lab.check("test").status.code(), Some(EXIT_CONFIG));
-    let ask = ["check", "test", "--approve", "--", "true"];
+    let ask = ["approve", "test", "--", "true"];
     let asked = lab.fyrr(repo, &ask).stdin(Stdio::null()).output().unwrap();
     assert_eq!(asked.status.code(), Some(2));
     assert!(text(&asked).1.contains(r#"["true"]"#), "{asked:?}");
@@ -155,7 +155,10 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
 
     for refused in [
         &["check", "  "][..],
-        &["check", "test", "--approve", "--yes", "--", " ", "x"],
+        &["approve", "test", "--yes", "--", " ", "x"],
+        &["approve", "test", "--yes"],
+        // A client can stop asking about `fyrr check`. No form of it may approve.
+        &["check", "test", "--approve", "--yes", "--", "true"],
     ] {
         let status = lab.fyrr(repo, refused).status().unwrap();
         assert_eq!(status.code(), Some(2), "{refused:?}");
