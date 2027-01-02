@@ -355,6 +355,28 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     assert_eq!(lab.ok(repo, &["check"]), none, "the clock moved back");
 }
 
+#[test]
+fn a_read_only_state_directory_is_named() {
+    let lab = Lab::new("check-read-only");
+    let state = only(&only(&lab.repositories()));
+    let mode = |mode| fs::set_permissions(&state, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    // Root may write anyway.
+    if fs::write(state.join("probe"), "").is_err() {
+        for args in [&["check", "test"][..], &["check"], &["mcp"]] {
+            let out = lab.fyrr(&lab.repo, args).output().unwrap();
+            assert_eq!(out.status.code(), Some(EXIT_CONFIG));
+            let error = text(&out).1;
+            assert!(error.contains(&format!("{state:?}")), "{error}");
+            assert!(
+                error.contains("outside it") && !error.contains("fyrr init"),
+                "{error}"
+            );
+        }
+    }
+    mode(0o700);
+}
+
 fn wait_for_pid(file: &Path) -> i32 {
     common::wait_until(
         "the command starts",

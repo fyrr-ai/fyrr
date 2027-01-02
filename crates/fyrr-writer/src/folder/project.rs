@@ -281,7 +281,12 @@ fn bind(binding: &Path, source: &Identity, id: &str, create: bool) -> io::Result
         }
     }
     directory(&state, create)?;
-    access(&state, Access::READ_OK | Access::WRITE_OK | Access::EXEC_OK)?;
+    access(&state, Access::READ_OK | Access::WRITE_OK | Access::EXEC_OK).map_err(|error| {
+        io::Error::other(format!(
+            "cannot write to the private state directory {state:?}: {error}. \
+             A sandbox can cause this. If you run in one, run this command outside it"
+        ))
+    })?;
     if create {
         // Staging contains only an empty identity directory. Never publish
         // old memory or an index found under an unfinished name.

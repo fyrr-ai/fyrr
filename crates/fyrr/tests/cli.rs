@@ -1450,7 +1450,7 @@ PATH=${PATH#*:} exec git "$@"
     };
     let ids =
         |range: &[u32]| -> Vec<Value> { range.iter().map(|n| item(*n)["id"].clone()).collect() };
-    assert_eq!(briefed(), ids(&[41, 40, 39, 38, 37, 36, 35]));
+    assert_eq!(briefed(), ids(&[41, 40, 39, 38, 37, 36, 35, 34]));
     let note = |n: u32, text: &str| {
         let mut note = item(n);
         note["text"] = json!(text);
@@ -1481,7 +1481,7 @@ PATH=${PATH#*:} exec git "$@"
     );
     assert_eq!(run(&["recall", &last], "", 0), here(note(42, "opposite")));
     assert_eq!(group(&clone, 42, 1), denied);
-    assert_eq!(briefed(), ids(&[42, 32, 31, 30, 29, 28, 27]));
+    assert_eq!(briefed(), ids(&[42, 32, 31, 30, 29, 28, 27, 26]));
     let newest = advice(&session(&repo).1);
     assert_eq!(newest[0]["origin"], here(item(42))["origin"]);
     // A large finding is left out whole, or returned whole when requested.
