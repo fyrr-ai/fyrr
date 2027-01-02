@@ -44,6 +44,8 @@ The [private finding](cli.md#private-findings-in-git) expires 24 hours after
 creation. Removing the original linked worktree leaves the finding intact.
 If any cited file is missing, unreadable or changed in the receiving
 worktree, recall returns `withheld` for the whole finding.
+To keep a finding while only other parts of a source file change,
+[cite one function](cli.md#cite-one-declaration).
 
 ## Try the payment ticket locally
 

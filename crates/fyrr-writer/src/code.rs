@@ -1,6 +1,9 @@
 //! Syntax in a single authorized GitHub file already delivered by the reader.
 //! Nothing here attests to the current branch.
+mod declaration;
 mod syntax;
+
+pub(crate) use declaration::{Lost, declaration, supported};
 
 use fyrr_core::limits::{check_id, digest};
 use fyrr_core::mcp::{FetchOutput, FetchedDocument, MCP_CONTRACT_VERSION};
@@ -28,8 +31,8 @@ fn reply(item: &Value) -> Value {
 }
 
 /// The language of a file extension and the grammar that parses it.
-fn language(extension: &str) -> Option<(&'static str, Language)> {
-    let (language, grammar) = match extension {
+fn language(path: &str) -> Option<(&'static str, Language)> {
+    let (language, grammar) = match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
         "rs" => ("rust", tree_sitter_rust::LANGUAGE),
         "py" | "pyi" | "pyw" => ("python", tree_sitter_python::LANGUAGE),
         "ts" => ("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
@@ -109,8 +112,7 @@ pub fn definition(uri: &str, name: String) -> Option<Result<Lookup, Value>> {
         return None;
     }
     let path = decode_path(parts.next()?)?;
-    let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let Some((language, grammar)) = extension.and_then(|e| language(&e)) else {
+    let Some((language, grammar)) = language(&path) else {
         return Some(Err(reply(&json!({"status":Status::UnsupportedLanguage}))));
     };
     let file = File {
@@ -159,8 +161,8 @@ impl File {
         language: &str,
         grammar: &Language,
     ) -> Result<Value, Status> {
-        let symbols =
-            syntax::definitions(text, grammar, language).map_err(|_| Status::Incomplete)?;
+        let symbols = syntax::definitions(text, grammar, language, |_, _| {})
+            .map_err(|_| Status::Incomplete)?;
         let mut matches: Vec<_> = symbols
             .into_iter()
             .map(|(_, symbol)| symbol)

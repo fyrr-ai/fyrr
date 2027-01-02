@@ -3,6 +3,7 @@ mod evidence;
 mod mcp;
 pub use mcp::serve;
 
+use crate::code::{Lost, supported};
 use crate::project::Project;
 use fyrr_core::clock::now;
 use fyrr_core::limits::{Json, digest, digest_json, json_len};
@@ -39,7 +40,7 @@ struct Record {
 }
 
 impl Record {
-    /// Each cited path with its content hash, regardless of order.
+    /// Each citation with its content hash, regardless of order.
     fn evidence(&self) -> Option<BTreeSet<(&str, &str)>> {
         let refs = &self.note.evidence_refs;
         (!refs.is_empty() && refs.len() == self.hashes.len()).then(|| {
@@ -372,18 +373,25 @@ fn record(db: &Connection, id: &str, checksum: &str) -> rusqlite::Result<Option<
     Ok(serde_json::from_str(&record).ok())
 }
 
-fn checked_hashes(
-    db: &Connection,
-    project: &Project,
-    id: &str,
-    checksum: &str,
-) -> rusqlite::Result<Option<Vec<String>>> {
-    Ok(record(db, id, checksum)?.and_then(|record| current_hashes(project, &record)))
-}
-
-fn current_hashes(project: &Project, record: &Record) -> Option<Vec<String>> {
-    evidence::revisions(&project.root, &record.note.evidence_refs)
-        .filter(|hashes| hashes == &record.hashes)
+/// Whether every citation still has its recorded hash. Otherwise the reply to the
+/// owner, which gives a reason only if all cited whole files are unchanged.
+fn unchanged(project: &Project, refs: &[String], hashes: &[String]) -> Result<(), Value> {
+    let found = evidence::revisions(&project.root, refs)
+        .filter(|found| found.len() == hashes.len())
+        .ok_or_else(withheld)?;
+    let mut lost = None;
+    for ((cited, hash), found) in refs.iter().zip(hashes).zip(found) {
+        let why = match found {
+            Ok(found) if found == *hash => continue,
+            _ if !cited.contains(':') => return Err(withheld()),
+            Ok(_) => Lost::Changed,
+            Err(why) => why,
+        };
+        lost = Some(lost.map_or(why, |other| why.min(other)));
+    }
+    lost.map_or(Ok(()), |why| {
+        Err(json!({"error":"withheld","declaration":why}))
+    })
 }
 
 fn decide(
@@ -418,13 +426,30 @@ fn decide(
         return Err(Stop::Expired(vec![(id.to_owned(), *expires)]));
     }
     let hashes = match (&observed, action) {
-        (None, Action::Remember(note)) => evidence::revisions(&project.root, &note.evidence_refs),
+        // Only the extension in a citation decides this, before any file is read.
+        (None, Action::Remember(note))
+            if note.evidence_refs.iter().any(|cited| {
+                cited
+                    .split_once(':')
+                    .is_some_and(|(path, _)| !supported(path))
+            }) =>
+        {
+            Err(json!({"error":"withheld","declaration":"unsupported_language"}))
+        }
+        (None, Action::Remember(note)) => evidence::revisions(&project.root, &note.evidence_refs)
+            .and_then(|found| found.into_iter().collect::<Result<_, _>>().ok())
+            .ok_or_else(withheld),
         (Some((owner, _, _, Some(checksum))), _)
             if owner == actor && db.table_exists(Some("main"), "findings")? =>
         {
-            checked_hashes(db, project, id, checksum)?
+            match record(db, id, checksum)? {
+                Some(Record { note, hashes, .. }) => {
+                    unchanged(project, &note.evidence_refs, &hashes).map(|()| hashes)
+                }
+                None => Err(withheld()),
+            }
         }
-        _ => None,
+        _ => Err(withheld()),
     };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // The guard owns the version, lifetime and retirement state. A restored
@@ -465,7 +490,7 @@ fn apply(
     id: &str,
     action: &Action,
     stored: Option<Head>,
-    hashes: Option<Vec<String>>,
+    hashes: Result<Vec<String>, Value>,
 ) -> Result<Value, Stop> {
     let Some(revision) = &project.revision else {
         return Ok(withheld());
@@ -474,8 +499,9 @@ fn apply(
         let Action::Remember(note) = action else {
             return Ok(withheld());
         };
-        let Some(hashes) = hashes else {
-            return Ok(withheld());
+        let hashes = match hashes {
+            Ok(hashes) => hashes,
+            Err(reply) => return Ok(reply),
         };
         let record = Record {
             note: note.clone(),
@@ -525,8 +551,10 @@ fn apply(
     if now().timestamp() >= expires {
         return retired(tx);
     }
-    if hashes.as_ref() != Some(&record.hashes) {
-        return Ok(withheld());
+    match hashes {
+        Ok(hashes) if hashes == record.hashes => {}
+        Ok(_) => return Ok(withheld()),
+        Err(reply) => return Ok(reply),
     }
     match action {
         Action::Inspect => Ok(finding(id, version, note)),
@@ -654,7 +682,7 @@ fn list(
     }
 }
 
-/// The caller's unexpired findings that cite the same paths and contents.
+/// The caller's unexpired findings with the same citations and contents.
 struct Group {
     paths: Vec<String>,
     hashes: Vec<String>,
@@ -738,14 +766,15 @@ fn finish_group(
     actor: &str,
     group: Group,
 ) -> Result<Value, Stop> {
-    if evidence::revisions(&project.root, &group.paths).as_ref() != Some(&group.hashes) {
-        return Ok(withheld());
-    }
+    let checked = unchanged(project, &group.paths, &group.hashes);
     let count = group.rows.len();
     let mut rows = fence(db, actor, group.rows)?;
     // An edit, withdrawal or expiry raced the proof. Group them again.
     if rows.len() != count {
         return Err(Stop::Changed);
+    }
+    if let Err(reply) = checked {
+        return Ok(reply);
     }
     if group.truncated {
         rows.pop();
@@ -768,7 +797,9 @@ fn qualify(
     id: &str,
 ) -> Result<Option<Head>, Stop> {
     Ok(live(db, actor, id)?
-        .filter(|(_, record)| current_hashes(project, record).is_some())
+        .filter(|(_, Record { note, hashes, .. })| {
+            unchanged(project, &note.evidence_refs, hashes).is_ok()
+        })
         .map(|(observed, _)| observed))
 }
 
@@ -1171,7 +1202,8 @@ fn private_scope_and_expiry_survive_reopening() {
                 _ => {
                     let tx = db.unchecked_transaction()?;
                     let stored = Some(observed(db, id));
-                    apply(tx, &project, &owner, id, &Action::Withdraw(1), stored, None).err()
+                    let none = Err(withheld());
+                    apply(tx, &project, &owner, id, &Action::Withdraw(1), stored, none).err()
                 }
             };
             clock.advance(chrono::Duration::seconds(-LIFETIME));

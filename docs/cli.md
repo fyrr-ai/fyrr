@@ -336,7 +336,8 @@ fyrr builds the brief when the client asks for it, but a client keeps the text
 for the whole session, so a finding in it can become outdated. It tells the
 agent to open a finding by ID before relying on it. Each call checks the
 worktree, the cited files, expiry and withdrawal again. If any check fails,
-`open_finding` returns `withheld` without the text. To save, correct or withdraw
+`open_finding` returns `withheld` without the text, and with the same `declaration`
+reason as [`fyrr recall`](#cite-one-declaration). To save, correct or withdraw
 a finding, use [`fyrr remember`](#fyrr-remember).
 
 A session stays in the worktree where it started. If its directory moves to
@@ -593,7 +594,8 @@ printf '%s\n' '{"text":"Review the prerequisites","reason":"Setup changed"}' | f
 fyrr remember --id "$id" --withdraw 2
 ```
 
-In `evidence_refs`, list 1 to 16 regular files, up to 8 MiB in total.
+In `evidence_refs`, list 1 to 16 regular files or
+[declarations in them](#cite-one-declaration), up to 8 MiB in total.
 Give each path from the worktree root, even when you run the command in a
 subdirectory. Use `/` between components and spell each name as on disk.
 Spaces and Unicode letters work. Avoid the following path forms.
@@ -601,7 +603,7 @@ Spaces and Unicode letters work. Avoid the following path forms.
 | Refused | Examples |
 | --- | --- |
 | Absolute path, or an empty, `.` or `..` component | `/src/a.rs`, `src//a.rs`, `./README.md`, `../a.rs` |
-| Colon, backslash or control character, even if the file name contains it | `docs/10:30.md`, `src/a.rs:12`, `src\a.rs`, a tab |
+| Colon, backslash or control character, even if the file name contains it. A colon always starts the name of a [declaration](#cite-one-declaration). | `docs/10:30.md`, `src/a.rs:12`, `src\a.rs`, a tab |
 | File or directory name matching a [default exclusion pattern](#fyrr-mcp) | `.git/config`, `.env.local`, `TARGET/a.txt` |
 | Directory, symbolic link, path through one, or file with several hard links | `src` |
 
@@ -612,7 +614,8 @@ An empty list, a blank entry or a NUL character gives `invalid_request`
 with exit code 2 before path checks. For a new finding with otherwise
 valid input, one refused or unreadable entry prevents the whole save.
 `remember` exits with code 1 and prints only `{"error":"withheld"}` on
-stderr without naming the entry.
+stderr without naming the entry. The one reason it gives is an
+[unsupported language](#cite-one-declaration).
 
 Local findings cannot cite team sources. An HTTPS URL or a source ID such
 as `incident:7` contains a colon, so it cannot be a citation path.
@@ -643,7 +646,7 @@ Listing works alongside a configured team reader. It exits with code 78
 without contacting a runner if you use the reader-only binary or set
 either `FYRR_HANDOFF` or `FYRR_HANDOFF_KEY`, even to an empty value.
 
-The private SQLite database stores the note, cited paths, content hashes,
+The private SQLite database stores the note, citations, content hashes,
 originating worktree, branch or detached state and commit. It belongs to
 your OS account. Keep secrets out of the input. The stored record must
 fit in 16 KiB. It expires 24 hours after creation, including across edits
@@ -658,6 +661,85 @@ To restore a local backup, stop all clients and replace only
 checksums and retired IDs. A backup can recover only records matching
 that current state. Missing corrections stay unavailable. Restoring both
 files or rolling back the whole machine can undo withdrawals.
+
+#### Cite one declaration
+
+Any edit of a cited file withholds the finding. To keep it while only the rest of
+the file changes, add a colon and the name of a function, class or other
+declaration to the path.
+
+```sh
+printf '%s\n' '{"text":"Reuse the key","reason":"Double charge","evidence_refs":["src/pay.py:charge_once"]}' | fyrr remember
+```
+
+| Citation | The finding stays readable while |
+| --- | --- |
+| `src/pay.py` | the whole file has the same bytes |
+| `src/pay.py:charge_once` | that declaration and [what applies to it](#what-applies-to-a-declaration) have the same bytes |
+
+Use the case-sensitive full name with dots in every language, such as `Cup.brew` for
+a method, also in Rust. A generic Rust `impl` keeps its type as written:
+`Boxed<T>.get`. Constants, statics, variables and fields cannot be cited, nor arrow
+and generator functions in TypeScript. In JavaScript, a variable that holds a function
+can.
+
+The file must be at most 256 KiB with at most 512 declarations that can be cited, and
+declare the name exactly once. Otherwise nothing is saved and the reply is
+`withheld`. Overloads and a Python property with a setter declare a name more than
+once. So does a constant, `var` or class field with the name of a function, also in a
+pattern such as `var {brew} = tea`. In Python and JavaScript, each class or function
+around the declaration must be unique too. A Rust `impl` block does not declare its
+type.
+
+The name must also be certain. The same refusal covers every declaration in a file
+where one name has:
+
+- in Python or Rust, letters outside Latin, Greek, Cyrillic, Japanese, Chinese and
+  Korean, or separate combining accents. The language can read two such spellings as
+  one name.
+- in JavaScript or TypeScript, a quoted, escaped, computed or numeric form, such as
+  `"brew"() {}`. Only `[Symbol.iterator]` and the like are allowed.
+- in Python, the private form of another name, such as `_Cup__brew` anywhere in `class Cup`.
+
+The file extension must be one of Rust (`.rs`), Python (`.py`, `.pyi`, `.pyw`),
+TypeScript (`.ts`), TSX, JavaScript (`.js`, `.mjs`, `.cjs`), JSX or Go. For any
+other file, such as a shell script or a file without an extension, nothing is saved
+and the reply is `{"error":"withheld","declaration":"unsupported_language"}`.
+Cite the whole file instead.
+
+##### What applies to a declaration
+
+- Its decorators, attributes and Go directives such as `//go:noinline`.
+- The lines that open the blocks around it, for example `class Cup(Base):`,
+  `impl Display for Cup` or `if DEBUG:`.
+- At the top of the file or block: a Go build constraint and package name, Rust
+  attributes such as `#![no_std]`, JavaScript directives such as `"use strict"`,
+  and Python `from __future__` imports.
+
+Comments inside the declaration count, other comments above it do not.
+
+A finding follows the text of one declaration, its enclosing headers and the start of
+the file. It does not follow what the program does at run time, so fyrr does not
+notice a change in:
+
+- an import, or a function, decorator or macro that comes from elsewhere
+- an assignment to the name or to a prototype, or an object property with that name
+- a comment that a tool reads, such as `// @ts-nocheck`, `@jsx`, a Python encoding line
+  or the C code above `import "C"`
+- a file name such as `pay_linux.go`, or a build setting outside the file
+
+When you read your own finding and only such a citation fails, the error says why, for
+example `{"error":"withheld","declaration":"changed"}`.
+
+| `declaration` | Meaning |
+| --- | --- |
+| `changed` | The declaration or something that applies to it is different. |
+| `removed` | The file no longer declares this name. This includes a rename. |
+| `cannot_check` | The file is missing, moved or unreadable, does not parse completely in time, declares the name more than once, or has a name that is not certain. |
+
+With several failed citations you get one reason, `cannot_check` before `removed`
+before `changed`. If a file cited as a whole fails too, there is no reason.
+Restoring the declaration makes the finding readable again.
 
 ### Remote handoff
 
@@ -696,7 +778,8 @@ Check the returned `id`, `version` and `status`. A note is `saved`, a delivery i
 | 78 | `configuration_invalid` for an uninitialized or invalid local project, or a missing or invalid remote endpoint or token. No connection is made. |
 
 Errors other than usage print only a code such as `{"error":"withheld"}` on
-stderr. The same error codes apply to HTTP 200, 4xx and 5xx runner errors.
+stderr. A `withheld` finding that [cites a declaration](#cite-one-declaration) can
+add the reason. The same error codes apply to HTTP 200, 4xx and 5xx runner errors.
 
 ## `fyrr send`
 
@@ -715,7 +798,7 @@ requires an independent pass. Reviewers always need that pass.
 | Command | Effect |
 | --- | --- |
 | `recall ID` | Read the current text and reason under live grants without stdin. |
-| `recall ID --same-evidence` | Show your local findings that cite the same files, with the file paths (full build only). |
+| `recall ID --same-evidence` | Show your local findings that cite the same files or declarations with the same contents, and those citations (full build only). |
 
 Use the [same local or remote setup and exit codes as remember](#fyrr-remember).
 Locally, run the command in any initialized worktree of the same repository
@@ -758,7 +841,7 @@ fyrr recall "$id" --same-evidence
 ```
 
 The requested finding comes first, then the others in ID order. Each cites
-exactly the same set of paths with the same contents, in any order. A
+exactly the same set of files and declarations with the same contents, in any order. A
 finding that shares only some files or cites an older version is left out.
 fyrr does not judge which finding is right. Use `remember --replace` or
 `--withdraw` to correct one.

@@ -1500,6 +1500,287 @@ PATH=${PATH#*:} exec git "$@"
     assert_eq!(reply["findings"].as_array().unwrap().len(), 1);
     assert_eq!(reply["findings"][0]["text"], long);
 
+    // A finding can cite one declaration. It stays readable while that is unchanged
+    // with its decorators, attributes and the headers around it. Each file holds an
+    // edit that keeps the finding, then edits that withhold it with the reason.
+    let cite = |refs: &[&str], code: i32| {
+        let note = json!({"text":"cited","reason":"timeout","evidence_refs":refs});
+        run(&["remember"], &note.to_string(), code)
+    };
+    let lost = |why: &str| json!({"error":"withheld","declaration":why});
+    let recalled = |saved: &Value| {
+        let id = saved["id"].as_str().unwrap();
+        let out = command(&repo).args(["recall", id]).output().unwrap();
+        serde_json::from_slice::<Value>(if out.status.success() {
+            &out.stdout
+        } else {
+            &out.stderr
+        })
+        .unwrap()
+    };
+    // After each comment, the scanner looks past all later ones for the end of `a`.
+    let split = |comments: usize| format!("x = a\n{}.b;", "/**/\n".repeat(comments));
+    let (short, slow) = (split(20), split(40_000));
+    let python = "@retry(1)\ndef nalij(): pass\n\nclass Čaj(Nápoj):\n    # teplý\n    \
+        @property\n    def vař(self): pass\n\n    def pij(self): pass\n";
+    let cafe = "from __future__ import annotations\nsize = 1\ndef café(): return 1\n";
+    let rust = "#![allow(y)]\n#[derive(Clone)]\nstruct Cup;\nimpl Display for Cup {\n    #[inline]\n    \
+        // tea\n    fn fmt() {}\n}\nmod tests {\n    #![allow(x)]\n    fn brew() {}\n}\n";
+    let script = "const cup = { size: 1, brew() {} };\n@Hot(1)\nexport class Pot {\n  size = 1;\n  \
+        @log(1)\n  pour() {}\n}\n";
+    let go = "//go:build linux\n// +build linux\n\npackage a\n\n// Brew\n//go:noinline\nfunc Brew() {}\n\ntype (\n\tCup int\n\tPot int\n)\n";
+    let strict =
+        "'use strict';\nclass Cup { brew() { return 1; } sip() {} [Symbol.iterator]() {} }\n";
+    // `fyrr context read` has no room for this signature, but a citation needs none.
+    let long = format!(
+        "macro_rules! tea {{ {} }}\nmod tests",
+        "() => {}; ".repeat(99)
+    );
+    for (path, name, source, kept, edits) in [
+        (
+            "src/čaj 2.py",
+            "nalij",
+            python,
+            ("self): pass", "self): return 1"),
+            &[
+                ("retry(1)", "retry(2)", "changed"),
+                ("@retry(1)\n", "", "changed"),
+                ("nalij(): pass", "nalij(): return 1", "changed"),
+                ("def nalij", "def nalej", "removed"),
+                ("class", "def nalij(): pass\nclass", "cannot_check"),
+                ("class", "def (\nclass", "cannot_check"),
+            ][..],
+        ),
+        (
+            "src/čaj 2.py",
+            "Čaj.vař",
+            python,
+            ("# teplý", "# ledový"),
+            &[
+                ("@property", "@cached", "changed"),
+                ("(Nápoj)", "(Jed)", "changed"),
+                ("class Čaj", "@frozen\nclass Čaj", "changed"),
+                ("class Čaj", "class Kafe", "removed"),
+                ("class Čaj", "class Čaj: pass\nclass Čaj", "cannot_check"),
+            ],
+        ),
+        (
+            "a.rs",
+            "Cup.fmt",
+            rust,
+            ("// tea", "// coffee"),
+            &[
+                ("#[inline]", "#[cold]", "changed"),
+                ("Display", "Debug", "changed"),
+                (
+                    "mod tests",
+                    "impl Debug for Cup { fn fmt() {} }\nmod tests",
+                    "cannot_check",
+                ),
+            ],
+        ),
+        (
+            "a.rs",
+            "Cup",
+            rust,
+            ("fn fmt() {}", "fn fmt() { 1 }"),
+            &[("Clone", "Copy", "changed")],
+        ),
+        (
+            "a.rs",
+            "tests.brew",
+            rust,
+            ("mod tests", &long),
+            &[
+                ("allow(x)", "cfg(x)", "changed"),
+                ("allow(y)", "cfg(y)", "changed"),
+                (
+                    "fn brew() {}",
+                    "fn brew() {} fn r#brew() {}",
+                    "cannot_check",
+                ),
+            ],
+        ),
+        // The language reads the added name as the cited one, despite other bytes.
+        (
+            "a.py",
+            "café",
+            cafe,
+            ("size = 1", "size = 2"),
+            &[
+                ("size = 1", "def cafe\u{301}(): pass", "cannot_check"),
+                ("size = 1", "type café[T] = T", "cannot_check"),
+                ("from __future__ import annotations\n", "", "changed"),
+            ],
+        ),
+        (
+            "a.js",
+            "Cup.brew",
+            strict,
+            ("class", "var { Cup: x } = y;\nclass"),
+            &[
+                ("sip()", "\"brew\"()", "cannot_check"),
+                ("sip()", "br\\u0065w()", "cannot_check"),
+                ("sip()", "['brew']()", "cannot_check"),
+                ("sip()", "[Symbol.x ?? 'brew']()", "cannot_check"),
+                ("sip()", "[Symbol.x ?? y]()", "cannot_check"),
+                ("sip() {}", "brew = 1", "cannot_check"),
+                ("class", "class Cup {}\nclass", "cannot_check"),
+                ("class", "var { x: [...Cup] } = y;\nclass", "cannot_check"),
+                ("class", "var [{ Cup = 1 }] = y;\nclass", "cannot_check"),
+                ("class", "for (var [Cup] of y) {}\nclass", "cannot_check"),
+                ("class", "for (var Cup in y) {}\nclass", "cannot_check"),
+                ("'use", "sip();\n'use", "changed"),
+                ("'use strict';\n", "", "changed"),
+            ],
+        ),
+        (
+            "a.js",
+            "undefined",
+            "function undefined() {}\nsip();\n",
+            ("sip", "pour"),
+            &[("sip()", "var [undefined] = y", "cannot_check")],
+        ),
+        (
+            "a.ts",
+            "Pot.pour",
+            script,
+            ("size = 1;", &short),
+            &[
+                ("log(1)", "log(2)", "changed"),
+                ("Hot(1)", "Hot(2)", "changed"),
+            ],
+        ),
+        (
+            "a.ts",
+            "brew",
+            script,
+            ("size: 1", "size: 2"),
+            &[
+                ("const cup", "const pot", "changed"),
+                ("@Hot", &slow, "cannot_check"),
+            ],
+        ),
+        (
+            "a.go",
+            "Brew",
+            go,
+            ("// Brew", "// Brew\n//\n// Tea"),
+            &[
+                ("noinline", "nosplit", "changed"),
+                ("//go:build linux", "//go:build windows", "changed"),
+                ("// +build linux", "// +build windows", "changed"),
+                ("build linux\n\n", "build linux\n", "changed"),
+                ("package a", "package b", "changed"),
+            ],
+        ),
+        (
+            "a.go",
+            "Pot",
+            go,
+            ("Cup int", "Cup string"),
+            &[("Pot int", "Pot string", "changed")],
+        ),
+    ] {
+        let file = repo.join(path);
+        fs::write(&file, source).unwrap();
+        let saved = cite(&[&format!("{path}:{name}")], 0);
+        let note = here(json!({
+            "id":saved["id"],"version":1,"status":"saved","text":"cited","reason":"timeout"
+        }));
+        fs::write(&file, source.replace(kept.0, kept.1)).unwrap();
+        assert_eq!(recalled(&saved), note, "{path} {name}");
+        for (from, to, why) in edits {
+            assert!(source.contains(from), "{from}");
+            fs::write(&file, source.replace(from, to)).unwrap();
+            assert_eq!(recalled(&saved), lost(why), "{path} {name} {from}");
+        }
+        fs::write(&file, source).unwrap();
+        assert_eq!(recalled(&saved), note, "{path} {name}");
+    }
+    // The slow file is refused only for its length.
+    fs::write(repo.join("a.ts"), script.replace("@Hot", &short)).unwrap();
+    cite(&["a.ts:brew"], 0);
+    // Nothing is saved for a name that is not declared once in a readable file. A
+    // colon never belongs to a path, even if a file has that name.
+    fs::write(repo.join("a.rs:Mug"), rust).unwrap();
+    fs::write(
+        repo.join("b.py"),
+        cafe.replace("size = 1", "def cafe\u{301}(): pass"),
+    )
+    .unwrap();
+    fs::write(repo.join("b.js"), strict.replace("sip", "'brew'")).unwrap();
+    let mix = "function mix(): Generator;\nfunction* mix() { yield 1; }\n";
+    fs::write(repo.join("c.ts"), mix).unwrap();
+    for refused in [
+        "b.py:café",
+        "b.js:Cup.brew",
+        "c.ts:mix",
+        "a.rs:Mug",
+        "a.rs:fmt",
+        "a.rs:",
+        "./a.rs:Cup",
+        "b.rs:Cup",
+    ] {
+        assert_eq!(cite(&[refused], 1), denied, "{refused}");
+    }
+    // Only the extension decides the language, even for a missing file. Such a file
+    // can still be cited as a whole.
+    for path in ["a.sh", "script"] {
+        fs::write(
+            repo.join(path),
+            "#!/usr/bin/env python3\ndef brew(): pass\n",
+        )
+        .unwrap();
+        cite(&[path], 0);
+    }
+    let unsupported = lost("unsupported_language");
+    for refused in [
+        "a.sh:brew",
+        "script:brew",
+        "b.zig:brew",
+        "incident:7",
+        "https://example.invalid/a.rs",
+    ] {
+        assert_eq!(cite(&["gone", refused], 1), unsupported, "{refused}");
+    }
+    fs::write(repo.join("a.rs:Cup"), "first").unwrap();
+    let cup = cite(&["a.rs:Cup"], 0);
+    fs::write(repo.join("a.rs:Cup"), "second").unwrap();
+    assert_eq!(recalled(&cup)["text"], "cited");
+    // A missing file, a link and a copy under another name all look the same. They
+    // hide the state of other declarations. A whole file gives no reason at all.
+    let both = cite(&["a.go:Brew", "a.rs:Cup", "košík"], 0);
+    // An open MCP session gives the reason too. The brief leaves the finding out.
+    let (mut mcp, brief) = session(&repo);
+    let id = both["id"].as_str().unwrap();
+    assert!(brief.contains(id));
+    fs::write(repo.join("a.go"), "package a\n").unwrap();
+    assert_eq!(recalled(&both), lost("removed"));
+    let result = mcp.call("open_finding", json!({"id":id}));
+    assert_eq!(result["structuredContent"]["declaration"], "removed");
+    assert!(!session(&repo).1.contains(id));
+    fs::rename(repo.join("a.rs"), repo.join("b.rs")).unwrap();
+    assert_eq!(recalled(&both), lost("cannot_check"));
+    std::os::unix::fs::symlink("b.rs", repo.join("a.rs")).unwrap();
+    assert_eq!(recalled(&both), lost("cannot_check"));
+    fs::write(repo.join("košík"), "changed").unwrap();
+    assert_eq!(recalled(&both), denied);
+    fs::write(repo.join("košík"), "test").unwrap();
+    // Every read by the owner gives the reason, until the finding is withdrawn.
+    let cup = cup["id"].as_str().unwrap();
+    let edit = r#"{"text":"oprava","reason":"retry"}"#;
+    for (args, body) in [
+        (&["recall", cup, "--same-evidence"][..], ""),
+        (&["remember", "--id", cup, "--inspect"], ""),
+        (&["remember", "--id", cup, "--replace", "1"], edit),
+    ] {
+        assert_eq!(run(args, body, 1), lost("cannot_check"));
+    }
+    run(&["remember", "--id", cup, "--withdraw", "1"], "", 0);
+    assert_eq!(run(&["recall", cup], "", 1), denied);
+    let both = both["id"].as_str().unwrap();
+
     // A page past the deadline retires what it skips. Neither an earlier
     // clock nor a restored payload may offer those findings again.
     let payload = fs::read(&database).unwrap();
@@ -1522,8 +1803,8 @@ PATH=${PATH#*:} exec git "$@"
             fs::write(&database, &payload).unwrap();
         }
         assert_eq!(run(&list, "", 0), empty);
-        for n in [1, 41] {
-            assert_eq!(run(&["recall", &format!("{n:032x}")], "", 1), denied);
+        for id in [&format!("{:032x}", 1), &large, both] {
+            assert_eq!(run(&["recall", id], "", 1), denied);
         }
     }
 
@@ -1679,7 +1960,7 @@ async fn handoff_posts_worker_fields_and_redacts_runner_errors() {
     let errors = [
         (
             200,
-            r#"{"error":"withheld","detail":"private"}"#,
+            r#"{"error":"withheld","declaration":"changed","detail":"private"}"#,
             1,
             "withheld",
         ),
