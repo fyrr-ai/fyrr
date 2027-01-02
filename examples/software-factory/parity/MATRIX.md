@@ -124,18 +124,18 @@ fixed-string line lookup runs first. Both identities must find the literal
 and fetch its revision-checked excerpt (two hits, 512 characters, lexical
 only). A private duplicate tests search and fetch denial including metadata.
 
-Of 138 offline texts, 57 parse and 81 fall back to text. Adding the
-three windows gives 58 parses and two partial files (Click and TypeScript).
+Of 138 offline texts, 51 parse and 87 fall back to text. Adding the
+three windows gives 52 parses and two partial files (Click and TypeScript).
 Unsupported grammar fallback has a reason and earns no syntax or resolution
 credit. The Helm fixture parses as YAML. Its template expression and the
 three windows have no structural labels. Null means unmeasured.
 
-- Fifty-six paths round-trip through [code publication](../code_publication/README.md)
+- Fifty-one paths round-trip through [code publication](../code_publication/README.md)
   with a multibyte comment before the declaration. Both versions must match
   the qualified name, signature, kind, UTF-8 bytes and lines. Syntax
   is scored beyond discovery and text for `a.pyw`, `a.ipynb`, `a.js`, `a.mjs`, `a.cjs`, `a.jsx`,
-  `a.go`, `A.java`, `A.cs`, `A.kt`, `A.kts`, `a.php`, all 24 C, C++, Scala,
-  Swift, Ruby, Lua and shell paths, and fourteen more paths. These cover functions
+  `a.go`, `A.java`, `A.cs`, `A.kt`, `A.kts`, `a.php`, all 19 C, C++, Scala,
+  Swift, Ruby and Lua paths, and fourteen more paths. These cover functions
   in Vue, Svelte and Astro, a SQL table, a Terraform variable, two HCL
   assignments, a Make target and a Docker stage. The expected component
   ranges exclude tags and fences. Also check a Markdown heading, a workflow
@@ -147,7 +147,7 @@ three windows have no structural labels. Null means unmeasured.
   The frozen `include/a.h` contains only
   `int Needle() { return 1; }`. Both passes use a `cpp` language override
   for that path. The plain `a.h` uses automatic detection.
-- Check freshness on all 138 local texts, including 81 text fallbacks.
+- Check freshness on all 138 local texts, including 87 text fallbacks.
   The three public windows stay untested offline. With `--held-out`,
   all 141 paths go through the same publication. One reader opens each
   original and loses access before any content changes. Move each path

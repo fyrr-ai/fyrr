@@ -69,7 +69,7 @@ to check routing. It does not measure compiler resolution or model quality.
 GitHub fixture. It runs `writer sync` and `writer commit`, then compares every
 symbol in the HTTP response with the hand labels. Rust, Python, TypeScript,
 TSX, JavaScript, JSX, Go, Java, C#, Kotlin, PHP, C, C++, Scala, Swift,
-Ruby, Lua and shell publish syntax. Python covers `.pyw` and Jupyter
+Ruby and Lua publish syntax. Shell functions stay text. Python covers `.pyw` and Jupyter
 code cells with identical text in metadata, Markdown and outputs.
 Vue, Svelte and Astro fixtures check
 nested symbols in separate script blocks, including a literal `</script>`.
@@ -83,7 +83,7 @@ broken cell. The replay checks duplicate names on either side of the edit
 and the corrected cell after sync. An open Markdown fence hides headings
 through the end of the file. Zig exercises text fallback.
 
-The [matrix](../parity/MATRIX.md) checks 56 syntax paths. Both builds
+The [matrix](../parity/MATRIX.md) checks 51 syntax paths. Both builds
 agree on 519 passes offline and 525 with held-out files, with zero failures
 and the release still open. The lookup replay checks the hand labels on
 the full reader and a clean reader-only deployment.

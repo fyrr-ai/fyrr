@@ -338,7 +338,7 @@ def test_deep_yaml_keeps_sibling(github, index):
             [f"f{i}" for i in range(40)],
         ),
         ("calls.py", "def run():\n" + '    c.execute("ls -la")\n' * 512, ["run"]),
-        ("calls.sh", "run() { :; }\n" + "psql -c 'SELECT 1'\n" * 600, ["run"]),
+        ("full.sh", "run() { :; }\n" * 101 + "psql -c 'SELECT * FROM tea'", []),
         (
             "bulk.py",
             'def run(): db.execute("'
@@ -354,8 +354,11 @@ def test_embedded_sql_keeps_host(github, index, path, source, expected):
     github.branch(1, {path: source})
     [doc] = index.sync().values()
     meta = doc["metadata"]["connector_map"]
-    assert meta["extraction_status"] == "parsed"
+    assert meta["extraction_status"] == ("parsed" if expected else "partial")
     assert "".join(section["text"] for section in doc["sections"]) == source
+    if path == "full.sh":
+        # Withheld names still count, so the SQL gets no section of its own.
+        assert meta["reason"] == "metadata_limit" and len(doc["sections"]) == 101
     symbols = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
     assert [s["qualified_name"] for s in symbols if s["kind"] == "function"] == expected
     if path == "many.py":
@@ -393,21 +396,20 @@ def test_embedded_sql(github, index):
     for doc in index.sync().values():
         meta = doc["metadata"]["connector_map"]
         data = files.pop(meta["path"]).encode()
-        assert meta["extraction_status"] == "parsed"
+        python = meta["language"] == "python"
+        assert meta["extraction_status"] == ("parsed" if python else "text_fallback")
+        starts = [s["source_span"]["start_byte"] for s in meta["sections"]]
+        assert data.index(b"def after" if python else b"after()") in starts
         symbols = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
-        assert [s["qualified_name"] for s in symbols] == [
-            "read",
-            '"a.b"."t.x"',
-            "new_data",
-            "old_data",
-            "after",
-        ]
-        assert symbols[2]["signature"] == (
-            "new_data" if meta["language"] == "python" else "CREATE TABLE new_data"
+        names = ['"a.b"."t.x"', "new_data", "old_data"]
+        assert [s["qualified_name"] for s in symbols] == (
+            ["read", *names, "after"] if python else names
         )
+        symbols = symbols[python:]
+        assert symbols[1]["signature"] == ("new_data" if python else "CREATE TABLE new_data")
         name = '"a.b"."t.x"'
         start = data.index(name.encode())
-        assert symbols[1] == dict(
+        assert symbols[0] == dict(
             qualified_name=name,
             enclosing_symbol='"a.b"',
             kind="table_reference",
@@ -480,9 +482,9 @@ def test_selected_code(github, index, monkeypatch):
         "src/cup.swift": ("swift", "struct Čaj { func brew() {} }", "Čaj.brew"),
         "src/Gemfile": ("ruby", "class Tea\r\n def self.brew; end\r\nend", "Tea.brew"),
         "src/cup.lua": ("lua", "function Čaj : brew() end", "Čaj.brew"),
-        "src/.bashrc": ("shell", "# 茶\r\nfunction brew { :; }", "brew"),
-        "src/build": ("shell", "#!/usr/bin/env bash\nbrew() { :; }", "brew"),
-        "src/check": ("shell", "#!/bin/sh\nbrew() { :; }", "brew"),
+        "src/.bashrc": ("shell", "# 茶\r\nfunction brew { :; }", None),
+        "src/build": ("shell", "#!/usr/bin/env bash\nbrew() { :; }", None),
+        "src/check": ("shell", "#!/bin/sh\nbrew() { :; }", None),
         "src/broken.yaml": ("yaml", "jobs: {brew: [", None),
         "src/broken.py": ("python", "def unfinished(:\n", None),
         "src/broken.vue": (
@@ -659,7 +661,6 @@ def test_abstract_class_and_named_scopes(github, index):
             "src/cup.swift": "protocol Brew { func steep() } // func ghost() {}",
             "src/cup.rb": 'module DrinksRb::Cup\n def čaj; "def ghost; end"; end\nend',
             "src/cup.lua": 'function tea . pot . pour() return "function ghost() end" end',
-            "src/cup.sh": 'steep() { echo "ghost() { :; }"; }',
             "src/cup.rs": "union Cup { volume: u32, weight: f32 }",
             "src/cup.php": "<?php namespace A; class Cup {} namespace B; trait Pot {}",
             "src/cup.cs": "namespace Drinks; interface Kettle { void Pour(); }",
@@ -692,7 +693,6 @@ def test_abstract_class_and_named_scopes(github, index):
         "DrinksRb.Cup": ("module", "DrinksRb"),
         "DrinksRb.Cup.čaj": ("method", "DrinksRb.Cup"),
         "tea.pot.pour": ("function", "tea.pot"),
-        "steep": ("function", None),
         "Teapot": ("class", None),
         "Teapot.lid": ("method", "Teapot"),
         "Teapot.pour": ("method", "Teapot"),

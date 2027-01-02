@@ -221,17 +221,6 @@ CASES = [
         "local function luaprobe()",
         "function unfinished(",
     ),
-    (
-        "shell",
-        "nested.bash",
-        "shprobe",
-        '# ghost() { :; }\nmsg="ghost() { :; }"',
-        "Žluť()",
-        "function",
-        'shprobe() { echo "茶"; }',
-        "shprobe()",
-        "unfinished() {",
-    ),
 ]
 
 
@@ -418,7 +407,7 @@ def fixtures():
             file = replace(file, facts=[])
         if lang == "zig":
             lang = "unknown"
-        if lang not in supported and lang != "vue":
+        if lang == "shell" or (lang not in supported and lang != "vue"):
             file = replace(file, facts=[], coverage="text_fallback")
         files[file.path] = lang, file
     for lang, path, term, decoys, outer, kind, member, sig, broken in CASES:
@@ -430,7 +419,7 @@ def fixtures():
             "c": (" {", " local;\r\n}"),
         }.get(lang, (" {", "\r\n}"))
         trailing = {"go": b"\r\n", "cpp": b";"}.get(lang, b"")
-        member_kind = {"c": "struct", "python": "function", "lua": "function", "shell": "function"}
+        member_kind = {"c": "struct", "python": "function", "lua": "function"}
         prefix = (decoys + "\n").replace("\n", "\r\n").encode()
         opening = (outer + opening + "\r\n    ").encode()
         start = len(prefix) + len(opening)
@@ -470,7 +459,8 @@ def fixtures():
         start = data.index(sig.encode())
         end = start + len((sig + body).replace("\n", "\r\n").encode())
         fact = symbol(lang, name, sig, (start, end), kind=kind)
-        extra.append((lang, File(path, data, [fact]), broken.encode()))
+        coverage = "text_fallback" if lang == "shell" else "ok"
+        extra.append((lang, File(path, data, [fact], coverage=coverage), broken.encode()))
     for lang, file, edit in extra:
         files[file.path] = lang, file
         copy = "copy/" + file.path

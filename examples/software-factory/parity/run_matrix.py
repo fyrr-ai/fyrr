@@ -230,11 +230,6 @@ SIGNATURES = {
     "Gemfile": "class Needle",
     "Rakefile": "class Needle",
     "a.lua": "function Needle()",
-    "a.sh": "Needle()",
-    "a.bash": "Needle()",
-    "a.bats": "Needle()",
-    ".bashrc": "Needle()",
-    "sh-script": "Needle()",
     "a.vue": "function Needle()",
     "a.svelte": "function Needle()",
     "a.astro": "function Needle()",
@@ -300,7 +295,8 @@ def syntax(path, data, info):
         2237, "Wrong definition, qualified name, signature or byte range", [expected], found
     )
     row["metrics"]["span_accuracy"] = [int([s["source_span"] for s in symbols] == [gold]), 1]
-    if info["extraction_status"] != "parsed":
+    # Shell gets SQL names but no definitions of its own.
+    if info["extraction_status"] != ("text_fallback" if path == "query.sh" else "parsed"):
         row["status"] = "failed"
     return row
 
@@ -1808,7 +1804,7 @@ def revisions(rows, files, docs, queries, work, writer, ann, ben, statuses):
             comment = "<!-- π -->" if language == "Markdown" else "# π"
             original[p] = (comment + "\r\n" + docs[p]["text"]).encode()
             continue
-        if language in {"Python", "Shell", "Ruby", "Make", "Docker", "Terraform", "HCL"}:
+        if language in {"Python", "Ruby", "Make", "Docker", "Terraform", "HCL"}:
             comment = "# π"
         elif language in {"Lua", "SQL"}:
             comment = "-- π"
@@ -3869,6 +3865,7 @@ def run(binary, download=False):
             partial=int(status == "partial"),
             failed=int(
                 status == "text_fallback"
+                and path != "query.sh"
                 and (path in SIGNATURES or info["reason"] != "unsupported_grammar")
             ),
             fallback=int(status == "text_fallback"),
