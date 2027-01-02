@@ -1,6 +1,8 @@
 {
   "realm": "team",
   "enabled": true,
+  "ssoSessionIdleTimeout": 36000,
+  "ssoSessionMaxLifespan": 36000,
   "attributes": {"CreateDefaultClientScopes": "true"},
   "identityProviders": [{
     "alias": "company",
