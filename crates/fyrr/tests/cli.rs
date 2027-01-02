@@ -1635,6 +1635,13 @@ PATH=${PATH#*:} exec git "$@"
             ],
         ),
         (
+            "a.js",
+            "undefined",
+            "function undefined() {}\nsip();\n",
+            ("sip", "pour"),
+            &[("sip()", "var [undefined] = y", "cannot_check")],
+        ),
+        (
             "a.ts",
             "Pot.pour",
             script,

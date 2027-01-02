@@ -154,7 +154,7 @@ fn uncitable<'s>(source: &'s str, node: Node<'_>, parent: &str) -> Vec<&'s str> 
             while let Some(part) = parts.pop() {
                 if matches!(
                     part.kind(),
-                    "identifier" | "shorthand_property_identifier_pattern"
+                    "identifier" | "shorthand_property_identifier_pattern" | "undefined"
                 ) {
                     names.push(&source[part.byte_range()]);
                 }
