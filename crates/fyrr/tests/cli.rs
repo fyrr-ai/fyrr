@@ -632,9 +632,9 @@ async fn context_definition_uses_one_complete_file() {
     }
     // Shell functions. Text in comments, strings and here-documents declares nothing.
     let source = "#!/usr/bin/env bats\r\n# č() { :; }\nx='čaj() { :; }'\nčaj() {\r\n  cat <<EOF\n\
-        ghost() { :; }\nEOF\n  function vař-vodu ( echo 🍵 )\n} >&2\nfunction log.info # č\n{ :; }\n\
-        twice() { :; }\nif true; then twice() [[ -n $1 ]]; fi\n@test \"pije čaj\" { čaj; }\n";
-    let blob = "c391eadfc732ec466a8aac98d2236cae8c1876e8";
+        ghost() { :; }\nEOF\n  function vař-vodu ( echo 🍵 )\n} >&2 2>>č\nfunction log.info # č\n{ :; }\n\
+        twice() { :; }\nif true; then twice() [[ -n $1 ]]; fi\n@test \"pije čaj\" { [ 1 = 1 ]; }\n";
+    let blob = "b6cccb48a22ae90d7f7b43f4c0fea942a69c1c5f";
     for path in ["cup.sh", "cup.BASH", "cup.bats", "a.d/.bashrc"] {
         let uri = uri_of(path);
         let reply = file(&uri, path, "shell", blob, &[(1, source.into())]);
@@ -646,7 +646,7 @@ async fn context_definition_uses_one_complete_file() {
             item
         };
         for (name, parent, signature, [start_byte, end_byte, start_line, end_line]) in [
-            ("čaj", None, "čaj()", [53, 134, 4, 9]),
+            ("čaj", None, "čaj()", [53, 140, 4, 9]),
             (
                 "čaj.vař-vodu",
                 Some("čaj"),
@@ -657,7 +657,7 @@ async fn context_definition_uses_one_complete_file() {
                 "log.info",
                 None,
                 "function log.info # č",
-                [135, 164, 10, 11],
+                [141, 170, 10, 11],
             ),
         ] {
             assert_eq!(
@@ -699,8 +699,13 @@ async fn context_definition_uses_one_complete_file() {
             "7ae1f197a271b5550ac46849a5ed9066daf53ae1",
         ),
         (
-            "@test \"č\" {\n  time { :; }\n}",
-            "54aec4f1a83a7c8698f3e15c4ed71ba53b4545f8",
+            "brew() {\n  ! { [ -n x ]; }\n  :\n}",
+            "ffb2b4858881782655c115401e5c22b7dcd7ed70",
+        ),
+        // Here the redirects belong to the function, not to the whole line.
+        (
+            "true && brew() { :; } >a 2>&1",
+            "0fc8f111ecb697e4984bad2172e4a33960803de5",
         ),
     ] {
         let uri = uri_of("cup.sh");

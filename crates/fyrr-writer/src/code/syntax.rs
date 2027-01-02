@@ -1,7 +1,7 @@
 use fyrr_reader::cli::context::MAX_SOURCE;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 use tree_sitter::{Language, Node, ParseOptions, Parser};
@@ -181,8 +181,8 @@ pub(super) fn inspect(
     // The Go types that a declaration names, also in parentheses. The methods of
     // an anonymous interface belong to no name.
     let mut named = HashSet::new();
-    // The Bats tests whose closing brace has not come yet.
-    let mut tests = 0_usize;
+    // Redirected shell statements by the end of what they redirect.
+    let mut redirected = HashMap::new();
     'walk: loop {
         if Instant::now() >= deadline {
             return Err(Reason::ParseTimeout);
@@ -196,19 +196,24 @@ pub(super) fn inspect(
                 let target = node.child_by_field_name("type").and_then(bare);
                 named.extend(target.map(|target| target.id()));
             }
-            // The Bash grammar misreads a group after `time`, `!` or `coproc`. The `}`
-            // of the group then ends the function, and the function's own `}` is left
-            // over as a command. Without an error, only that shows the wrong span.
-            // The `}` of a Bats test is always left over, and its `{` is an argument.
+            // The Bash grammar reads the `{` of a group after `time`, `!` or `coproc`
+            // as a word, also together with a `[` after it. The `}` of the group then
+            // ends the function, without an error. Bats tests open with such a word.
             "command" if language == "shell" => {
                 let text = |node: Node| &source[node.byte_range()];
-                tests += usize::from(
-                    node.child(0).is_some_and(|name| text(name) == "@test")
-                        && node.children(&mut node.walk()).any(|arg| text(arg) == "{"),
-                );
+                let opens = |word| {
+                    let rest = text(word).strip_prefix('{');
+                    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+                };
+                if node.child(0).is_some_and(|name| text(name) != "@test")
+                    && node.children(&mut node.walk()).any(opens)
+                {
+                    return Err(Reason::IncompleteParse);
+                }
             }
-            "command_name" if language == "shell" && &source[node.byte_range()] == "}" => {
-                tests = tests.checked_sub(1).ok_or(Reason::IncompleteParse)?;
+            "redirected_statement" => {
+                let body = node.child_by_field_name("body");
+                redirected.extend(body.map(|body| (body.end_byte(), node)));
             }
             _ => {}
         }
@@ -223,7 +228,12 @@ pub(super) fn inspect(
             }
             let whole = match node.kind() {
                 "type_spec" | "type_alias" => standalone.take().unwrap_or(node),
-                _ => node,
+                // The grammar leaves all redirects but the first outside the function.
+                _ => match redirected.get(&node.end_byte()) {
+                    Some(whole) if whole.start_byte() == node.start_byte() => *whole,
+                    Some(_) => return Err(Reason::IncompleteParse),
+                    None => node,
+                },
             };
             declarations.push((node, whole, kind));
         }
