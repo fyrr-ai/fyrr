@@ -6,7 +6,9 @@ use fyrr_core::config::{is_api_key_secret, is_namespace_name, secure_url};
 use fyrr_core::exit;
 use fyrr_core::http_api::QueryRequest;
 use fyrr_core::limits::{Json, json_len};
-use fyrr_core::mcp::{Lane, McpTime, SearchHit, SearchInput, SearchOutput};
+use fyrr_core::mcp::{
+    FetchOutput, FetchedDocument, Lane, McpTime, SearchHit, SearchInput, SearchOutput,
+};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "writer-support")]
 use std::io::IsTerminal;
@@ -38,7 +40,11 @@ enum Command {
         command(
             after_help = "For a GitHub file_uri, add definition to find an exact simple or qualified name in the indexed file. \
                           A long file also needs \"read_all\":true, which can send up to 64 requests. \
-                          Without a reader, a file_uri from a local Git search works the same way and sends nothing."
+                          So does every shell file, even if its name ends in .sh, and a Python or shell script \
+                          without an extension, because its name does not show the language. \
+                          Without \"read_all\":true, fyrr refuses these as invalid_input and sends nothing. \
+                          Without a reader, a file_uri from a local Git search works the same way and sends nothing, \
+                          but a shell file there gives incomplete."
         )
     )]
     Read,
@@ -70,8 +76,13 @@ fn request(expand: bool) -> Option<QueryRequest> {
 }
 
 /// Only the full client can prepare a syntax lookup for a single file.
-pub type Lookup = Box<dyn FnOnce(&fyrr_core::mcp::FetchOutput) -> serde_json::Value>;
-type Definition = fn(&str, String, u8) -> Option<Lookup>;
+pub trait Lookup {
+    /// Whether the delivered start of the file still allows an answer. If not,
+    /// no further page is worth a request.
+    fn possible(&self, start: &FetchedDocument) -> bool;
+    fn answer(&self, file: &FetchOutput) -> serde_json::Value;
+}
+type Definition = fn(&str, String, u8) -> Option<Box<dyn Lookup>>;
 
 pub fn run(args: &ContextArgs) -> ExitCode {
     dispatch(args, None)

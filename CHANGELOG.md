@@ -38,7 +38,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [payment ticket example](docs/software-factory.md#what-the-examples-verify) uses a checkout, a Python runner and synthetic workers to replay recovery and review (needs v0.3.0).
 - [`fyrr context read`](docs/cli.md#read-the-evidence) opens a cited record or pages through a source URI with fresh permission checks (needs v0.3.0).
 - [`file_uri`](docs/cli.md#read-one-file-in-parts) lets `fyrr context read` return several sections of one file per page, each with its record ID and revision (needs v0.3.0).
-- [`read_all`](docs/cli.md#find-a-declaration-in-one-indexed-github-file) lets `fyrr context read` find a declaration in a GitHub file longer than one reader page (needs v0.3.0).
+- [`read_all`](docs/cli.md#find-a-declaration-in-one-indexed-github-file) lets `fyrr context read` find a declaration in a GitHub file longer than one reader page, in a shell file, or in a Python or shell script without an extension (needs v0.3.0).
 - [`fyrr context`](docs/cli.md#fyrr-context) gives a worker up to 8 KiB of cited evidence from a shared reader (needs v0.3.0).
 - [`fyrr search`](docs/cli.md#fyrr-search), in short `fyrr s`, searches from the command line. With a configured reader and no query it [searches as you type](docs/cli.md#search-as-you-type) and shows the time of each search (needs v0.3.0).
 - [HTTP upserts with sections](docs/http-write.md#sections-needs-v030) let you search individual passages, restrict their readers and fetch them as one document (needs v0.3.0).

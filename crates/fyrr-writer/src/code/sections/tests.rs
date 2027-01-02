@@ -130,6 +130,7 @@ fn fallback_and_limits_do_not_publish_spurious_definitions() {
     for (path, language) in [
         ("extra.zig", "unknown"),
         ("no-extension", "unknown"),
+        ("a.sh", "unknown"),
         ("a.css", "css"),
         ("a.JSON", "json"),
         ("a.toml", "toml"),

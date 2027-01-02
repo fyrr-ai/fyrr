@@ -332,10 +332,11 @@ jq -nc --arg uri "$FILE_URI" '{file_uri:$uri,definition:"Cup.brew"}' | fyrr cont
 This makes the same single strong file request. The name stays on the client.
 The client checks the complete delivered text against the indexed Git blob
 and parses Rust, Python, TypeScript, TSX, JavaScript (`.js`, `.mjs`, `.cjs`),
-JSX or Go. It needs the GitHub connector's code locations, but not its `code`
-extra. When their list stops at its size limit, the client still checks every
-delivered record. Without `read_all` it never follows a cursor, and the one
-response must hold the whole file, at most 32 records and 64 KiB of text.
+JSX, Go or [shell](#shell-files-and-scripts-without-an-extension). It needs the
+GitHub connector's code locations, but not its `code` extra. When their list
+stops at its size limit, the client still checks every delivered record. Without
+`read_all` it never follows a cursor, and the one response must hold the whole
+file, at most 32 records and 64 KiB of text.
 
 If a longer file returns `incomplete`, add `"read_all":true` to read the rest of
 that file.
@@ -348,12 +349,12 @@ This sends one more strong request for each further reader page, 64 requests at
 most, and each counts toward your request limit. Every page checks your access
 again. The client answers only after all pages of one publication add up to the
 indexed Git blob. It parses at most 256 KiB and asks for no further page once a
-file is known to be longer. Usually the first page's code locations show that.
-If their list is cut short, the last page can pass the limit by less than one
-page (64 KiB of text) and the result is `incomplete`. `read_all` works only with
-`file_uri` and `definition`. If access ends or the index changes
-between pages, you get `unavailable`, `stale_cursor` or an error, and no part
-of the file.
+file is known to be longer or indexed as another language. Usually the first
+page's code locations show that. If their list is cut short, the last page can
+pass the limit by less than one page (64 KiB of text) and the result is
+`incomplete`. `read_all` works only with `file_uri` and `definition`. If access
+ends or the index changes between pages, you get `unavailable`, `stale_cursor`
+or an error, and no part of the file.
 
 An `ok` item gives `evidence` of `syntax` at the indexed commit (`revision`),
 `language`, `kind`, `qualified_name`, `enclosing_symbol`, `signature` and
@@ -373,6 +374,31 @@ file or parse cannot be verified. One Go method whose receiver is not a single
 plain, pointer or generic type name, with or without parentheses, is enough, for
 example `func (x A, y B) M()` or `func (x **A) M()`. So is one Go statement
 outside a function. Existing access and stale response handling still apply.
+
+##### Shell files and scripts without an extension
+
+These files need `"read_all":true` even if they are short. Without it, they are
+refused as `invalid_input` and no request is sent.
+
+- **Shell files**: `.sh`, `.bash`, `.bats` and files named `.bashrc`, although
+  their names show the language.
+- **Python and shell scripts without an extension**, such as `scripts/run`. The
+  name does not show the language, so the client has to read the file to find
+  out. Both the connector's language and the first line must name Python, or
+  `sh`, `bash` or `zsh`. The first line follows the rule of the
+  [local index](#search-an-initialized-git-worktree). A language set only in
+  `language_overrides` is not enough.
+
+Any other file without an extension, such as a `LICENSE`, costs one request and
+returns `incomplete`, even if it is long. `Makefile`, `Dockerfile`, `Gemfile`,
+`Rakefile` and unsupported extensions are refused without a request even with
+`read_all`.
+
+Shell is parsed as Bash and never run. Only functions are declarations. A
+function written inside another one gets a qualified name such as `outer.inner`,
+although the shell calls it `inner`. Functions that a script creates with `eval`
+or sources from another file are not found, and a Bats `@test` block is not a
+function.
 
 ## `fyrr remember`
 
@@ -632,7 +658,8 @@ even an incomplete one, a `fyrr-git` URI is `invalid_input` or
 and unchanged since. For a file you edited or deleted, another commit or
 another worktree, the result is `unavailable`. A file without a supported
 grammar, over the parser's size limit or with a syntax error gives
-`incomplete`. `read_all` changes nothing here.
+`incomplete`. So does a shell file, because the local lookup does not parse
+shell. `read_all` changes nothing here.
 
 The lookup repeats the checks of a search, but never builds or updates the
 index. Until a search or `fyrr init` has indexed the current commit, or has

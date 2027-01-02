@@ -630,6 +630,209 @@ async fn context_definition_uses_one_complete_file() {
         );
         assert_eq!(find("cup"), json!({"status":"not_found_in_file"}));
     }
+    // Shell functions. Text in comments, strings and here-documents declares nothing.
+    let source = "#!/usr/bin/env bats\r\n# č() { :; }\nx='čaj() { :; }'\nčaj() {\r\n  cat <<EOF\n\
+        ghost() { :; }\nEOF\n  function vař-vodu ( echo 🍵 )\n} >&2\nfunction log.info # č\n{ :; }\n\
+        twice() { :; }\nif true; then twice() [[ -n $1 ]]; fi\n@test \"pije čaj\" { čaj; }\n";
+    let blob = "c391eadfc732ec466a8aac98d2236cae8c1876e8";
+    for path in ["cup.sh", "cup.BASH", "cup.bats", "a.d/.bashrc"] {
+        let uri = uri_of(path);
+        let reply = file(&uri, path, "shell", blob, &[(1, source.into())]);
+        let (ordinary, _) = read(json!({"file_uri":uri}), &reply);
+        let find = |name| {
+            let input = json!({"file_uri":uri,"definition":name,"read_all":true});
+            let (sent, item) = read(input, &reply);
+            assert_eq!(sent, ordinary);
+            item
+        };
+        for (name, parent, signature, [start_byte, end_byte, start_line, end_line]) in [
+            ("čaj", None, "čaj()", [53, 134, 4, 9]),
+            (
+                "čaj.vař-vodu",
+                Some("čaj"),
+                "function vař-vodu",
+                [96, 128, 8, 8],
+            ),
+            (
+                "log.info",
+                None,
+                "function log.info # č",
+                [135, 164, 10, 11],
+            ),
+        ] {
+            assert_eq!(
+                find(name),
+                json!({"status":"ok","revision":commit,"language":"shell","evidence":"syntax",
+                "kind":"function","qualified_name":name,"enclosing_symbol":parent,"signature":signature,
+                "source_span":{"start_byte":start_byte,"end_byte":end_byte,
+                    "start_line":start_line,"end_line":end_line}}),
+                "{path}"
+            );
+        }
+        assert_eq!(find("vař-vodu")["qualified_name"], "čaj.vař-vodu");
+        let twice = find("twice");
+        assert_eq!(twice["status"], "ambiguous");
+        assert_eq!(twice["candidates"].as_array().unwrap().len(), 2);
+        for name in ["č", "ghost", "x", "info", "pije čaj"] {
+            assert_eq!(find(name), json!({"status":"not_found_in_file"}), "{name}");
+        }
+        // The connector can index the file as another language. Then no second page is paid for.
+        let mut other = reply.clone();
+        other["documents"][0]["connector_map"]["language"] = json!("python");
+        other["next_cursor"] = json!("more");
+        let input = json!({"file_uri":uri,"definition":"twice","read_all":true});
+        assert_eq!(
+            read(input, &other).1,
+            json!({"status":"incomplete"}),
+            "{path}"
+        );
+    }
+    for (last, blob) in [
+        ("brew() {", "b7e23aa84ba88f64692a6769b1f4db0060774fbf"),
+        (
+            "function 'a b' { :; }",
+            "c183d7b0a9fc302b7535516bf424a30964028001",
+        ),
+    ] {
+        let uri = uri_of("cup.sh");
+        let parts = [(1, format!("čaj() {{ :; }}\n{last}\n"))];
+        let broken = file(&uri, "cup.sh", "shell", blob, &parts);
+        let input = json!({"file_uri":uri,"definition":"čaj","read_all":true});
+        let (_, item) = read(input, &broken);
+        assert_eq!(item, json!({"status":"incomplete"}), "{last}");
+    }
+    // A name without an extension does not tell the language, so only read_all pays
+    // to find out. The verified map and the first line must name the same language.
+    let python = "# 🍵\nclass Čaj:\n    def brew(self): pass\n";
+    let shell = "# 🍵\nbrew() { :; }\n";
+    for (first, blob) in [
+        (
+            "#!/usr/bin/python3.13\r",
+            "65fa4c1f3663d4027f5f6cbaaeb641617c1e2ad3",
+        ),
+        (
+            "#!/usr/bin/env -S -u FOO python3 -u",
+            "8726b6ade2b93f9668ce8a42f506a082f2bf6ef1",
+        ),
+        ("#!/bin/sh", "14a44c0460c0ed08067505caf64f252eb1dcfdd6"),
+        (
+            "#!/usr/bin/env bash",
+            "0f39ce6962f9b6896ac51f71113f06a35d587cd0",
+        ),
+        (
+            "#!/usr/bin/env -S zsh -f\r",
+            "fb5dc3344c264d66598a829d7c196ede295c40c5",
+        ),
+    ] {
+        let (language, body, name, line, other) = if first.contains("python") {
+            ("python", python, "Čaj.brew", 4, "shell")
+        } else {
+            ("shell", shell, "brew", 3, "python")
+        };
+        // A dot in a directory is no extension, and neither is a leading one.
+        for (encoded, path) in [
+            ("scripts/run", "scripts/run"),
+            (".tools/a.d/.%C4%8Daj", ".tools/a.d/.čaj"),
+        ] {
+            let uri = uri_of(encoded);
+            let parts = [(1, format!("{first}\n{body}"))];
+            let mut reply = file(&uri, path, language, blob, &parts);
+            let lookup = json!({"file_uri":uri,"definition":"brew","read_all":true});
+            let (sent, item) = read(lookup.clone(), &reply);
+            let (ordinary, _) = read(json!({"file_uri":uri}), &reply);
+            assert_eq!(sent, ordinary);
+            assert_eq!(
+                [&item["status"], &item["language"], &item["qualified_name"]],
+                ["ok", language, name],
+                "{path} {first}"
+            );
+            assert_eq!(item["source_span"]["start_line"], line);
+            for (field, value) in [
+                ("language", Value::Null),
+                ("blob_sha", json!("0".repeat(40))),
+                ("path", json!("scripts/other")),
+            ] {
+                let mut reply = reply.clone();
+                reply["documents"][0]["connector_map"][field] = value;
+                let (_, item) = read(lookup.clone(), &reply);
+                assert_eq!(item, json!({"status":"incomplete"}), "{field}");
+            }
+            // Another language in the map saves the request for a second page.
+            reply["next_cursor"] = json!("more");
+            for language in [other, "unknown"] {
+                reply["documents"][0]["connector_map"]["language"] = json!(language);
+                let (_, item) = read(lookup.clone(), &reply);
+                assert_eq!(item, json!({"status":"incomplete"}), "{language}");
+            }
+        }
+    }
+    // So does a first line that does not start the language of the map.
+    for (language, first) in [
+        ("python", "#!/bin/sh # not python"),
+        ("python", "#!/usr/bin/env pythön"),
+        ("python", "\u{feff}#!/usr/bin/env python3"),
+        ("python", " #!/usr/bin/env python3"),
+        ("python", "# python3"),
+        ("shell", "#!/opt/sh/bin/fish"),
+        ("shell", "#!/bin/dash"),
+        ("shell", "#!/usr/bin/env -S -u bash cat"),
+        ("shell", "#!/usr/bin/python3 # sh"),
+        ("shell", "# bash"),
+    ] {
+        let uri = uri_of("run");
+        let parts = [(1, format!("{first}\n"))];
+        let mut reply = file(&uri, "run", language, "", &parts);
+        reply["next_cursor"] = json!("more");
+        let lookup = json!({"file_uri":uri,"definition":"brew","read_all":true});
+        assert_eq!(
+            read(lookup, &reply).1,
+            json!({"status":"incomplete"}),
+            "{first}"
+        );
+    }
+    // An extension still decides alone, also as the whole name.
+    for path in ["run.py", ".py"] {
+        let uri = uri_of(path);
+        let blob = "efebc0c9577e17d5e2a40b5cfab9f06877bdb10d";
+        let reply = file(&uri, path, "python", blob, &[(1, python.into())]);
+        let (_, item) = read(json!({"file_uri":uri,"definition":"brew"}), &reply);
+        assert_eq!(item["status"], "ok", "{path}");
+    }
+    // By default none of these names costs a request, whatever the file holds.
+    for path in [
+        "scripts/run",
+        ".tools/a.d/.%C4%8Daj",
+        "LICENSE",
+        ".sh",
+        "cup.sh",
+        "cup.BASH",
+        "cup.bats",
+        "a.d/.bashrc",
+    ] {
+        let out = ask(json!({"file_uri":uri_of(path),"definition":"brew"}));
+        assert_eq!(out.status.code(), Some(2), "{path}");
+        assert!(text(&out).1.contains("invalid_input"), "{path}");
+    }
+    // These names rule out a lookup, so read_all sends nothing either.
+    for path in [
+        "run.cgi",
+        "run.",
+        "python3.12",
+        ".run.cgi",
+        "Makefile",
+        "a.sh/Dockerfile",
+        "Gemfile",
+        "Rakefile",
+        "cup.bashrc",
+        "cup.zsh",
+        "cup.sh.txt",
+    ] {
+        for read_all in [false, true] {
+            let input = json!({"file_uri":uri_of(path),"definition":"brew","read_all":read_all});
+            assert_eq!(ask(input).status.code(), Some(2), "{path}");
+        }
+    }
+    assert!(requests.try_recv().is_err());
     let source = "// č\r\npackage tea\r\ntype Čaj[T any] struct{}\r\ntype (\r\n\tPot interface{ Brew(č T) error }\r\n\
         \tMug = Čaj[int]\r\n)\r\nfunc (c (*(Čaj[T]))) Brew() { type Leaf int }\r\nfunc (m Mug) pour() {}\r\nfunc Brew() {}\r\n\
         type // č\r\n/* č */ Box struct{ lid interface{ Shut() }; rim (interface{ Fill() }) }\r\nfunc (*Box) Shut() {}\r\n\

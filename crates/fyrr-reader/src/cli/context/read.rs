@@ -114,7 +114,7 @@ fn start(
     namespace: &str,
     url: &url::Url,
     key: &str,
-) -> Result<(Page, Option<super::Lookup>), Error> {
+) -> Result<(Page, Option<Box<dyn super::Lookup>>), Error> {
     let mut lookup = None;
     let now = fyrr_core::clock::now().timestamp();
     let mut page = Page {
@@ -225,6 +225,7 @@ fn known_bytes(doc: &FetchedDocument, omitted: u64) -> u64 {
 async fn finish(
     mut file: FetchOutput,
     requests: u8,
+    lookup: &dyn super::Lookup,
     mut request: FetchRequest,
     url: &url::Url,
     key: &str,
@@ -234,7 +235,8 @@ async fn finish(
             break;
         };
         let meta = &file.metadata;
-        if meta.schema_version != MCP_CONTRACT_VERSION
+        if !lookup.possible(doc)
+            || meta.schema_version != MCP_CONTRACT_VERSION
             || meta.stale_version
             || !meta.degraded.is_empty()
             || file.document_changed
@@ -350,11 +352,11 @@ pub(super) async fn run(
     };
     if let Some(lookup) = lookup {
         let first = outputs.swap_remove(0);
-        let file = match finish(first, page.remaining, request, &url, key).await {
+        let file = match finish(first, page.remaining, &*lookup, request, &url, key).await {
             Err(Error::Stale) => return Ok(stale()),
             other => other?,
         };
-        let reply = lookup(&file);
+        let reply = lookup.answer(&file);
         // Never clip an ambiguous candidate set or a signature. Reserve the newline.
         return Ok(bounded(reply));
     }

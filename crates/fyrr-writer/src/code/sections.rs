@@ -103,28 +103,31 @@ fn env_program(args: &str) -> Option<&str> {
     Some(word)
 }
 
-/// Whether the first line starts Python, directly or through `env`. Python in a
-/// directory name, an argument of another program or a comment does not count.
-fn python_script(data: &[u8]) -> bool {
-    let line = data.split(|&b| b == b'\n').next().unwrap_or_default();
-    let Some(line) = str::from_utf8(line)
-        .ok()
-        .and_then(|line| line.strip_prefix("#!"))
-    else {
-        return false;
-    };
-    let line = line.trim_ascii();
+/// Whether only the first line can tell the language of a file with this name.
+pub(super) fn may_be_script(path: &Path) -> bool {
+    path.extension().is_none() && !RESERVED.iter().any(|name| path.ends_with(name))
+}
+
+/// The language that the first line starts, directly or through `env`. These are
+/// the GitHub connector's programs, but one in a directory name, an argument of
+/// another program or a comment does not count.
+pub(super) fn script(data: &[u8]) -> Option<&'static str> {
+    let line = data.split(|&b| b == b'\n').next()?;
+    let line = str::from_utf8(line).ok()?.strip_prefix("#!")?.trim_ascii();
     let (mut program, args) = line
         .split_once(|c: char| c.is_ascii_whitespace())
         .unwrap_or((line, ""));
     if program.rsplit('/').next() == Some("env") {
-        program = env_program(args).unwrap_or_default();
+        program = env_program(args)?;
     }
-    program
-        .rsplit('/')
-        .next()
-        .and_then(|name| name.strip_prefix("python"))
-        .is_some_and(|version| version.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+    match program.rsplit('/').next()? {
+        "sh" | "bash" | "zsh" => Some("shell"),
+        name => name
+            .strip_prefix("python")?
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.')
+            .then_some("python"),
+    }
 }
 
 /// Whether only whitespace without an empty line separates two offsets.
@@ -135,11 +138,11 @@ fn adjacent(source: &str, from: usize, to: usize) -> bool {
 /// The extension that decides the language, in lower case.
 fn extension(path: &str, data: &[u8]) -> String {
     let file = Path::new(path);
-    match file.extension() {
-        None if !RESERVED.iter().any(|name| file.ends_with(name)) && python_script(data) => "py",
-        extension => extension.and_then(|ext| ext.to_str()).unwrap_or_default(),
+    if may_be_script(file) && script(data) == Some("python") {
+        return "py".into();
     }
-    .to_ascii_lowercase()
+    let extension = file.extension().and_then(|ext| ext.to_str());
+    extension.unwrap_or_default().to_ascii_lowercase()
 }
 
 /// Whether no grammar can parse this file, so the index holds only its text.

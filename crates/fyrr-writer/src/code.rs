@@ -16,6 +16,7 @@ use fyrr_reader::cli::context::{Lookup, MAX_SOURCE};
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::path::Path;
 use tree_sitter::Language;
 
 /// The `status` of a lookup item. Never a writer error code.
@@ -45,13 +46,27 @@ fn language(extension: &str) -> Option<(&'static str, Language)> {
     Some((language, grammar.into()))
 }
 
+/// Only a lookup through the reader parses shell. In [`language`] it would also
+/// change the sections of the local index.
+fn shell() -> (&'static str, Language) {
+    ("shell", tree_sitter_bash::LANGUAGE.into())
+}
+
+/// Whether the GitHub connector calls a file with this name shell.
+fn is_shell(path: &Path) -> bool {
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    let extension = extension.unwrap_or_default().to_ascii_lowercase();
+    matches!(extension.as_str(), "sh" | "bash" | "bats") || path.ends_with(".bashrc")
+}
+
 struct File {
+    name: String,
     uri: String,
     project: String,
     commit: String,
     path: String,
-    language: &'static str,
-    grammar: Language,
+    /// None if the name does not show the language. The first line must then do so.
+    grammar: Option<(&'static str, Language)>,
     pages: u64,
 }
 
@@ -102,8 +117,9 @@ pub(crate) fn lookup(file: Option<(String, String)>, revision: &str, name: &str)
 }
 
 /// Prepare an exact lookup before the usual strong URI request. The name stays local.
-/// The file can be joined from at most `pages` responses.
-pub fn definition(uri: &str, name: String, pages: u8) -> Option<Lookup> {
+/// The file can be joined from at most `pages` responses. Only a caller that asked
+/// for more than one pays for a shell file or a name that does not show the language.
+pub fn definition(uri: &str, name: String, pages: u8) -> Option<Box<dyn Lookup>> {
     if !is_name(&name) {
         return None;
     }
@@ -127,26 +143,55 @@ pub fn definition(uri: &str, name: String, pages: u8) -> Option<Lookup> {
         return None;
     }
     let path = decode_path(parts.next()?)?;
-    let (language, grammar) = language(&path.rsplit_once('.')?.1.to_ascii_lowercase())?;
-    let file = File {
+    let mut grammar = path
+        .rsplit_once('.')
+        .and_then(|(_, extension)| language(&extension.to_ascii_lowercase()));
+    if grammar.is_none() {
+        let file = Path::new(&path);
+        grammar = is_shell(file).then(shell);
+        if pages == 1 || (grammar.is_none() && !sections::may_be_script(file)) {
+            return None;
+        }
+    }
+    Some(Box::new(File {
+        name,
         uri: uri.into(),
         project: format!("{owner}/{repo}"),
         commit: commit.into(),
         path,
-        language,
         grammar,
         pages: pages.into(),
-    };
-    Some(Box::new(move |output| {
-        let item = file
-            .find(output, &name)
-            .unwrap_or_else(|status| json!({"status":status}));
-        json!({"items":[item]})
     }))
 }
 
+impl Lookup for File {
+    fn possible(&self, start: &FetchedDocument) -> bool {
+        self.grammar(start).is_some()
+    }
+
+    fn answer(&self, file: &FetchOutput) -> Value {
+        let item = self
+            .find(file)
+            .unwrap_or_else(|status| json!({"status":status}));
+        json!({"items":[item]})
+    }
+}
+
 impl File {
-    fn find(&self, output: &FetchOutput, name: &str) -> Result<Value, Status> {
+    /// The language that the connector and the name or the first line agree on.
+    fn grammar(&self, doc: &FetchedDocument) -> Option<(&'static str, Language)> {
+        let found = self.grammar.clone().or_else(|| {
+            let bytes = doc.records.iter().flat_map(|row| row.text.bytes());
+            let line: Vec<_> = bytes.take_while(|&b| b != b'\n').collect();
+            match sections::script(&line)? {
+                "python" => language("py"),
+                _ => Some(shell()),
+            }
+        })?;
+        (doc.connector_map.as_ref()?.get("language")? == found.0).then_some(found)
+    }
+
+    fn find(&self, output: &FetchOutput) -> Result<Value, Status> {
         let meta = &output.metadata;
         if meta.stale_version || output.document_changed {
             return Err(Status::StaleCursor);
@@ -165,8 +210,9 @@ impl File {
             [doc] => doc,
             _ => return Err(Status::Ambiguous),
         };
+        let (language, grammar) = self.grammar(doc).ok_or(Status::Incomplete)?;
         let text = self.text(doc).ok_or(Status::Incomplete)?;
-        Self::select(&text, name, &self.commit, self.language, &self.grammar)
+        Self::select(&text, &self.name, &self.commit, language, &grammar)
     }
 
     /// The only declaration in `text` with exactly this name, or all candidates.
@@ -242,7 +288,6 @@ impl File {
             || map.get("path")? != &self.path
             || map.get("commit_sha")? != &self.commit
             || map.get("revision")? != &self.commit
-            || map.get("language")? != self.language
             || blob.len() != self.commit.len()
             || spans.is_empty()
             || spans.len() > doc.records.len()
