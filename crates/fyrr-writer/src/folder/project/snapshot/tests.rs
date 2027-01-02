@@ -38,7 +38,7 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
             p,
             &Origin {
                 branch: p.branch.clone(),
-                published: None,
+                upgrade: false,
                 slow: BTreeSet::new(),
                 sections: BTreeMap::new(),
             },
@@ -86,7 +86,7 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
         branch: project.branch.clone(),
         origin: Origin {
             branch: project.branch.clone(),
-            published: None,
+            upgrade: false,
             slow: BTreeSet::new(),
             sections: BTreeMap::new(),
         },
@@ -203,9 +203,9 @@ async fn published_syntax_stays_when_parsing_takes_too_long() {
         branch: None,
         revision: Some(revision.clone()),
     };
-    let origin = |published: Option<String>, slow: &[&str]| Origin {
+    let origin = |upgrade: bool, slow: &[&str]| Origin {
         branch: None,
-        published,
+        upgrade,
         slow: slow.iter().map(|&path| path.to_owned()).collect(),
         sections: BTreeMap::new(),
     };
@@ -220,8 +220,8 @@ async fn published_syntax_stays_when_parsing_takes_too_long() {
 
     // What the older renderer published, before it knew scripts without a suffix.
     let old = crate::folder::project::Renderers(&[1]);
-    let fast = origin(None, &[]);
-    let late = origin(None, &["slow's.py", "sip"]);
+    let fast = origin(false, &[]);
+    let late = origin(false, &["slow's.py", "sip"]);
     let changes = [
         render(&late, "slow's.py", text),
         render(&fast, "sip", text),
@@ -242,22 +242,16 @@ async fn published_syntax_stays_when_parsing_takes_too_long() {
         (&["broken.py"], Err(WriterError::BatchInvalid)),
         (&["unknown.py"], Err(WriterError::BatchInvalid)),
     ] {
-        let mut origin = origin(Some(old.revision(&revision)), slow);
-        let kept = keep_syntax(config, &mut origin, &revision, &mut []).await;
+        let kept = keeps_syntax(config, &origin(true, slow), &revision).await;
         assert_eq!(kept, expected, "{slow:?}");
     }
-    // Without both a published tree and a slow file, nothing is read from storage.
+    // Without both an upgrade and a slow file, nothing is read from storage.
     let missing =
         fyrr_core::config::parse("[namespace]\nname='folder'\n[storage]\nuri='file:///missing'\n")
             .unwrap()
             .config;
-    for (published, slow) in [
-        (Some(old.revision(&revision)), &[][..]),
-        (None, &["čaj.py"]),
-    ] {
-        let mut origin = origin(published, slow);
-        let kept = keep_syntax(&missing, &mut origin, &revision, &mut []).await;
-        assert_eq!(kept, Ok(()));
+    for origin in [origin(true, &[]), origin(false, &["čaj.py"])] {
+        assert_eq!(keeps_syntax(&missing, &origin, &revision).await, Ok(()));
     }
 
     // A file published as text stays text, even if it could be parsed by now.
@@ -271,48 +265,15 @@ async fn published_syntax_stays_when_parsing_takes_too_long() {
     assert_eq!(map["extraction_status"], "text_fallback");
     assert_eq!(map["reason"], "parse_limit");
 
-    // A replay of a published tree must not depend on how fast it parses. The
-    // metadata of a long file omits sections, so that one needs their lengths.
-    let long: String = (0..200).map(|n| format!("def čaj_{n}(): pass\n")).collect();
-    let files = [
-        ("long.py", long.as_str()),
-        ("sip", &python),
-        ("čaj.py", text),
-    ];
-    let tree = |origin: &Origin| files.map(|(path, text)| render(origin, path, text).0);
-    let lengths = |change: &DocumentChange| -> Vec<usize> {
-        change.sections.iter().map(|s| s.text.len()).collect()
-    };
-    let first = tree(&late);
-    assert!(first[0].sections.len() == 200 && first[2].sections.len() == 2);
-    let sync = async |changes: &[DocumentChange]| {
-        let sync = crate::python::sync_git_snapshot(&loaded, RENDERERS, &revision, changes.into());
-        Box::pin(sync).await
-    };
-    let (cursor, _) = sync(&first).await.unwrap();
-    let mut slow = origin(
-        Some(RENDERERS.revision(&revision)),
-        &["long.py", "sip", "čaj.py"],
-    );
-    let mut replay = tree(&slow);
-    assert_eq!(sync(&replay).await, Err(WriterError::ChangedRowsInvalid));
-    let refused = keep_syntax(config, &mut slow.clone(), &revision, &mut replay).await;
-    assert_eq!(refused, Err(WriterError::ChangedRowsInvalid));
-    slow.sections = [("long.py".to_owned(), lengths(&first[0]))].into();
-    keep_syntax(config, &mut slow, &revision, &mut replay)
-        .await
-        .unwrap();
-    assert_eq!(slow.slow, ["sip".to_owned()].into());
-    assert_eq!(sync(&replay).await, Ok((cursor, false)));
-
-    // Nor must a hit. Here `slow` stands for a parser that is now out of time.
+    // Nor must a hit depend on how fast a file parses. Here `slow` stands for a
+    // parser that is now out of time.
     let path = "čaj.py";
-    let published = &first[2];
+    let (published, _) = render(&fast, path, text);
     fs::create_dir_all(&project.root).unwrap();
     fs::write(project.root.join(path), text).unwrap();
-    let known = lengths(published);
+    let known: Vec<_> = published.sections.iter().map(|s| s.text.len()).collect();
     let verify = |slow: &[&str], lengths: Option<&[usize]>, hit: &SearchHit| {
-        let mut origin = origin(None, slow);
+        let mut origin = origin(false, slow);
         origin.sections = lengths
             .map(|lengths| (path.to_owned(), lengths.to_vec()))
             .into_iter()

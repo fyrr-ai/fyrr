@@ -103,13 +103,14 @@ fn content_rows(revision: &str) -> String {
 #[derive(Clone)]
 struct Origin {
     branch: Option<String>,
-    /// The source revision under which this commit is already published.
-    published: Option<String>,
+    /// An older renderer published this commit.
+    upgrade: bool,
     /// Paths that took too long to parse, so their text is published instead.
     /// A later attempt could finish in time and must not differ from that.
     slow: BTreeSet<String>,
-    /// The length in bytes of each published section of a path. A search uses
-    /// these to find a hit again, because parsing could now run out of time.
+    /// The length in bytes of each published section of a path, unless it has
+    /// only one. A search uses these to find a hit again, because parsing
+    /// could now run out of time.
     /// They can come from a receipt, so check what they select.
     sections: BTreeMap<String, Vec<usize>>,
 }
@@ -149,7 +150,7 @@ async fn origin(project: &Project, config: &Config) -> Result<Origin> {
     let head = fyrr_storage::optional_head(config).await?.ok_or(bad)?;
     let new = Origin {
         branch: project.branch.clone(),
-        published: None,
+        upgrade: false,
         slow: BTreeSet::new(),
         sections: BTreeMap::new(),
     };
@@ -160,6 +161,7 @@ async fn origin(project: &Project, config: &Config) -> Result<Origin> {
     let Some((rendered, map)) = stored(&dataset, &known_rows(revision)).await? else {
         return Ok(new);
     };
+    let upgrade = rendered != RENDERERS.revision(revision);
     if map["worktree_id"] != project.worktree_id || map["commit_sha"] != revision {
         return Err(bad);
     }
@@ -172,75 +174,30 @@ async fn origin(project: &Project, config: &Config) -> Result<Origin> {
     };
     Ok(Origin {
         branch,
-        published: Some(rendered),
+        upgrade,
         ..new
     })
 }
 
 /// A slow machine is no reason to replace published syntax. An older renderer's
 /// text has none to lose, so only such a file may become text in an upgrade.
-/// What this renderer published is used again. The cursor's digest then decides
-/// whether the whole tree is the same.
-async fn keep_syntax(
-    config: &Config,
-    origin: &mut Origin,
-    revision: &str,
-    documents: &mut [DocumentChange],
-) -> Result<()> {
-    let Some(published) = origin
-        .published
-        .as_ref()
-        .filter(|_| !origin.slow.is_empty())
-    else {
+async fn keeps_syntax(config: &Config, origin: &Origin, revision: &str) -> Result<()> {
+    if !origin.upgrade || origin.slow.is_empty() {
         return Ok(());
-    };
-    let upgrade = *published != RENDERERS.revision(revision);
+    }
     let head = fyrr_storage::optional_head(config)
         .await?
         .ok_or(WriterError::PublicationUnavailable)?;
     let dataset = fyrr_storage::pinned(config, &head).await?;
-    for path in std::mem::take(&mut origin.slow) {
-        let id = fyrr_storage::sql(&path);
+    for path in &origin.slow {
+        let id = fyrr_storage::sql(path);
         let rows = format!("{} AND root_id = {id}", known_rows(revision));
-        let (_, map) = stored(&dataset, &rows)
-            .await?
-            .ok_or(WriterError::BatchInvalid)?;
-        if map["extraction_status"] == "text_fallback" {
-            origin.slow.insert(path);
-        } else if upgrade {
+        let prior = stored(&dataset, &rows).await?;
+        if prior.is_none_or(|(_, map)| map["extraction_status"] != "text_fallback") {
             return Err(WriterError::BatchInvalid);
-        } else {
-            documents
-                .iter_mut()
-                .find(|document| document.root_id == path)
-                .and_then(|document| restore(document, map, origin.sections.get(&path)))
-                .ok_or(WriterError::ChangedRowsInvalid)?;
         }
     }
     Ok(())
-}
-
-/// Give a file that was rendered as text its published syntax. The metadata
-/// omits some sections of a long file. Then only a receipt has their lengths.
-fn restore(
-    document: &mut DocumentChange,
-    map: serde_json::Value,
-    lengths: Option<&Vec<usize>>,
-) -> Option<()> {
-    let source: String = document.sections.iter().map(|s| s.text.as_str()).collect();
-    let listed = map["sections"].as_array()?.iter().map(|section| {
-        let at = |key| usize::try_from(section["source_span"][key].as_u64()?).ok();
-        at("end_byte")?.checked_sub(at("start_byte")?)
-    });
-    document.sections = listed
-        .collect::<Option<Vec<_>>>()
-        .and_then(|listed| crate::code::cut(&source, &listed))
-        .or_else(|| crate::code::cut(&source, lengths?))?;
-    let serde_json::Value::Object(map) = map else {
-        return None;
-    };
-    document.metadata.as_mut()?.connector_map = Some(map);
-    Some(())
 }
 
 /// The section with this record ID, and the byte where it starts.
@@ -596,9 +553,9 @@ impl Snapshot {
             .ok_or(denied)?;
         let file = str::from_utf8(&data).map_err(|_| denied)?;
         // The hit's record ID confirms the lengths. Without a match, render again.
+        let single = [file.len()];
         let lengths = self.origin.sections.get(path);
-        let known = lengths
-            .and_then(|lengths| crate::code::cut(file, lengths))
+        let known = crate::code::cut(file, lengths.map_or(&single[..], Vec::as_slice))
             .and_then(|sections| find(path, sections, &hit.record_id));
         let (start, section) = if let Some(known) = known {
             known
@@ -724,7 +681,7 @@ async fn publish(
     let (project, loaded) = (&index.project, &index.loaded);
     let (current, config) = (reopen(project)?, loaded.config.clone());
     let render = receipt.is_none();
-    let (mut snapshot, mut documents) =
+    let (mut snapshot, documents) =
         tokio::task::spawn_blocking(move || collect(&current, &config, origin, render))
             .await
             .map_err(|_| WriterError::RuntimeUnavailable)??;
@@ -741,11 +698,11 @@ async fn publish(
     }
     reopen(project)?;
     check_config(project, &loaded.config)?;
+    keeps_syntax(&loaded.config, &snapshot.origin, &snapshot.revision).await?;
     if render {
-        let origin = &mut snapshot.origin;
-        keep_syntax(&loaded.config, origin, &snapshot.revision, &mut documents).await?;
-        origin.sections = documents
+        snapshot.origin.sections = documents
             .iter()
+            .filter(|d| d.sections.len() > 1)
             .map(|d| {
                 let lengths = d.sections.iter().map(|s| s.text.len()).collect();
                 (d.root_id.clone(), lengths)

@@ -673,6 +673,11 @@ text. Otherwise the command stops with `batch_invalid` and keeps the old
 index. Repeat it when the computer is less busy. If that does not help,
 make a new commit.
 
+Another build, or a lost `snapshot.json` in the worktree's private state,
+makes the next command parse every file again. If a file near the time limit
+then gives another result, the command stops with `changed_rows_invalid` and
+keeps the index. Repeat it, or make a new commit.
+
 An explicit `--config`, `FYRR_CONFIG`, an existing `fyrr.toml` in the
 current directory, or any of `FYRR_READER`, `FYRR_NAMESPACE` and
 `FYRR_API_KEY` keeps the configured behavior, even if the configuration

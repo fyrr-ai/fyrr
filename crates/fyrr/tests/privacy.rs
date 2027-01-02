@@ -268,15 +268,10 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
             assert_eq!(fs::read_to_string(&receipt).unwrap(), valid);
         }
         // Stand in for a parser that now runs out of time. The published
-        // sections still confirm the hit and its line, here also in a full scan.
-        let late = with("slow", serde_json::json!(["platby.rs"]));
-        fs::write(&receipt, &late).unwrap();
+        // sections still confirm the hit and its line.
+        fs::write(&receipt, with("slow", serde_json::json!(["platby.rs"]))).unwrap();
         assert_eq!(search(&repo, "platby.rs"), published);
         assert!(terminal("apricot").starts_with("1. platby.rs:3 (folder)"));
-        let inputs = fields["inputs"].as_str().unwrap();
-        fs::write(&receipt, late.replace(inputs, "another build")).unwrap();
-        assert_eq!(search(&repo, "platby.rs"), published);
-        assert_eq!(fs::read_to_string(&receipt).unwrap(), valid);
         // Wrong lengths of its sections only cost a parse.
         let lengths = serde_json::json!({"platby.rs": [1, u64::MAX]});
         fs::write(&receipt, with("sections", lengths)).unwrap();
