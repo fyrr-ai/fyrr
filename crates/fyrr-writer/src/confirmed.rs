@@ -20,6 +20,7 @@ use std::time::Duration;
 
 const LIFETIME: i64 = 24 * 60 * 60;
 const LISTED: usize = 20;
+const STORE: &str = "checks.sqlite";
 /// Changed files beyond this are too slow to read twice around every check.
 const MAX_CHANGED_BYTES: u64 = 256 << 20;
 
@@ -99,7 +100,7 @@ fn failed(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rusqli
 }
 
 fn open(project: &Project) -> rusqlite::Result<Connection> {
-    let path = project.shared.join("checks.sqlite");
+    let path = project.shared.join(STORE);
     memory::create(&path).map_err(failed)?;
     if !memory::is_private(&path) {
         return Err(failed(format!(
@@ -304,6 +305,12 @@ pub fn run(args: &CheckArgs) -> ExitCode {
         Err(e) if e.kind() == ErrorKind::Other => return fail(exit::CONFIG, e),
         Err(_) => return fail(exit::CONFIG, "run `fyrr init` in this Git worktree first"),
     };
+    let store = project.shared.join(STORE);
+    if store.exists()
+        && let Err(e) = crate::project::writable(&store)
+    {
+        return fail(exit::CONFIG, e);
+    }
     match &args.name {
         None => list(&project),
         Some(name) if args.approve => approve(&project, name, &args.command, args.yes),

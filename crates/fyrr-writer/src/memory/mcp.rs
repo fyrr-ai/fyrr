@@ -86,15 +86,19 @@ fn ask(start: &Project, action: &str, id: Value) -> Value {
 /// A first line that is enough on its own, then the newest findings that fit.
 fn brief(newest: &Value) -> String {
     let findings = newest["findings"].as_array().map_or(&[][..], Vec::as_slice);
-    let count = match findings.len() {
-        0 => return format!("{NONE}\n{CODE}"),
-        1 => "1 finding".to_owned(),
-        // The longest page. There can be more.
-        8 => "8+ findings".to_owned(),
-        n => format!("{n} findings"),
+    if findings.is_empty() {
+        return format!("{NONE}\n{CODE}");
+    }
+    let least = if newest["last"] == true {
+        ""
+    } else {
+        "at least "
     };
+    let count = findings.len();
+    let s = if count == 1 { "" } else { "s" };
+    let count = format!("{least}{count} finding{s}");
     let mut brief = format!(
-        "Earlier agents left {count} about this repository. Read them with list_findings and \
+        "Earlier agents left {count} about this repository. Call list_findings and \
          open_finding before you start.\n{CODE} {LEAD}"
     );
     for finding in findings {
@@ -242,7 +246,7 @@ fn brief_bounds_untrusted_text_and_keeps_it_in_place() {
     for c in ["x", "界", "👩", "\"", "<"] {
         let text = brief_of(vec![finding(&c.repeat(5000)); 8]);
         let first = text.lines().next().unwrap();
-        assert!(first.len() <= 250 && first.contains(" 8+ findings "));
+        assert!(first.len() <= 250 && first.contains(" left at least 8 findings "));
         assert!(first.contains(" list_findings and open_finding "));
         let lines = text.lines().skip(2);
         let cut = lines.map(|line| serde_json::from_str::<Value>(line).unwrap());

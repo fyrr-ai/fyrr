@@ -270,6 +270,16 @@ fn lock_directory(path: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
+/// Names a part of the private state that this process cannot write.
+pub(crate) fn writable(path: &Path) -> io::Result<()> {
+    access(path, Access::WRITE_OK).map_err(|error| {
+        io::Error::other(format!(
+            "cannot write to the private state {path:?}: {error}. \
+             A sandbox can cause this. If you run in one, run this command outside it"
+        ))
+    })
+}
+
 fn bind(binding: &Path, source: &Identity, id: &str, create: bool) -> io::Result<PathBuf> {
     directory(binding, create)?;
     let lock = lock_directory(binding)?;
@@ -281,12 +291,10 @@ fn bind(binding: &Path, source: &Identity, id: &str, create: bool) -> io::Result
         }
     }
     directory(&state, create)?;
-    access(&state, Access::READ_OK | Access::WRITE_OK | Access::EXEC_OK).map_err(|error| {
-        io::Error::other(format!(
-            "cannot write to the private state directory {state:?}: {error}. \
-             A sandbox can cause this. If you run in one, run this command outside it"
-        ))
+    access(&state, Access::READ_OK | Access::EXEC_OK).map_err(|error| {
+        io::Error::other(format!("cannot read the private state {state:?}: {error}"))
     })?;
+    writable(&state)?;
     if create {
         // Staging contains only an empty identity directory. Never publish
         // old memory or an index found under an unfinished name.

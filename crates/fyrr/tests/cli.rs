@@ -1212,6 +1212,7 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
         lines.map(|l| serde_json::from_str(l).unwrap()).collect()
     };
     let (mut mcp, brief) = session(&repo);
+    assert!(brief.starts_with("Earlier agents left 1 finding "));
     assert!(brief.contains("open it by ID with open_finding"));
     assert_eq!(
         advice(&brief),
@@ -1335,15 +1336,19 @@ PATH=${PATH#*:} exec git "$@"
         paused();
         child
     };
-    // A file that changes during the last check of the worktree.
-    fs::write(home.join("checks"), "4\n").unwrap();
-    let mut late = connect(command(&repo).env("PATH", &path));
-    late.send(hello("initialize"));
-    paused();
-    fs::write(&source, "late change").unwrap();
-    fs::write(home.join("release"), "").unwrap();
-    assert!(!late.read().to_string().contains("Čaj"));
-    fs::remove_file(home.join("release")).unwrap();
+    // The brief if a file changes during the last check of the worktree.
+    let late = |file: &Path| {
+        fs::write(home.join("checks"), "4\n").unwrap();
+        let mut mcp = connect(command(&repo).env("PATH", &path));
+        mcp.send(hello("initialize"));
+        paused();
+        fs::write(file, "late change").unwrap();
+        fs::write(home.join("release"), "").unwrap();
+        let reply = mcp.read();
+        fs::remove_file(home.join("release")).unwrap();
+        reply["result"]["instructions"].as_str().unwrap().to_owned()
+    };
+    assert!(!late(&source).contains("Čaj"));
     fs::write(&source, "evidence").unwrap();
     let paused = pause(["recall", paused_id], "2\n");
     let listing = pause(list, "3\n");
@@ -1451,6 +1456,15 @@ PATH=${PATH#*:} exec git "$@"
     let ids =
         |range: &[u32]| -> Vec<Value> { range.iter().map(|n| item(*n)["id"].clone()).collect() };
     assert_eq!(briefed(), ids(&[41, 40, 39, 38, 37, 36, 35, 34]));
+    // A page that loses a finding at the end does not pass for the whole list.
+    fs::write(repo.join("late"), "").unwrap();
+    let key = format!("{:032x}", 43);
+    let body = FINDING.replace("košík", "late");
+    run(&["remember", "--id", &key], &body, 0);
+    let brief = late(&repo.join("late"));
+    assert_eq!(advice(&brief).len(), 7);
+    assert!(brief.starts_with("Earlier agents left at least 7 findings "));
+    run(&["remember", "--id", &key, "--withdraw", "1"], "", 0);
     let note = |n: u32, text: &str| {
         let mut note = item(n);
         note["text"] = json!(text);

@@ -217,7 +217,7 @@ are not included. On macOS the command keeps running.
 
 **Sandboxes.** `fyrr check` has to write its result to the private state directory.
 The default sandbox of Codex does not allow that. The command then exits with `78`,
-names the directory and runs nothing. Codex can ask you to run it outside the
+names what it cannot write and runs nothing. Codex can ask you to run it outside the
 sandbox. Answer `Yes, proceed` each time. Do not pick the answer that stops asking
 for commands that start with `fyrr check`, because it also covers
 `fyrr check NAME --approve --yes` with any command. `codex exec` cannot ask, so it
@@ -349,9 +349,9 @@ characters or angle brackets. A space replaces an invisible character, so a
 joined emoji can look split.
 
 Several clients can run at once. Between calls a session writes nothing.
-Outside a repository or before `fyrr init`, the command exits with status 78 and
-asks you to run `fyrr init`. It also exits with 78 if `FYRR_HANDOFF` or
-`FYRR_HANDOFF_KEY` is set, because it never contacts a runner.
+Before `fyrr init`, the command exits with status 78 and asks you to run it. Outside
+a Git worktree it exits with 78 and asks for a worktree. It also exits with 78 if
+`FYRR_HANDOFF` or `FYRR_HANDOFF_KEY` is set, because it never contacts a runner.
 
 ## `fyrr config`
 

@@ -356,25 +356,44 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
 }
 
 #[test]
-fn a_read_only_state_directory_is_named() {
+fn read_only_state_is_named() {
     let lab = Lab::new("check-read-only");
     let state = only(&only(&lab.repositories()));
-    let mode = |mode| fs::set_permissions(&state, fs::Permissions::from_mode(mode)).unwrap();
-    mode(0o500);
+    let store = lab.store();
+    lab.approve("test", &["true"]);
+    let mode =
+        |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    let refused = |args: &[&str]| {
+        let out = lab.fyrr(&lab.repo, args).output().unwrap();
+        assert_eq!(out.status.code(), Some(EXIT_CONFIG));
+        text(&out).1
+    };
+    mode(&store, 0o400);
     // Root may write anyway.
-    if fs::write(state.join("probe"), "").is_err() {
-        for args in [&["check", "test"][..], &["check"], &["mcp"]] {
-            let out = lab.fyrr(&lab.repo, args).output().unwrap();
-            assert_eq!(out.status.code(), Some(EXIT_CONFIG));
-            let error = text(&out).1;
-            assert!(error.contains(&format!("{state:?}")), "{error}");
+    if fs::File::options().append(true).open(&store).is_err() {
+        for (path, args) in [
+            (&store, &["check", "test"][..]),
+            (&store, &["check"]),
+            (&state, &["check", "test"]),
+            (&state, &["check"]),
+            (&state, &["mcp"]),
+        ] {
+            if path == &state {
+                mode(&state, 0o500);
+            }
+            let error = refused(args);
+            assert!(error.contains(&format!("{path:?}")), "{error}");
             assert!(
                 error.contains("outside it") && !error.contains("fyrr init"),
                 "{error}"
             );
         }
+        // Writing works here, so nothing says that it does not.
+        mode(&state, 0o300);
+        let error = refused(&["check"]);
+        assert!(error.contains(&format!("cannot read the private state {state:?}")));
     }
-    mode(0o700);
+    mode(&state, 0o700);
 }
 
 fn wait_for_pid(file: &Path) -> i32 {
