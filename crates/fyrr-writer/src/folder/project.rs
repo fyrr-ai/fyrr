@@ -1,8 +1,8 @@
 //! Private state for a Git repository and each of its linked worktrees.
-use super::{Root, state_base};
+use super::{Root, directory, state_base};
 use fyrr_core::exit;
 use fyrr_core::limits::{Json, digest_json, mcp::MAX_SEARCH_LIMIT};
-use fyrr_storage::{is_private_directory, private_directory};
+use fyrr_storage::is_private_directory;
 use rustix::fs::{Access, access};
 use std::env;
 use std::ffi::OsStr;
@@ -284,16 +284,6 @@ fn check_base(base: &Path, worktrees: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn directory(path: &Path, create: bool) -> io::Result<()> {
-    if create {
-        private_directory(path)
-    } else if is_private_directory(&path.symlink_metadata()?) {
-        Ok(())
-    } else {
-        Err(ErrorKind::InvalidInput.into())
-    }
-}
-
 fn slot(parent: &Path, path: &Path) -> PathBuf {
     // Lock by path, independently of inode. A replacement at the same path
     // must not acquire either the old state or a second, silent binding.
@@ -528,7 +518,7 @@ pub fn open() -> io::Result<Project> {
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 pub fn init() -> ExitCode {
     match resolve(true) {
-        Ok(project) if project.revision.is_some() => run(None),
+        Ok(project) if project.revision.is_some() => run(Task::Init),
         Ok(_) => {
             println!(
                 "Private state is ready. No commit to index yet. Learning is off.\n\
@@ -570,34 +560,64 @@ pub fn search(args: &fyrr_reader::cli::SearchArgs) -> ExitCode {
             return ExitCode::from(exit::USAGE);
         }
     };
-    run(Some((args, request)))
+    run(Task::Search(args, Box::new(request)))
+}
+
+/// Only the full binary's unconfigured `context read` reaches this path.
+/// None outside an initialized worktree, before reading stdin.
+pub fn definition() -> Option<ExitCode> {
+    open().ok()?;
+    // Do not hold the index lock on input.
+    let input = fyrr_reader::cli::context::local_definition(crate::code::is_name);
+    Some(input.map_or_else(
+        |code| code,
+        |(uri, name)| run(Task::Definition(&uri, &name)),
+    ))
+}
+
+enum Task<'a> {
+    Init,
+    Search(
+        &'a fyrr_reader::cli::SearchArgs,
+        Box<fyrr_core::http_api::QueryRequest>,
+    ),
+    /// The citation and the name.
+    Definition(&'a str, &'a str),
 }
 
 #[allow(clippy::print_stdout, clippy::print_stderr)]
-fn run(
-    query: Option<(
-        &fyrr_reader::cli::SearchArgs,
-        fyrr_core::http_api::QueryRequest,
-    )>,
-) -> ExitCode {
-    let index = match Index::open() {
-        Ok(index) => index,
-        Err(error) => {
+fn run(task: Task<'_>) -> ExitCode {
+    // A lookup also opens only an index that is already there.
+    let json = matches!(task, Task::Definition(..));
+    let fail = |code: u8, error: &str| {
+        if json {
+            eprintln!("{{\"error\":\"{error}\"}}");
+        } else {
             eprintln!("error: {error}");
-            return ExitCode::from(exit::CONFIG);
         }
+        ExitCode::from(code)
+    };
+    let index = match Index::open(!json) {
+        Ok(index) => index,
+        Err(crate::WriterError::PublicationUnavailable) if json => {
+            println!("{}", crate::code::lookup(None, "", ""));
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => return fail(exit::CONFIG, error.as_str()),
     };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
-        eprintln!("error: runtime_unavailable");
-        return ExitCode::from(exit::FAILURE);
+        return fail(exit::FAILURE, "runtime_unavailable");
     };
     // Do not release the directory lock between validation and output.
-    let result = match query {
-        Some((args, request)) => runtime.block_on(index.query(args, request)),
-        None => runtime
+    let result = match task {
+        Task::Search(args, request) => runtime.block_on(index.query(args, *request)),
+        Task::Definition(uri, name) => runtime
+            .block_on(index.definition(uri, name))
+            .map_err(crate::WriterError::as_str),
+        Task::Init => runtime
             .block_on(index.refresh())
             .map(|snapshot| {
                 let (revision, count) = snapshot.revision_and_file_count();
@@ -620,15 +640,11 @@ fn run(
     match result {
         Ok(text) => {
             if let Err(error) = index.verify() {
-                eprintln!("error: {error}");
-                return ExitCode::from(exit::FAILURE);
+                return fail(exit::FAILURE, error.as_str());
             }
             println!("{text}");
             ExitCode::SUCCESS
         }
-        Err(code) => {
-            eprintln!("error: {code}");
-            ExitCode::from(exit::FAILURE)
-        }
+        Err(error) => fail(exit::FAILURE, error),
     }
 }

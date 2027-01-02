@@ -80,6 +80,16 @@ fn source_uri(worktree: &str, revision: &str, path: &str) -> io::Result<String> 
     Ok(uri.to_string())
 }
 
+/// Whether this can cite a file of the current commit in this worktree.
+pub(super) fn is_current(project: &Project, uri: &str) -> bool {
+    project.revision.as_deref().is_some_and(|revision| {
+        uri.strip_prefix("fyrr-git://")
+            .and_then(|rest| rest.strip_prefix(&project.worktree_id)?.strip_prefix('/'))
+            .and_then(|rest| rest.strip_prefix(revision))
+            .is_some_and(|path| path.starts_with('/'))
+    })
+}
+
 /// The rows of this commit from any renderer that this build knows.
 fn known_rows(revision: &str) -> String {
     let known: Vec<_> = RENDERERS
@@ -485,6 +495,15 @@ fn current(project: &Project, path: &str, size: usize) -> io::Result<Option<Vec<
     Ok((data.len() == size).then_some(data))
 }
 
+/// The file's text, only while it is the committed blob.
+fn committed(project: &Project, path: &str, blob: &str, size: usize) -> io::Result<String> {
+    let denied = io::ErrorKind::PermissionDenied;
+    let data = current(project, path, size)?
+        .filter(|data| git::matches_oid(blob, "blob", data))
+        .ok_or(denied)?;
+    String::from_utf8(data).map_err(|_| denied.into())
+}
+
 /// Where the passage shows the whole query as written. The characters around a
 /// match come from the file, so neither a longer name nor one that the passage
 /// cuts counts.
@@ -548,10 +567,8 @@ impl Snapshot {
             return Err(denied.into());
         }
         let (blob, size) = self.files.get(path).ok_or(denied)?;
-        let data = current(project, path, *size)?
-            .filter(|data| git::matches_oid(blob, "blob", data))
-            .ok_or(denied)?;
-        let file = str::from_utf8(&data).map_err(|_| denied)?;
+        let text = committed(project, path, blob, *size)?;
+        let (file, data) = (text.as_str(), text.as_bytes());
         // The hit's record ID confirms the lengths. Without a match, render again.
         let single = [file.len()];
         let lengths = self.origin.sections.get(path);
@@ -560,7 +577,7 @@ impl Snapshot {
         let (start, section) = if let Some(known) = known {
             known
         } else {
-            let (doc, _) = document(project, &self.origin, revision, path, blob, &data)?;
+            let (doc, _) = document(project, &self.origin, revision, path, blob, data)?;
             find(path, doc.sections, &hit.record_id).ok_or(denied)?
         };
         let text = section.text.as_str();
@@ -597,12 +614,39 @@ impl Snapshot {
         let passage = offset(excerpt.start)..offset(excerpt.end);
         let at = whole(file, passage, query).unwrap_or_else(|| offset(from));
         let line = 1 + data[..at].iter().filter(|&&b| b == b'\n').count();
-        let suffix = if crate::code::text_only(path, &data) {
+        let suffix = if crate::code::text_only(path, data) {
             " [text only, no grammar]"
         } else {
             ""
         };
         Ok(Some(format!("{path}:{line}{suffix}")))
+    }
+
+    /// The path and committed text of the indexed file behind a citation. None for
+    /// any other URI and for a file that is edited or deleted.
+    pub(super) fn cited(&self, project: &Project, uri: &str) -> Result<Option<(String, String)>> {
+        self.check(project)?;
+        let file = self.files.iter().find(|(path, _)| {
+            source_uri(&self.worktree, &self.revision, path).is_ok_and(|known| known == uri)
+        });
+        let Some((path, (blob, size))) = file.filter(|(path, _)| !self.skipped.contains(*path))
+        else {
+            return Ok(None);
+        };
+        let text = committed(project, path, blob, *size)
+            .map_err(|_| WriterError::AuthorizationUnavailable)?;
+        Ok(Some((path.clone(), text)))
+    }
+
+    /// Whether this scan is of the project's commit, and that is still HEAD.
+    fn check(&self, project: &Project) -> Result<()> {
+        if project.worktree_id != self.worktree
+            || project.branch != self.branch
+            || project.revision.as_ref() != Some(&self.revision)
+        {
+            return Err(WriterError::AuthorizationUnavailable);
+        }
+        reopen(project).map(drop)
     }
 
     /// All hits must pass before any bytes or counts can be printed.
@@ -613,14 +657,10 @@ impl Snapshot {
         query: &str,
     ) -> Result<()> {
         let denied = WriterError::AuthorizationUnavailable;
-        if project.worktree_id != self.worktree
-            || project.branch != self.branch
-            || project.revision.as_ref() != Some(&self.revision)
-            || hits.len() > fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize
-        {
+        if hits.len() > fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize {
             return Err(denied);
         }
-        reopen(project)?;
+        self.check(project)?;
         for hit in hits {
             if let Some(title) = self.verify(project, hit, query).map_err(|_| denied)? {
                 hit.title = Some(title);
@@ -631,8 +671,10 @@ impl Snapshot {
     }
 }
 
-/// The caller holds the project lock and has created the private namespace.
-pub(super) async fn refresh(index: &Index) -> Result<Snapshot> {
+/// The caller holds the project lock. To `update`, it has also created the private
+/// namespace. Otherwise this writes nothing, and a commit that is not published
+/// as this build renders it is an error.
+pub(super) async fn refresh(index: &Index, update: bool) -> Result<Snapshot> {
     let (project, loaded) = (&index.project, &index.loaded);
     let current = reopen(project)?;
     check_config(&current, &loaded.config)?;
@@ -654,12 +696,13 @@ pub(super) async fn refresh(index: &Index) -> Result<Snapshot> {
     // A receipt can only confirm. Anything else is decided by a full scan.
     if let Some(receipt) = &receipt
         && inputs.as_ref() == Some(&receipt.inputs)
-        && let Ok((snapshot, _)) = Box::pin(publish(index, origin.clone(), Some(receipt))).await
+        && let Ok((snapshot, _)) =
+            Box::pin(publish(index, origin.clone(), Some(receipt), update)).await
     {
         return Ok(snapshot);
     }
-    let (snapshot, next) = Box::pin(publish(index, origin, None)).await?;
-    if let (Some(inputs), Some(mut next)) = (inputs, next) {
+    let (snapshot, next) = Box::pin(publish(index, origin, None, update)).await?;
+    if update && let (Some(inputs), Some(mut next)) = (inputs, next) {
         next.inputs = inputs;
         if receipt.as_ref() != Some(&next) {
             // Losing the receipt only costs the next search a full scan.
@@ -670,13 +713,15 @@ pub(super) async fn refresh(index: &Index) -> Result<Snapshot> {
 }
 
 /// Scan the whole commit and confirm that exactly this tree is served. With a
-/// receipt, confirm its publication instead of rendering and publishing. An
-/// index that never had a file to publish leaves no receipt.
+/// receipt, confirm its publication instead of rendering and publishing. Without
+/// `update`, render only to confirm. An index that never had a file to publish
+/// leaves no receipt.
 #[allow(clippy::print_stderr)]
 async fn publish(
     index: &Index,
     origin: Origin,
     receipt: Option<&Receipt>,
+    update: bool,
 ) -> Result<(Snapshot, Option<Receipt>)> {
     let (project, loaded) = (&index.project, &index.loaded);
     let (current, config) = (reopen(project)?, loaded.config.clone());
@@ -716,6 +761,10 @@ async fn publish(
         crate::python::check_git_snapshot(loaded, RENDERERS, &snapshot.revision, &receipt.cursor)
             .await?;
         (receipt.cursor.clone(), receipt.rows, false)
+    } else if !update {
+        let end = crate::python::tree_cursor(RENDERERS, &snapshot.revision, &documents);
+        crate::python::check_git_snapshot(loaded, RENDERERS, &snapshot.revision, &end).await?;
+        (end, scanned, false)
     } else {
         let (end, published) =
             crate::python::sync_git_snapshot(loaded, RENDERERS, &snapshot.revision, documents)

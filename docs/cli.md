@@ -613,6 +613,34 @@ the terminal excerpt marks its verified line with `[text only, no grammar]`.
 A line number locates a matching term. It cannot prove which definition
 a caller uses.
 
+A caller can rank above the declaration, and a file gives only one hit.
+To find the declaration in the file of a hit, pass the hit's `source_uri`
+unchanged with the exact name. On a terminal, it is the `fyrr-git` link
+below the title.
+
+```sh
+fyrr search charge_once --json |
+  jq -c '{file_uri:.hits[0].source_uri,definition:"charge_once"}' |
+  fyrr context read
+```
+
+Names, [results and limits](#find-a-declaration-in-one-indexed-github-file)
+are those of a GitHub file, but the lookup stays on this computer. It works
+only where `fyrr search` uses the worktree. With any reader configuration,
+even an incomplete one, a `fyrr-git` URI is `invalid_input` or
+`configuration_invalid`. The file must be in the index of the current commit
+and unchanged since. For a file you edited or deleted, another commit or
+another worktree, the result is `unavailable`. A file without a supported
+grammar, over the parser's size limit or with a syntax error gives
+`incomplete`. `read_all` changes nothing here.
+
+The lookup repeats the checks of a search, but never builds or updates the
+index. Until a search or `fyrr init` has indexed the current commit, or has
+rebuilt the index after an [upgrade](#search-an-initialized-git-worktree) that
+splits files differently, the result is `unavailable`. If a check fails, the
+JSON `error` on stderr has the same code as the search would print. Pass the
+input through a pipe or a file, not a terminal.
+
 This mode needs a query and a local HEAD commit. Each search refreshes
 the private worktree index and checks the matching files before printing.
 Uncommitted edits are outside the index. Files that you edited or deleted

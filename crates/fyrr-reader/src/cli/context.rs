@@ -8,6 +8,8 @@ use fyrr_core::http_api::QueryRequest;
 use fyrr_core::limits::{Json, json_len};
 use fyrr_core::mcp::{Lane, McpTime, SearchHit, SearchInput, SearchOutput};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "writer-support")]
+use std::io::IsTerminal;
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -35,7 +37,8 @@ enum Command {
         feature = "writer-support",
         command(
             after_help = "For a GitHub file_uri, add definition to find an exact simple or qualified name in the indexed file. \
-                          A long file also needs \"read_all\":true, which can send up to 64 requests."
+                          A long file also needs \"read_all\":true, which can send up to 64 requests. \
+                          Without a reader, a file_uri from a local Git search works the same way and sends nothing."
         )
     )]
     Read,
@@ -77,6 +80,40 @@ pub fn run(args: &ContextArgs) -> ExitCode {
 #[cfg(feature = "writer-support")]
 pub fn run_with_definitions(args: &ContextArgs, definition: Definition) -> ExitCode {
     dispatch(args, Some(definition))
+}
+
+/// A local lookup's reply under the same limit as one from a reader.
+#[cfg(feature = "writer-support")]
+pub fn bounded(reply: serde_json::Value) -> serde_json::Value {
+    read::bounded(reply)
+}
+
+#[cfg(feature = "writer-support")]
+impl ContextArgs {
+    pub fn is_read(&self) -> bool {
+        self.command.is_some()
+    }
+}
+
+/// The citation and name on stdin for a lookup in the caller's own Git index.
+/// Anything else still fails for lack of a reader, and never waits for a terminal.
+/// Call this only without a reader configuration.
+#[cfg(feature = "writer-support")]
+pub fn local_definition(is_name: fn(&str) -> bool) -> Result<(String, String), ExitCode> {
+    let input = if std::io::stdin().is_terminal() {
+        None
+    } else {
+        super::input(MAX_INPUT)
+    };
+    match input {
+        Some(read::Input::Definition(input)) if input.file_uri.starts_with("fyrr-git://") => {
+            if !is_name(&input.definition) {
+                return Err(fail(exit::USAGE, "invalid_input"));
+            }
+            Ok((input.file_uri, input.definition))
+        }
+        _ => Err(fail(exit::CONFIG, "configuration_invalid")),
+    }
 }
 
 fn dispatch(args: &ContextArgs, definition: Option<Definition>) -> ExitCode {

@@ -95,6 +95,12 @@ async fn served(
     Ok((head, false))
 }
 
+/// The cursor of this tree. The documents must be in the order of their IDs.
+pub(crate) fn tree_cursor(renderers: Renderers, oid: &str, documents: &[DocumentChange]) -> String {
+    let digest = digest_json(documents, Json::Compact);
+    format!("{}:{digest}", renderers.revision(oid))
+}
+
 /// Accept a tree without its documents only if exactly this cursor is served.
 pub(crate) async fn check_git_snapshot(
     loaded: &LoadedConfig,
@@ -143,7 +149,7 @@ pub(crate) async fn sync_git_snapshot(
     {
         return Err(WriterError::BatchInvalid);
     }
-    let end = format!("{token}:{}", digest_json(&documents, Json::Compact));
+    let end = tree_cursor(renderers, oid, &documents);
     let (head, done) = served(&config, renderers, oid, &end).await?;
     if done {
         return Ok((end, false));

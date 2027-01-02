@@ -201,9 +201,29 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return usage_error(&error),
     };
+    // Only then may a command use the worktree's private index. Even a partial
+    // or empty reader setting is explicit. A broken link, invalid file or
+    // permission error stays a config error.
+    #[cfg(feature = "writer")]
+    let unconfigured = || {
+        default_config
+            && ["FYRR_READER", "FYRR_NAMESPACE", "FYRR_API_KEY"]
+                .iter()
+                .all(|name| std::env::var_os(name).is_none())
+            && cli
+                .config
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
     match &cli.command {
         #[cfg(feature = "writer")]
         Command::Context(args) => {
+            if args.is_read() && unconfigured() {
+                apply_reader_environment();
+                if let Some(code) = fyrr_writer::project::definition() {
+                    return code;
+                }
+            }
             fyrr_reader::cli::context::run_with_definitions(args, fyrr_writer::code::definition)
         }
         #[cfg(not(feature = "writer"))]
@@ -215,14 +235,7 @@ fn main() -> ExitCode {
         Command::Search(args) => {
             apply_reader_environment();
             #[cfg(feature = "writer")]
-            if default_config
-                && ["FYRR_READER", "FYRR_NAMESPACE", "FYRR_API_KEY"]
-                    .iter()
-                    .all(|name| std::env::var_os(name).is_none())
-                // A broken link, invalid file or permission error stays a config error.
-                && cli.config.symlink_metadata()
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
+            if unconfigured() {
                 return fyrr_writer::project::search(args);
             }
             fyrr_reader::cli::run(&ReaderCommand::Search(args.clone()), &cli.config)

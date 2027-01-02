@@ -11,6 +11,7 @@ use fyrr_core::units::ConfigDuration;
 use fyrr_reader::cli::SearchArgs;
 use fyrr_reader::search::PreparedReader;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -25,9 +26,11 @@ pub(super) struct Index {
 impl Index {
     /// Call before starting Tokio. Never read a config from the repository,
     /// reuse the live MCP publication, or create a missing project binding.
-    pub(super) fn open() -> Result<Self> {
+    /// Without `create`, a missing index is `PublicationUnavailable`, any other
+    /// damage an error, and nothing is written.
+    pub(super) fn open(create: bool) -> Result<Self> {
         let project = super::open().map_err(|_| WriterError::ConfigurationInvalid)?;
-        if project.revision.is_none() || project.state.to_str().is_none() {
+        if (create && project.revision.is_none()) || project.state.to_str().is_none() {
             return Err(WriterError::SourceInvalid);
         }
         let directory = open_directory(&project.state)?;
@@ -35,14 +38,24 @@ impl Index {
             .lock()
             .map_err(|_| WriterError::StorageUnavailable)?;
         verify(&project, &directory)?;
+        let path = project.state.join("index");
+        if !create
+            && path
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        {
+            return Err(WriterError::PublicationUnavailable);
+        }
         let root = Root::open(&project.root).ok_or(WriterError::SourceInvalid)?;
         let excludes: Vec<_> = EXCLUDES.split_ascii_whitespace().collect();
-        let (_, key, text) = prepare(&root, &project.state, &excludes)
+        let (_, key, text) = prepare(&root, &project.state, &excludes, create)
             .map_err(|_| WriterError::StorageUnavailable)?;
-        let storage = open_directory(&project.state.join("index"))?;
-        directory
-            .sync_all()
-            .map_err(|_| WriterError::StorageUnavailable)?;
+        let storage = open_directory(&path)?;
+        if create {
+            directory
+                .sync_all()
+                .map_err(|_| WriterError::StorageUnavailable)?;
+        }
         let mut loaded =
             fyrr_core::config::parse(&text).map_err(|_| WriterError::ConfigurationInvalid)?;
         // Git can rebuild any copy, and no other process reads one while the
@@ -84,7 +97,7 @@ impl Index {
     pub(super) async fn refresh(&self) -> Result<snapshot::Snapshot> {
         self.verify()?;
         crate::commit::create(&self.loaded.config).await?;
-        let tree = Box::pin(snapshot::refresh(self)).await?;
+        let tree = Box::pin(snapshot::refresh(self, true)).await?;
         self.verify()?;
         Ok(tree)
     }
@@ -125,6 +138,24 @@ impl Index {
         })
         .await
         .map_err(fyrr_reader::ReaderError::as_str)
+    }
+
+    /// Look up one exact name in the file that a search of this commit cited.
+    /// This repeats the checks of a search but opens no reader and writes nothing.
+    pub(super) async fn definition(&self, uri: &str, name: &str) -> Result<String> {
+        let file = if snapshot::is_current(&self.project, uri) {
+            match Box::pin(snapshot::refresh(self, false)).await {
+                Ok(tree) => tree.cited(&self.project, uri)?,
+                // Only a search or `fyrr init` may publish this commit.
+                Err(WriterError::PublicationUnavailable) => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let revision = self.project.revision.as_deref().unwrap_or_default();
+        let reply = crate::code::lookup(file, revision, name);
+        Ok(fyrr_reader::cli::context::bounded(reply).to_string())
     }
 
     // A confirmed cursor can precede publication, including after a crash.

@@ -82,11 +82,29 @@ fn decode_path(encoded: &str) -> Option<String> {
     .then_some(path)
 }
 
+/// Whether this can be a simple or dot-qualified name.
+pub(crate) fn is_name(name: &str) -> bool {
+    check_id("definition", name).is_ok() && name.split('.').all(|part| !part.trim().is_empty())
+}
+
+/// The same exact lookup in a file of the local Git index. The caller has checked
+/// its path and committed text at `revision`, or found no such file.
+pub(crate) fn lookup(file: Option<(String, String)>, revision: &str, name: &str) -> Value {
+    let item = file
+        .ok_or(Status::Unavailable)
+        .and_then(|(path, text)| {
+            let (language, grammar) =
+                sections::grammar(&path, text.as_bytes()).ok_or(Status::Incomplete)?;
+            File::select(&text, name, revision, language, &grammar)
+        })
+        .unwrap_or_else(|status| json!({"status":status}));
+    json!({"items":[item]})
+}
+
 /// Prepare an exact lookup before the usual strong URI request. The name stays local.
 /// The file can be joined from at most `pages` responses.
 pub fn definition(uri: &str, name: String, pages: u8) -> Option<Lookup> {
-    check_id("definition", &name).ok()?;
-    if name.split('.').any(|part| part.trim().is_empty()) {
+    if !is_name(&name) {
         return None;
     }
     let mut parts = uri.strip_prefix("https://github.com/")?.splitn(5, '/');
@@ -148,8 +166,19 @@ impl File {
             _ => return Err(Status::Ambiguous),
         };
         let text = self.text(doc).ok_or(Status::Incomplete)?;
-        let symbols = syntax::definitions(&text, &self.grammar, self.language)
-            .map_err(|_| Status::Incomplete)?;
+        Self::select(&text, name, &self.commit, self.language, &self.grammar)
+    }
+
+    /// The only declaration in `text` with exactly this name, or all candidates.
+    fn select(
+        text: &str,
+        name: &str,
+        revision: &str,
+        language: &str,
+        grammar: &Language,
+    ) -> Result<Value, Status> {
+        let symbols =
+            syntax::definitions(text, grammar, language).map_err(|_| Status::Incomplete)?;
         let mut matches: Vec<_> = symbols
             .into_iter()
             .map(|(_, symbol)| symbol)
@@ -180,8 +209,8 @@ impl File {
             }
         };
         item["evidence"] = "syntax".into();
-        item["revision"] = self.commit.clone().into();
-        item["language"] = self.language.into();
+        item["revision"] = revision.into();
+        item["language"] = language.into();
         Ok(item)
     }
 

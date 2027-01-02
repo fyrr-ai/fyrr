@@ -5,6 +5,7 @@ use fyrr_core::limits::{Json, json_len};
 use serde_json::{Map, Value, json};
 use std::ops::Range;
 use std::path::Path;
+use tree_sitter::Language;
 
 #[cfg(test)]
 mod tests;
@@ -143,7 +144,12 @@ fn extension(path: &str, data: &[u8]) -> String {
 
 /// Whether no grammar can parse this file, so the index holds only its text.
 pub(crate) fn text_only(path: &str, data: &[u8]) -> bool {
-    super::language(&extension(path, data)).is_none()
+    grammar(path, data).is_none()
+}
+
+/// The language that the index reads this file as, and its grammar.
+pub(super) fn grammar(path: &str, data: &[u8]) -> Option<(&'static str, Language)> {
+    super::language(&extension(path, data))
 }
 
 /// The caller supplies an authorized repo-relative path, immutable commit and

@@ -28,10 +28,23 @@ pub(super) enum Input {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DefinitionInput {
-    file_uri: String,
-    definition: String,
+    pub(super) file_uri: String,
+    pub(super) definition: String,
     #[serde(default)]
     read_all: bool,
+}
+
+/// This reply, or only its status if it is too long to print with a newline.
+pub(super) fn bounded(reply: Value) -> Value {
+    if json_len(&reply, Json::Compact) < MAX_REPLY {
+        return reply;
+    }
+    let status = if reply["items"][0]["status"] == "ambiguous" {
+        "ambiguous"
+    } else {
+        "incomplete"
+    };
+    json!({"items":[{"status":status}]})
 }
 
 fn document(namespace: &str, token: &str) -> Option<FetchDocument> {
@@ -343,15 +356,7 @@ pub(super) async fn run(
         };
         let reply = lookup(&file);
         // Never clip an ambiguous candidate set or a signature. Reserve the newline.
-        if json_len(&reply, Json::Compact) >= MAX_REPLY {
-            let status = if reply["items"][0]["status"] == "ambiguous" {
-                "ambiguous"
-            } else {
-                "incomplete"
-            };
-            return Ok(json!({"items":[{"status":status}]}));
-        }
-        return Ok(reply);
+        return Ok(bounded(reply));
     }
     page.remaining -= 1;
     let mut items = Vec::new();
