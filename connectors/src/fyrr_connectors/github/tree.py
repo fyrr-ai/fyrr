@@ -29,48 +29,49 @@ BASENAMES = {
     "notice",
 }
 CODE = {
-    ".astro",
-    ".bash",
-    ".c",
-    ".cc",
-    ".cjs",
-    ".cpp",
-    ".cs",
-    ".css",
-    ".cts",
-    ".cxx",
-    ".go",
-    ".h",
-    ".hcl",
-    ".hpp",
-    ".hxx",
-    ".java",
-    ".js",
-    ".json",
-    ".jsx",
-    ".kt",
-    ".kts",
-    ".lua",
-    ".mjs",
-    ".mts",
-    ".php",
     ".py",
-    ".pyi",
-    ".pyw",
-    ".rb",
     ".rs",
-    ".scala",
-    ".sh",
-    ".sql",
-    ".svelte",
-    ".swift",
-    ".tf",
-    ".toml",
+    ".js",
     ".ts",
     ".tsx",
-    ".vue",
+    ".jsx",
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".java",
+    ".go",
+    ".rb",
+    ".sh",
+    ".sql",
+    ".css",
+    ".toml",
     ".yaml",
     ".yml",
+    ".json",
+}
+#: The source files of GitHub. GitLab, Gitea and Forgejo read those of `CODE`.
+SOURCE = CODE | {
+    ".pyi",
+    ".pyw",
+    ".mjs",
+    ".cjs",
+    ".mts",
+    ".cts",
+    ".cc",
+    ".cxx",
+    ".hxx",
+    ".cs",
+    ".kt",
+    ".kts",
+    ".scala",
+    ".swift",
+    ".php",
+    ".lua",
+    ".bash",
+    ".vue",
+    ".svelte",
+    ".astro",
 }
 
 
@@ -80,11 +81,11 @@ def sha(value: object) -> str:
     return value
 
 
-def eligible(path: str, *, prose: bool, code: bool) -> bool:
+def eligible(path: str, *, prose: bool, code: bool, suffixes: set[str] = CODE) -> bool:
     name = PurePosixPath(path)
     suffix = name.suffix.lower()
     return (prose and (suffix in PROSE or name.name.lower() in BASENAMES)) or (
-        code and suffix in CODE
+        code and suffix in suffixes
     )
 
 
@@ -255,7 +256,7 @@ class Tree:
                 elif (
                     kind == "blob"
                     and entry.get("mode") in ("100644", "100755")
-                    and eligible(path, prose=scope.prose, code=scope.code)
+                    and eligible(path, prose=scope.prose, code=scope.code, suffixes=SOURCE)
                 ):
                     size = entry.get("size")
                     if "size" in entry and (type(size) is not int or size < 0):

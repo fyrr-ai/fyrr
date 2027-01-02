@@ -19,11 +19,14 @@ from ..local_files import _FRONTMATTER_TITLE, _frontmatter, _strip_inline_commen
 from ..validate import MAX_ATTRIBUTES, MAX_LABELS, MAX_METADATA_VALUE_BYTES
 from .client import instant
 from .feeds import ConversationRef, Repository
-from .tree import CODE, FileRef
+from .tree import SOURCE, FileRef
 
 FORMAT = "1"
-#: How a file becomes sections; a new value republishes every file once.
-FILE_FORMAT = "4"
+#: How a file becomes sections; a new value republishes every file once. GitLab, Gitea
+#: and Forgejo share it, and their permission sync hides a file until it is read again.
+FILE_FORMAT = "3"
+#: The same for the source files of GitHub, which `code_sections` cuts.
+SOURCE_FORMAT = "4"
 #: Include the short SHA as a separate term for the default analyzer.
 COMMIT_FORMAT = "2"
 #: The files split at their Markdown headings; any other file is one section.
@@ -315,13 +318,17 @@ def pieces(source: str) -> list[str]:
                     head = head[:end]
                     break
         piece = head.decode()
-        if result and not piece.strip():
+        if result and not (piece.strip() and result[-1].strip()):
             # An embedding service can refuse a text without a word.
             result[-1] += piece
         else:
             result.append(piece)
         start += len(head)
     return result
+
+
+def is_source(path: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in SOURCE
 
 
 def code_sections(path: str, source: str, limit: int) -> list[Section]:
@@ -350,7 +357,7 @@ def file(
         source = text(data.decode("utf-8"), limit)
     except UnicodeError:
         raise InvalidDocument from None
-    cut = code_sections if PurePosixPath(ref.path).suffix.lower() in CODE else file_sections
+    cut = code_sections if is_source(ref.path) else file_sections
     sections = cut(ref.path, source, limit)
     facts = commit.get("commit") if isinstance(commit, dict) else None
     author = facts.get("author") if isinstance(facts, dict) else None

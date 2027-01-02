@@ -517,8 +517,8 @@ when known. `committed_at` dates its publication in fyrr.
 - `stale_cursor` means the publication, reader, namespace or key changed,
   the cursor expired after 15 minutes or its signature was invalid.
   Start over. Each page checks permissions again.
-- `incomplete` means 64 pages ran out or an item could not fit with its
-  continuation in the 8192-byte reply. Retry a large batch item alone.
+- `incomplete` means 64 pages ran out (128 with `file_uri`) or an item could not
+  fit with its continuation in the 8192-byte reply. Retry a large batch item alone.
 
 These statuses exit 0. Check each item before quoting. Input limits and
 error exits are the same as for search. The URI byte limit is 4096.
@@ -528,7 +528,8 @@ error exits are the same as for search. The URI byte limit is 4096.
 **Needs v0.3.0.** For a file with many short sections, send
 `{"file_uri":"https://example.org/src/main.rs"}` to `fyrr context read`.
 Use the exact source URI. Each invocation makes one strong `/fetch` request
-and returns one item. The same 8192-byte, 64-page and 15-minute limits apply.
+and returns one item. The same 8192-byte and 15-minute limits apply, and a file
+can take 128 pages.
 
 An `ok` item groups the ordered `parts` under one `committed_at` and, when
 available, `updated_at` and `uri`. Each part has `record_id`, `revision` and

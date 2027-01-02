@@ -243,7 +243,8 @@ async fn embeddings(
     if limit > 0
         && inputs
             .iter()
-            .any(|text| text.as_str().unwrap().len() > limit)
+            .map(|text| text.as_str().unwrap())
+            .any(|text| text.len() > limit || text.trim().is_empty())
     {
         return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }

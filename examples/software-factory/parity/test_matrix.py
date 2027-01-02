@@ -29,7 +29,7 @@ def test_reader(rows):
     resolved.update({"A.java", "A.cs", "A.kt", "A.scala", "a.swift", "a.php", "a.lua"})
     for path, row, source, _ in matrix.fixtures(False):
         # The connector selects files by their suffix and parses none of them.
-        selected = Path(path).suffix in matrix.tree.CODE | matrix.tree.PROSE
+        selected = Path(path).suffix in matrix.tree.SOURCE | matrix.tree.PROSE
         found = "passed" if selected else "unavailable"
         assert rows[f"fyrr/{path}/discovery"]["status"] == found
         assert rows[f"fyrr/{path}/syntax"]["status"] != "passed"

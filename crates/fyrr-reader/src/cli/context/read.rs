@@ -156,7 +156,7 @@ fn start(
                     .map_err(|_| Error::Invalid)?,
             )
             .map_err(|_| Error::Invalid)?;
-            if page.expires <= now || !(1..64).contains(&page.remaining) {
+            if page.expires <= now || !(1..128).contains(&page.remaining) {
                 return Err(Error::Stale);
             }
         }
@@ -181,6 +181,8 @@ fn start(
         Input::File { file_uri } => {
             page.fetch.uri = Some(file_uri);
             page.file = Some(FilePin::default());
+            // The short pieces of a source file leave less room for text in a page.
+            page.remaining = 128;
         }
         Input::Reference { evidence_ref } => {
             page.fetch.documents = Some(vec![

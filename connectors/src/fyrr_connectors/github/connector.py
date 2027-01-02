@@ -447,16 +447,19 @@ class GitHub(Connector[Settings, Scope]):
                     repo.verify(self.client)
                     for root in gone:
                         yield from hand(Delete(root_id=root, source_revision=commit or "empty"))
-                repository_revision = hashlib.sha256(
-                    json.dumps(
-                        [
-                            render.FILE_FORMAT,
-                            repo.id if item.by_pattern else repo.name,
-                            repo.visibility,
-                            repo.archived,
-                        ]
-                    ).encode()
-                ).hexdigest()[:32]
+                prose, source = (
+                    hashlib.sha256(
+                        json.dumps(
+                            [
+                                form,
+                                repo.id if item.by_pattern else repo.name,
+                                repo.visibility,
+                                repo.archived,
+                            ]
+                        ).encode()
+                    ).hexdigest()[:32]
+                    for form in (render.FILE_FORMAT, render.SOURCE_FORMAT)
+                )
                 numbered = list(enumerate(files, 1))
                 # From where the last run stopped: a file that leaves no revision is read in
                 # each run, and must not keep it from the others.
@@ -467,7 +470,7 @@ class GitHub(Connector[Settings, Scope]):
                     acquired: list[Upsert | Delete | None] = []
                     for following, file in part:
                         # Without the commit: a push reads again only the files it changes.
-                        stamp = f"{file.blob}:{repository_revision}"
+                        stamp = f"{file.blob}:{source if render.is_source(file.path) else prose}"
                         known = self._lookup(file.root)
                         if known and _stamped(known, stamp):
                             continue

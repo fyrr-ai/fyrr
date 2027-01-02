@@ -173,14 +173,22 @@ With `code = true` the connector reads files by their extension:
 - `.py`, `.rs`, `.js`, `.ts`, `.tsx`, `.jsx`, `.c`, `.h`, `.cpp`, `.hpp`, `.java`, `.go`,
   `.rb`, `.sh`, `.sql`, `.css`, `.toml`, `.yaml`, `.yml` and `.json`
 - With v0.3.0 also `.pyi`, `.pyw`, `.mjs`, `.cjs`, `.mts`, `.cts`, `.cc`, `.cxx`, `.hxx`,
-  `.cs`, `.kt`, `.kts`, `.scala`, `.swift`, `.php`, `.lua`, `.bash`, `.vue`, `.svelte`,
-  `.astro`, `.tf` and `.hcl`
+  `.cs`, `.kt`, `.kts`, `.scala`, `.swift`, `.php`, `.lua`, `.bash`, `.vue`, `.svelte`
+  and `.astro`
+
+The path does not matter: files under `vendor/` or `node_modules/` are read too. You
+cannot leave out single files or directories. Keep `code = false` for a repository where
+that is a problem.
 
 **With v0.3.0** fyrr stores the exact text of a source file and cuts it into pieces of
 about 1 KiB, after a blank line where there is one. A search shows the piece that
 matches. [`fyrr context read`](../cli.md#find-a-declaration-in-one-indexed-github-file)
 joins the pieces and finds a declaration by name in Rust, Python, TypeScript, JavaScript
 and Go. Files in the other languages are searchable as text.
+
+**After the upgrade to v0.3.0**, the first content sync of a repository with `code = true`
+reads each of its source files once more and adds the files of the new types. Until then
+the old text stays searchable for the same people.
 
 **Short pieces need more rows.** Version 0.2 cut a file only every 16 KiB. The 1,185
 source files of three public repositories (`just`, `rich` and `hono`) took 1,372 rows then

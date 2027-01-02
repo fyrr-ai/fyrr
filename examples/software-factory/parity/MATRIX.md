@@ -48,8 +48,8 @@ six-line windows. Each passed native text lookup, fyrr text lookup and
 fyrr freshness. None earned syntax or
 reference credit. The other 138 file reports were unchanged.
 
-The GitHub connector admits 53 of the 141 paths by their extension. Discovery
-of the other 88 is unavailable. Neither number measures parser coverage.
+The GitHub connector admits 51 of the 141 paths by their extension. Discovery
+of the other 90 is unavailable. Neither number measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable |
 | --- | ---: | ---: | ---: | ---: |

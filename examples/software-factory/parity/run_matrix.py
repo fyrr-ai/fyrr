@@ -3775,7 +3775,7 @@ def run(binary, download=False):
     files, docs, queries = {}, {}, {}
     for path, row, text, query in fixtures(download):
         rows.update(language_rows(path, row))
-        selected = tree.eligible(path, prose=True, code=True)
+        selected = tree.eligible(path, prose=True, code=True, suffixes=tree.SOURCE)
         files[path] = dict(
             language=row["language"],
             compiler=row["compiler"],

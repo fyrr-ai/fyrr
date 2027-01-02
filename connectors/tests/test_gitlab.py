@@ -913,10 +913,15 @@ def test_files_follow_branch_by_blob(api):
 
     assert downloads() == [guide["id"], plain["id"]]
     calls.clear()
-    # Before paths were searchable the digest covered just the blob and metadata.
-    old = Document(
-        first["root_id"], "gitlab-file", first["source_uri"], path, guide["id"], project="42"
-    ).upsert((), limits.document_max_bytes)
+    # Before paths were searchable the digest covered just the blob and metadata. Any
+    # other revision than today's hides the unchanged file until it is read again.
+    old, today = (
+        Document(
+            first["root_id"], "gitlab-file", first["source_uri"], path, text, project="42"
+        ).upsert((), limits.document_max_bytes)
+        for text in (guide["id"], "3:" + guide["id"])
+    )
+    assert today.source_revision == first["source_revision"]
     previous = {**known, old.root_id: old.source_revision}
     [grants] = synced(settings, previous, scope, limits).permissions(None)
     assert [doc.root_id for doc in grants.documents if not doc.readers] == [old.root_id]
@@ -974,6 +979,9 @@ def test_named_branch_code_and_bounds(api):
             blob(respond, "at-limit.txt", "Ž" * 32),
             blob(respond, "large.txt", "Ž" * (4 * 1024 * 1024 + 1)),
             blob(respond, "main.py", "# one\n# two"),
+            # Source files that only GitHub reads.
+            blob(respond, "main.cs", "class Main {}"),
+            blob(respond, "main.tf", "x = 1"),
         ],
     )
     scope = {"project_id": 42, "branch": name, "prose": True, "code": True}

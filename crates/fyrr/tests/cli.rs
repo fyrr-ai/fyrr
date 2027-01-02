@@ -524,6 +524,16 @@ async fn context_definition_uses_one_complete_file() {
     let (original, ordinary) = read(json!({"file_uri":uri}), &response);
     assert_eq!(ordinary["parts"].as_array().unwrap().len(), 2);
     assert_eq!(original["consistency"], "strong");
+    // An endless file stops at 128 pages.
+    let mut endless = response.clone();
+    endless["next_cursor"] = json!("more");
+    endless["documents"][0]["records"] = json!([{"record_id":"id","revision":"r","text":"x"}]);
+    let (mut item, mut pages) = (read(json!({"file_uri":uri}), &endless).1, 1);
+    while item["status"] == "ok" {
+        item = read(json!({"cursor":item["next_cursor"]}), &endless).1;
+        pages += 1;
+    }
+    assert_eq!((&item["status"], pages), (&json!("incomplete"), 128));
     let find = |name, reply: &Value| {
         let (body, item) = read(lookup(name), reply);
         assert_eq!(body, original);

@@ -396,13 +396,15 @@ def test_changed_files_request_count(github, index, monkeypatch):
 
 
 def test_source_files_are_read_again_once_and_resume(github, index, monkeypatch):
+    index.mode = "sync"
     index.scope["repositories"][0].update(code=True)
-    github.branch(1, {f"{number}.py": "x = 1\r\n" for number in range(20)})
+    files = {f"{number}.py": "x = 1\r\n" for number in range(20)}
+    github.branch(1, files | {"prose.md": "Not read again."})
     with monkeypatch.context() as old:
         # fyrr 0.2.1 dropped the line breaks of a file as one section.
-        old.setattr(render, "FILE_FORMAT", "2")
-        old.setattr(render, "CODE", set())
-        assert len(index.sync()) == 20
+        old.setattr(render, "SOURCE_FORMAT", "2")
+        old.setattr(render, "SOURCE", set())
+        assert len(index.sync()) == 21
     # A run that stops keeps what it read, and no file leaves the index meanwhile.
     blob = REPO + "/git/blobs/" + next(iter(github.commits[github.heads[1, "main"]].values()))
     passed, reads = iter(range(12)), []
@@ -415,8 +417,13 @@ def test_source_files_are_read_again_once_and_resume(github, index, monkeypatch)
         with pytest.raises(ApiError) if stops else contextlib.nullcontext():
             index.sync()
         reads.append(sum(path == blob for _, path, _ in github.requests))
-        assert len(index.published) == 20
+        assert len(index.published) == 21
+        # Permissions alone never hide a file that is not read again yet.
+        grants = [grant for batch in index.run("permissions") for grant in batch.documents]
+        assert {grant.root_id for grant in grants if grant.containers} == index.published.keys()
     assert reads == [13, 8, 0]
+    prose = index.published.pop(file_root("prose.md"))
+    assert prose["sections"][0]["text"] == "prose.md\n\nNot read again."
     assert {d["sections"][0]["text"][-7:] for d in index.published.values()} == {"x = 1\r\n"}
 
 
@@ -585,9 +592,10 @@ def test_source_files_keep_their_bytes_in_short_pieces(github, index):
         "minified.js": "var č='🍵';" * 600,
         "one-word.json": "茶" * 3000 + "\n\n\nx",
         "spaces.kt": "a\n" + " \n" * 2000 + "b",
+        "late.php": "\n" * 2100 + "<?php",
         "short.cs": "class Čaj {}",
     }
-    github.branch(1, files | {"blank.go": "\ufeff\r\n \n", "image.png": "x"})
+    github.branch(1, files | {"blank.go": "\ufeff\r\n \n", "main.tf": "x"})
     index.scope["repositories"][0].update(code=True)
     index.sync()
     assert set(index.published) == {file_root(path) for path in files}
@@ -606,7 +614,7 @@ def test_source_files_keep_their_bytes_in_short_pieces(github, index):
             }
             assert text.strip()
             # Only blank space makes a piece longer.
-            assert len(text.rstrip().encode()) <= render.PIECE_BYTES
+            assert len(text.strip().encode()) <= render.PIECE_BYTES
             before += text
         ends = {"crlf.py": "\r\n\r\n", "lines.rs": "\n", "minified.js": ""}.get(path, "")
         assert all(text.endswith(ends) for text in texts)
