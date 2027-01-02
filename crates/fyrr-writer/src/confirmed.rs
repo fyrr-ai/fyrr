@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
 use std::time::Duration;
 
+mod work;
+pub use work::{Note, Work, note, unfinished};
+
 const LIFETIME: i64 = 24 * 60 * 60;
 const LISTED: usize = 20;
 const STORE: &str = "checks.sqlite";
@@ -82,6 +85,8 @@ pub struct Confirmed {
     /// Unix seconds.
     pub started: i64,
     pub ended: Option<i64>,
+    /// Later runs have a higher number, also if the clock moved back in between.
+    pub order: i64,
     pub worktree: String,
     /// Full symbolic ref, or None for a detached HEAD.
     pub branch: Option<String>,
@@ -113,13 +118,19 @@ fn open(project: &Project) -> rusqlite::Result<Connection> {
         thread::sleep(Duration::from_millis(25));
         tries < 1200 && !INTERRUPTED.load(Ordering::Relaxed)
     }))?;
+    // Without this, deleted contents stay in free pages.
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS repository (owner TEXT NOT NULL) STRICT;
+        "PRAGMA secure_delete=ON;
+         CREATE TABLE IF NOT EXISTS repository (owner TEXT NOT NULL) STRICT;
          CREATE TABLE IF NOT EXISTS approved (name TEXT PRIMARY KEY, argv TEXT NOT NULL) STRICT;
          CREATE TABLE IF NOT EXISTS results (
              id TEXT PRIMARY KEY, name TEXT NOT NULL, command TEXT NOT NULL,
              started INTEGER NOT NULL, ended INTEGER, code INTEGER, signal INTEGER,
              worktree TEXT NOT NULL, branch TEXT, revision TEXT, dirty INTEGER, state TEXT
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS notes (
+             worktree TEXT PRIMARY KEY, goal TEXT NOT NULL, question TEXT,
+             noted INTEGER NOT NULL, branch TEXT, revision TEXT
          ) STRICT;",
     )?;
     // Look before writing. Every write waits for the others, and a result must get through.
@@ -141,11 +152,21 @@ fn open(project: &Project) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-fn expire(db: &Connection) -> rusqlite::Result<usize> {
+fn expire(db: &Connection) -> rusqlite::Result<()> {
+    let end = now().timestamp() - LIFETIME;
+    // An expired run takes the earlier ones of its check along, also if they ended
+    // later. Otherwise one that it replaced would count as the last run again.
     db.execute(
-        "DELETE FROM results WHERE coalesce(ended, started) <= ?",
-        [now().timestamp() - LIFETIME],
-    )
+        "DELETE FROM results WHERE EXISTS (
+             SELECT 1 FROM results AS later
+             WHERE later.name = results.name AND later.worktree = results.worktree
+                 AND later.rowid >= results.rowid
+                 AND coalesce(later.ended, later.started) <= ?
+         )",
+        [end],
+    )?;
+    db.execute("DELETE FROM notes WHERE noted <= ?", [end])?;
+    Ok(())
 }
 
 fn outcome(ended: Option<i64>, code: Option<i32>, signal: Option<i32>) -> Outcome {
@@ -164,7 +185,7 @@ pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
     expire(&db)?;
     let results = db
         .prepare(
-            "SELECT name, command, argv, started, ended, code, signal, worktree, branch,
+            "SELECT results.rowid AS run, name, command, argv, started, ended, code, signal, worktree, branch,
                     revision, dirty, state
              FROM results LEFT JOIN approved USING (name) ORDER BY started DESC, results.rowid DESC",
         )?
@@ -178,6 +199,7 @@ pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
                 outcome: outcome(ended, row.get("code")?, row.get("signal")?),
                 started: row.get("started")?,
                 ended,
+                order: row.get("run")?,
                 worktree: row.get("worktree")?,
                 branch: row.get("branch")?,
                 revision: row.get("revision")?,
@@ -187,6 +209,9 @@ pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
             Ok((result, row.get("state")?))
         })?
         .collect::<rusqlite::Result<Vec<(Confirmed, Option<String>)>>>()?;
+    if results.is_empty() {
+        return Ok(Vec::new());
+    }
     // Git may report something else after a wait for the store.
     let current = look(project).ok().map(|look| look.state);
     Ok(results

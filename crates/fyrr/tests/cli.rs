@@ -1450,7 +1450,9 @@ PATH=${PATH#*:} exec git "$@"
     );
     // The brief holds the findings saved last. Its other text decides how many fit.
     let starts_with_newest = |saved: [u32; 8]| {
-        let brief = advice(&session(&repo).1);
+        let (_, brief) = session(&repo);
+        assert!(brief.len() <= 2000, "{brief}");
+        let brief = advice(&brief);
         assert!(brief.len() > 1, "{brief:?}");
         for (finding, n) in brief.iter().zip(saved) {
             assert_eq!(finding["id"], item(n)["id"]);

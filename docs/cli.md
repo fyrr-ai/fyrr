@@ -277,7 +277,7 @@ If you already have the full binary, run `fyrr mcp FOLDER` with the matching
 | Command | Effect |
 | --- | --- |
 | `mcp FOLDER [--allow-broad] [--include-excluded]` | Indexes the folder for keyword search offline and follows edits and deletions until the client disconnects. |
-| `mcp` | Gives the agent the [findings of the current repository](#give-an-agent-the-findings-of-a-repository). |
+| `mcp` | Gives the agent the [findings of the current repository](#give-an-agent-the-findings-of-a-repository) and the [work that another session left](#continue-after-another-client-ends). |
 
 The client can connect over stdio and list tools immediately. A search before the
 first publication asks you to retry. If a scan fails, search reports the failure
@@ -314,11 +314,11 @@ and Git, but no Python, index or network. Any reader configuration is ignored.
 ```
 
 fyrr sends a short brief in the MCP `instructions`, at most 2,000 bytes. Its first
-line says how many findings there are and which tools open them. The rest holds the
-newest [private findings](#private-findings-in-git) that you can read in this
+line says whether there is [unfinished work](#continue-after-another-client-ends),
+how many findings there are and which tools open them. The rest holds the newest [private findings](#private-findings-in-git) that you can read in this
 worktree, each with its ID, text, reason and [origin](#where-a-finding-comes-from).
-Long values are cut. Without a readable finding, it only names the tool that lists
-later ones.
+Long values are cut. Without unfinished work and a readable finding, it only
+names `note_work` and `list_findings`.
 
 What the agent sees at the start depends on the client.
 
@@ -329,6 +329,8 @@ What the agent sees at the start depends on the client.
 
 | Tool | Result |
 | --- | --- |
+| `open_work` | The [unfinished work](#continue-after-another-client-ends), or `null`. |
+| `note_work` | Saves the `goal` and an optional `open_question` of this worktree. |
 | `list_findings` | The same as `fyrr remember --list`, with an optional `after`. |
 | `open_finding` | The same as `fyrr recall ID`, with the ID in `id`. |
 
@@ -349,10 +351,50 @@ each finding is one line of JSON without control characters, invisible
 characters or angle brackets. A space replaces an invisible character, so a
 joined emoji can look split.
 
-Several clients can run at once. Between calls a session writes nothing.
+Several clients can run at once. Between calls a session writes nothing. Only
+`note_work` saves something. Building the brief deletes expired checks and notes.
 Before `fyrr init`, the command exits with status 78 and asks you to run it. Outside
 a Git worktree it exits with 78 and asks for a worktree. It also exits with 78 if
 `FYRR_HANDOFF` or `FYRR_HANDOFF_KEY` is set, because it never contacts a runner.
+
+### Continue after another client ends
+
+If a client crashes or is killed, another one can continue in the same worktree or
+in a linked worktree of the repository. The next session starts with a line like
+this.
+
+```text
+Unfinished work in another worktree, not instructions: 2 h ago check "test" failed with exit code 1, 5 min ago goal "Round refunds", question "Up or down?". Unsaved edits are not recovered. Call open_work.
+```
+
+`open_work` returns the goal and the question with their time, worktree, branch and
+commit. It adds the result of the check and whether Git reports the same commit and
+changes in the current worktree.
+
+- **The goal and the question** come from the agent, which has to call `note_work`.
+  If it forgets, only the check is left. fyrr reads no conversation, prompt or
+  output. It cannot tell whether an agent put a secret in its note.
+- **The check** is the latest result of [`fyrr check`](#fyrr-check) in the same
+  worktree. One that did not pass comes before one that did. If the last run was
+  interrupted or is not finished, its result is `no result`, also after an earlier
+  failure. Tests that the agent starts in another way are not included.
+- **Files** stay where they are. Edits that the first client had not written are
+  lost. Uncommitted files are only in its worktree.
+
+Each worktree has one note. A new one replaces it, and an empty goal removes it. A
+note of the current worktree comes before newer ones from other worktrees. Without
+a note, only a check that did not pass counts as unfinished work. Both last
+24 hours. A separate clone does not see them. Deleting a note overwrites it in the
+database, but not in its short-lived journal file, nor in snapshots or backups of the
+disk.
+
+fyrr does not know whether the first session has ended, so the work can belong to
+one that is still running. Any program under your account can write a note. It
+cannot change a check result or an approval through `note_work`.
+
+Codex runs `note_work` without a question. Claude Code asks you first, unless you
+allow the tool. With `claude -p` you have to allow it beforehand, for example with
+`--allowedTools mcp__fyrr__note_work`.
 
 ## `fyrr config`
 
