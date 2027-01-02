@@ -154,14 +154,15 @@ fn stdin() -> BoundedStdin<tokio::io::Stdin> {
 /// A separate stdio session for the full build. Never part of the reader's
 /// router or service. Runs one blocking call at a time. Another one waits if
 /// `queue` is set and is refused as busy otherwise. The instructions are built
-/// for each reply that holds them.
+/// for each reply that holds them. A call gets the tool, its arguments and the
+/// name that the client gives itself.
 #[cfg(feature = "writer-support")]
 pub async fn serve_tools(
     name: &'static str,
     instructions: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     queue: bool,
     catalog: Value,
-    call: impl Fn(String, Value) -> std::result::Result<Value, Value> + Send + 'static,
+    call: impl Fn(String, Value, Option<String>) -> std::result::Result<Value, Value> + Send + 'static,
 ) -> Result<()> {
     struct Tools<F> {
         name: &'static str,
@@ -182,7 +183,7 @@ pub async fn serve_tools(
     }
     impl<F> ServerHandler for Tools<F>
     where
-        F: Fn(String, Value) -> std::result::Result<Value, Value> + Send + 'static,
+        F: Fn(String, Value, Option<String>) -> std::result::Result<Value, Value> + Send + 'static,
     {
         fn get_info(&self) -> ServerConfig {
             let mut info = ServerConfig::default();
@@ -219,8 +220,13 @@ pub async fn serve_tools(
         async fn call_tool(
             &self,
             request: CallToolRequestParams,
-            _: RequestContext<RoleServer>,
+            context: RequestContext<RoleServer>,
         ) -> std::result::Result<CallToolResponse, rmcp::ErrorData> {
+            let client = context.meta.client_info().map(|client| client.name);
+            let client = client.or_else(|| {
+                let info = context.peer.peer_info()?;
+                Some(info.client_info.name.clone())
+            });
             let call = if self.queue {
                 self.call.clone().lock_owned().await
             } else if let Ok(call) = self.call.clone().try_lock_owned() {
@@ -235,6 +241,7 @@ pub async fn serve_tools(
                 call(
                     request.name.into_owned(),
                     Value::Object(request.arguments.unwrap_or_default()),
+                    client,
                 )
             })
             .await

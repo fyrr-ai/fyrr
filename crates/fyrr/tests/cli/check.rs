@@ -1,4 +1,4 @@
-//! `fyrr check`: approved commands, their confirmed results and interruptions.
+//! `fyrr check`, and what an agent saves and continues through `fyrr mcp`.
 use super::{EXIT_CONFIG, common, text};
 use crate::dense_path::mcp::Mcp;
 use serde_json::{Value, json};
@@ -584,6 +584,124 @@ fn another_client_continues_after_the_first_one_dies() {
     fs::write(&clock, "86400000").unwrap();
     assert!(lab.session(repo, &ahead).2.is_none());
     assert_eq!(kept(), 0);
+}
+
+#[test]
+fn an_agent_saves_a_finding_that_the_user_can_withdraw() {
+    let lab = Lab::new("save-finding");
+    let (repo, linked) = (&lab.repo, &lab.linked);
+    let save = |mcp: &mut Mcp, arguments: &Value| mcp.call("save_finding", arguments.clone());
+    let (mut mcp, line, _) = lab.session(repo, &[]);
+    assert!(line.contains("save_finding"), "{line}");
+    // Codex runs a write without a question if it is declared harmless.
+    mcp.send(json!({"jsonrpc":"2.0","id":"tools","method":"tools/list"}));
+    let tools = mcp.read()["result"]["tools"].take();
+    let tools = tools.as_array().unwrap().iter();
+    let harmless = tools.filter(|tool| tool["annotations"]["destructiveHint"] == false);
+    let harmless: Vec<_> = harmless
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        harmless,
+        ["note_work", "open_work", "list_findings", "open_finding"]
+    );
+    let note = json!({
+        "text":"Platí <dvakrát> 📦","reason":"test","evidence_refs":["čaj/a b.txt"]
+    });
+    let reply = save(&mut mcp, &note)["structuredContent"].take();
+    let id = reply["id"].as_str().unwrap().to_owned();
+    assert_eq!((&reply["saved"], &reply["version"]), (&note, &json!(1)));
+    // The same call again, also from another worktree, is the same finding.
+    let (mut other, line, _) = lab.session(linked, &[]);
+    assert!(line.contains(" at least 1 finding ") && line.contains("save_finding"));
+    for mcp in [&mut mcp, &mut other] {
+        assert_eq!(save(mcp, &note)["structuredContent"]["id"], id);
+    }
+    let found = other.call("open_finding", json!({"id":id}))["structuredContent"].take();
+    assert_eq!(found["text"], note["text"]);
+    assert_eq!(found["origin"]["client"], "fyrr-tests");
+
+    fs::write(lab.sandbox.output().join("outside"), "x").unwrap();
+    std::os::unix::fs::symlink("čaj/a b.txt", repo.join("link")).unwrap();
+    fs::write(repo.join(".env"), "x").unwrap();
+    let with = |key: &str, value: Value| {
+        let mut note = note.clone();
+        note[key] = value;
+        note
+    };
+    for (arguments, code) in [
+        (with("evidence_refs", json!(["../outside"])), "withheld"),
+        (with("evidence_refs", json!(["/etc/hosts"])), "withheld"),
+        (with("evidence_refs", json!(["link"])), "withheld"),
+        (with("evidence_refs", json!([".env"])), "withheld"),
+        (with("evidence_refs", json!([])), "invalid_request"),
+        (
+            with("text", json!("x".repeat(16 * 1024))),
+            "invalid_request",
+        ),
+        (with("text", json!(" ")), "invalid_request"),
+        (with("id", json!("0".repeat(32))), "invalid_request"),
+        (with("expires", json!(1)), "invalid_request"),
+        (with("client", json!("x")), "invalid_request"),
+    ] {
+        let refused = save(&mut mcp, &arguments)["structuredContent"].take();
+        assert_eq!(refused["code"], code, "{arguments}");
+        let next = refused["next"].as_str().unwrap();
+        assert!(next.starts_with("Nothing was saved. "), "{next}");
+    }
+
+    // One function can be cited, and the rest of its file may change.
+    let unsupported = with("evidence_refs", json!(["čaj/a b.txt:x"]));
+    let refused = save(&mut mcp, &unsupported)["structuredContent"].take();
+    assert_eq!(refused["declaration"], "unsupported_language");
+    let function = with("evidence_refs", json!(["pay.py:total"]));
+    let mut ids = Vec::new();
+    for rest in ["", "x = 1\n"] {
+        let code = format!("def total():\n    return 2\n\n\n{rest}");
+        fs::write(repo.join("pay.py"), code).unwrap();
+        ids.push(save(&mut mcp, &function)["structuredContent"]["id"].take());
+    }
+    assert!(ids[0].is_string() && ids[0] == ids[1], "{ids:?}");
+
+    // A client without a handshake names itself in each call.
+    let name = format!("a\u{9b}{}", "ž".repeat(100));
+    mcp.send(json!({
+        "jsonrpc":"2.0","id":"named","method":"tools/call","params":{
+            "name":"save_finding","arguments":with("text", json!("second")),
+            "_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{},
+                "io.modelcontextprotocol/clientInfo":{"name":name,"version":"1"}
+            }
+        }
+    }));
+    let second = mcp.read()["result"]["structuredContent"].take();
+    assert_eq!(second["status"], "saved", "{second}");
+    let list = lab.ok(repo, &["remember", "--list"]);
+    let list: Value = serde_json::from_str(&list).unwrap();
+    let list = list["findings"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    let second = list.iter().find(|finding| finding["id"] == second["id"]);
+    let name = format!("a {}", "ž".repeat(58));
+    assert_eq!(second.unwrap()["origin"]["client"], name);
+
+    // The reply holds the command for the user. Afterwards the same words stay out
+    // for that day, and an expired finding can be saved again.
+    let withdraw = format!("remember --id {id} --withdraw 1");
+    assert!(
+        reply["next"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("`fyrr {withdraw}`"))
+    );
+    lab.ok(linked, &withdraw.split(' ').collect::<Vec<_>>());
+    let refused = save(&mut mcp, &note)["structuredContent"].take();
+    assert_eq!(refused["code"], "withheld");
+    let clock = lab.sandbox.input("clock", "86400000");
+    let later = [("FYRR_TEST_CLOCK_FILE", clock.as_path())];
+    let (mut later, _, _) = lab.session(repo, &later);
+    let again = save(&mut later, &note)["structuredContent"].take();
+    assert!(again["status"] == "saved" && again["id"] != id, "{again}");
 }
 
 #[test]

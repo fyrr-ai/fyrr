@@ -26,7 +26,7 @@ const MAX_GROUP: usize = 8 * 1024;
 /// worker request supplies an actor, state path or access token.
 pub fn open_local() -> Option<impl FnOnce(Value) -> Value> {
     let project = crate::project::open().ok()?;
-    Some(move |request| handle(&project, "local", request))
+    Some(move |request| handle(&project, "local", None, request))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -37,6 +37,9 @@ struct Record {
     worktree_id: String,
     branch: Option<String>,
     revision: String,
+    /// The MCP client that saved it, by the name it gives itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client: Option<String>,
 }
 
 impl Record {
@@ -57,10 +60,14 @@ impl Record {
             let name = name.strip_prefix("refs/heads/").unwrap_or(name);
             name.replace(char::is_control, " ")
         });
-        json!({
+        let mut origin = json!({
             "this_worktree":self.worktree_id == project.worktree_id,
             "branch":branch,"commit":self.revision
-        })
+        });
+        if let Some(client) = &self.client {
+            origin["client"] = json!(client);
+        }
+        origin
     }
 }
 
@@ -73,7 +80,8 @@ struct Request {
 }
 
 enum Action {
-    Remember(Finding),
+    /// With the MCP client that saves it, if one does.
+    Remember(Finding, Option<String>),
     /// One page in ID order without text, or the findings saved last with their
     /// text. Only [`serve`] asks for the newest.
     List {
@@ -86,7 +94,7 @@ enum Action {
     Withdraw(i64),
 }
 
-fn parse(request: Value) -> Option<(Option<String>, Action)> {
+fn parse(request: Value, client: Option<&str>) -> Option<(Option<String>, Action)> {
     let Request { id, argv, body } = serde_json::from_value(request).ok()?;
     let id = match id {
         Value::Null => None,
@@ -110,7 +118,12 @@ fn parse(request: Value) -> Option<(Option<String>, Action)> {
             {
                 return None;
             }
-            Action::Remember(note)
+            // Long enough for a name, and safe on a terminal like a branch.
+            let client = client.map(|name| {
+                let name = name.chars().take(60).collect::<String>();
+                name.replace(char::is_control, " ")
+            });
+            Action::Remember(note, client)
         }
         ["list"] if body.is_null() => Action::List { newest: false },
         ["newest"] if body.is_null() && id.is_none() => Action::List { newest: true },
@@ -133,8 +146,8 @@ fn parse(request: Value) -> Option<(Option<String>, Action)> {
 
 /// The service supplies the initialized project for the current directory.
 /// A local actor must run as the user whose access is checked on disk.
-pub fn handle(project: &Project, actor: &str, request: Value) -> Value {
-    let Some((id, action)) = parse(request) else {
+pub fn handle(project: &Project, actor: &str, client: Option<&str>, request: Value) -> Value {
+    let Some((id, action)) = parse(request, client) else {
         return json!({"error":"invalid_request"});
     };
     if actor.is_empty()
@@ -148,7 +161,7 @@ pub fn handle(project: &Project, actor: &str, request: Value) -> Value {
     }
     let id = match action {
         Action::List { .. } => Some(id.unwrap_or_default()),
-        Action::Remember(_) if id.is_none() => crate::random_hex_16().ok(),
+        Action::Remember(..) if id.is_none() => crate::random_hex_16().ok(),
         _ => id,
     };
     let Some(id) = id else {
@@ -167,7 +180,7 @@ pub fn handle(project: &Project, actor: &str, request: Value) -> Value {
     // Never reconstruct the guard from a restored payload database. Only
     // open brand new files here, as closing a second descriptor on an open
     // database can release SQLite's process-wide locks.
-    if matches!(action, Action::Remember(_)) && matches!(path.try_exists(), Ok(false)) {
+    if matches!(action, Action::Remember(..)) && matches!(path.try_exists(), Ok(false)) {
         for file in [&guard, &path] {
             if create(file).is_err() {
                 return json!({"error":"unavailable"});
@@ -427,7 +440,7 @@ fn decide(
     }
     let hashes = match (&observed, action) {
         // Only the extension in a citation decides this, before any file is read.
-        (None, Action::Remember(note))
+        (None, Action::Remember(note, _))
             if note.evidence_refs.iter().any(|cited| {
                 cited
                     .split_once(':')
@@ -436,9 +449,11 @@ fn decide(
         {
             Err(json!({"error":"withheld","declaration":"unsupported_language"}))
         }
-        (None, Action::Remember(note)) => evidence::revisions(&project.root, &note.evidence_refs)
-            .and_then(|found| found.into_iter().collect::<Result<_, _>>().ok())
-            .ok_or_else(withheld),
+        (None, Action::Remember(note, _)) => {
+            evidence::revisions(&project.root, &note.evidence_refs)
+                .and_then(|found| found.into_iter().collect::<Result<_, _>>().ok())
+                .ok_or_else(withheld)
+        }
         (Some((owner, _, _, Some(checksum))), _)
             if owner == actor && db.table_exists(Some("main"), "findings")? =>
         {
@@ -496,7 +511,7 @@ fn apply(
         return Ok(withheld());
     };
     let Some((owner, version, expires, checksum)) = stored else {
-        let Action::Remember(note) = action else {
+        let Action::Remember(note, client) = action else {
             return Ok(withheld());
         };
         let hashes = match hashes {
@@ -509,6 +524,7 @@ fn apply(
             worktree_id: project.worktree_id.clone(),
             branch: project.branch.clone(),
             revision: revision.clone(),
+            client: client.clone(),
         };
         return save(tx, id, actor, 1, now().timestamp() + LIFETIME, record);
     };
@@ -563,7 +579,7 @@ fn apply(
             reply["origin"] = record.origin(project);
             Ok(reply)
         }
-        Action::Remember(input) if version == 1 && note == input => Ok(saved(id, version)),
+        Action::Remember(input, _) if version == 1 && note == input => Ok(saved(id, version)),
         Action::Replace(v, edit) if *v == version => {
             note.text.clone_from(&edit.text);
             note.reason.clone_from(&edit.reason);
@@ -964,11 +980,14 @@ fn private_scope_and_expiry_survive_reopening() {
         .unwrap()
     };
     let save = || {
-        Action::Remember(Finding {
-            text: "private".into(),
-            reason: "test".into(),
-            evidence_refs: vec!["file".into()],
-        })
+        Action::Remember(
+            Finding {
+                text: "private".into(),
+                reason: "test".into(),
+                evidence_refs: vec!["file".into()],
+            },
+            None,
+        )
     };
     assert_eq!(run("owner", save()), saved(&id, 1));
     let backup = fs::read(&path).unwrap();
@@ -1058,11 +1077,14 @@ fn private_scope_and_expiry_survive_reopening() {
 
     // Everything in a group passes the final check, or the reply starts over.
     fs::write(root.join("shared"), "text").unwrap();
-    let cite = Action::Remember(Finding {
-        text: "private".into(),
-        reason: "test".into(),
-        evidence_refs: vec!["shared".into()],
-    });
+    let cite = Action::Remember(
+        Finding {
+            text: "private".into(),
+            reason: "test".into(),
+            evidence_refs: vec!["shared".into()],
+        },
+        None,
+    );
     let [first, foreign, second] = [(); 3].map(|()| crate::random_hex_16().unwrap());
     decide(&mut db, &project, &owner, &first, &cite).unwrap();
     decide(&mut db, &project, &other, &foreign, &cite).unwrap();
@@ -1132,7 +1154,14 @@ fn private_scope_and_expiry_survive_reopening() {
         };
         let n = all.len() + 1;
         all.push(finding(&id(n), 1, &note));
-        decide(&mut db, &project, &owner, &id(n), &Action::Remember(note)).unwrap();
+        decide(
+            &mut db,
+            &project,
+            &owner,
+            &id(n),
+            &Action::Remember(note, None),
+        )
+        .unwrap();
         let reply = show(&db, &id(1), &|| ()).unwrap();
         assert_eq!(reply, together(&paths, &all[..kept], n > 1), "{n}");
     }

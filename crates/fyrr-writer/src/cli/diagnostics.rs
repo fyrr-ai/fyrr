@@ -26,7 +26,7 @@ pub(super) fn run(path: &Path, explain: bool, issues: fn(&LoadedConfig) -> Vec<I
         None,
         false,
         fyrr_core::mcp::writer_tools(explain),
-        move |name, args| call(&path, explain, issues, &name, &args),
+        move |name, args, _| call(&path, explain, issues, &name, &args),
     );
     if runtime.block_on(service).is_ok() {
         ExitCode::SUCCESS

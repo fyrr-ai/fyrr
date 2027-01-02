@@ -314,11 +314,12 @@ and Git, but no Python, index or network. Any reader configuration is ignored.
 ```
 
 fyrr sends a short brief in the MCP `instructions`, at most 2,000 bytes. Its first
-line says whether there is [unfinished work](#continue-after-another-client-ends),
-how many findings there are and which tools open them. The rest holds the newest [private findings](#private-findings-in-git) that you can read in this
+line names [unfinished work](#continue-after-another-client-ends) or says that there
+are at least N findings, up to 8, and which tools open them. The rest holds the
+newest [private findings](#private-findings-in-git) that you can read in this
 worktree, each with its ID, text, reason and [origin](#where-a-finding-comes-from).
 Long values are cut. Without unfinished work and a readable finding, it only
-names `note_work` and `list_findings`.
+names `note_work`, `save_finding` and `list_findings`.
 
 What the agent sees at the start depends on the client.
 
@@ -333,14 +334,15 @@ What the agent sees at the start depends on the client.
 | `note_work` | Saves the `goal` and an optional `open_question` of this worktree. |
 | `list_findings` | The same as `fyrr remember --list`, with an optional `after`. |
 | `open_finding` | The same as `fyrr recall ID`, with the ID in `id`. |
+| `save_finding` | The same as `fyrr remember`. [Details](#let-an-agent-save-a-finding). |
 
 fyrr builds the brief when the client asks for it, but a client keeps the text
 for the whole session, so a finding in it can become outdated. It tells the
 agent to open a finding by ID before relying on it. Each call checks the
 worktree, the cited files, expiry and withdrawal again. If any check fails,
 `open_finding` returns `withheld` without the text, and with the same `declaration`
-reason as [`fyrr recall`](#cite-one-declaration). To save, correct or withdraw
-a finding, use [`fyrr remember`](#fyrr-remember).
+reason as [`fyrr recall`](#cite-one-declaration). No tool corrects or withdraws a
+finding. Use [`fyrr remember`](#fyrr-remember) for that.
 
 A session stays in the worktree where it started. If its directory moves to
 another worktree or repository, each call returns `configuration_invalid`.
@@ -352,10 +354,37 @@ characters or angle brackets. A space replaces an invisible character, so a
 joined emoji can look split.
 
 Several clients can run at once. Between calls a session writes nothing. Only
-`note_work` saves something. Building the brief deletes expired checks and notes.
+`note_work` and `save_finding` save something. Building the brief deletes expired checks and notes.
 Before `fyrr init`, the command exits with status 78 and asks you to run it. Outside
 a Git worktree it exits with 78 and asks for a worktree. It also exits with 78 if
 `FYRR_HANDOFF` or `FYRR_HANDOFF_KEY` is set, because it never contacts a runner.
+
+### Let an agent save a finding
+
+`save_finding` takes the same `text`, `reason` and `evidence_refs` as
+[`fyrr remember`](#private-findings-in-git), with the same limits and checks. The
+agent cannot choose an ID or a longer life, or cite a file outside the worktree.
+
+The reply holds what was stored and the commands that list, show and withdraw it.
+Ask the agent for them, or run `fyrr remember --list`. The
+[origin](#where-a-finding-comes-from) names the client.
+
+Repeating a call on the same day (UTC) saves nothing new while what it cites is
+unchanged. After you correct or withdraw a finding, the tool also refuses the same
+words on that day until what they cite changes. The agent can use other words.
+
+Claude Code and Codex ask you before each save, unless you allow the tool. Read the
+text first. A file in the repository can try to make an agent save a false finding,
+and later agents in all its worktrees see it for up to 24 hours.
+
+`claude -p` and `codex exec` cannot ask, so they save nothing until you allow the
+tool for good. For Claude Code, add `mcp__fyrr__save_finding` to `permissions.allow`
+in `~/.claude/settings.json`. For Codex, add this to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.fyrr.tools.save_finding]
+approval_mode = "approve"
+```
 
 ### Continue after another client ends
 
@@ -868,6 +897,7 @@ example, a finding from another worktree (formatted here):
 | `this_worktree` | `true` if the finding was saved in the worktree where you run the command. `false` does not tell whether the other worktree still exists. |
 | `branch` | Branch at the time of saving, or `null` for a detached HEAD. A space replaces each control character. |
 | `commit` | Full ID of the commit at the time of saving. |
+| `client` | Name that the MCP client gave itself, up to 60 characters. Only if an agent saved it with [`save_finding`](#let-an-agent-save-a-finding). Nothing proves the name. |
 
 ### Compare findings on the same files
 
