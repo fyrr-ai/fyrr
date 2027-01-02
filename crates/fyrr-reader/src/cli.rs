@@ -318,7 +318,8 @@ pub(crate) fn title(hit: &SearchHit) -> &str {
 }
 
 /// Up to 240 characters of a passage, from its beginning. If the match that a
-/// local hit cites ends later, from up to 80 characters before that match.
+/// local hit cites ends later, from up to 80 characters before that match, or
+/// fewer if a long match needs the room.
 fn preview(excerpt: &Excerpt) -> String {
     let text = excerpt.text.trim_end();
     let skip = |from: usize, chars: usize| {
@@ -332,7 +333,8 @@ fn preview(excerpt: &Excerpt) -> String {
     let mut start = text.len() - text.trim_start().len();
     let mut end = skip(start, 240);
     if to > end {
-        let before = text[..from].char_indices().rev().take(80).last();
+        let room = 240_usize.saturating_sub(text[from..to].chars().count());
+        let before = text[..from].char_indices().rev().take(room.min(80)).last();
         start = before.map_or(from, |(i, _)| i);
         start += text[start..from].find(char::is_whitespace).unwrap_or(0);
         end = skip(start, 240);
@@ -497,6 +499,12 @@ mod tests {
                 format!("{water}čaj\n"),
                 [500, 503],
                 format!("…{}čaj", &water[425..]),
+            ),
+            // A long match takes the room before it.
+            (
+                format!("{}{}omega", "pad ".repeat(75), "alpha ".repeat(32)),
+                [300, 497],
+                format!("…{}{}omega", "pad ".repeat(10), "alpha ".repeat(32)),
             ),
             (
                 "界".repeat(500),
