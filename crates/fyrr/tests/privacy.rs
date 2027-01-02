@@ -68,8 +68,7 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
             .stderr(Stdio::piped());
         command
     };
-    let projects = home.join(".local/state/fyrr/mcp/projects");
-    let repositories = projects.with_file_name("repositories");
+    let repositories = home.join(".local/state/fyrr/mcp/repositories");
     run_git(&repo, &["init", "-q"]);
     let first = init(&subdir).spawn().unwrap();
     let second = init(&repo).output().unwrap();
@@ -77,7 +76,7 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         assert_clean(&sentinels, &output, &sandbox, "init");
         let (stdout, stderr) = common::text(&output);
         assert!(output.status.success(), "{stdout}{stderr}");
-        assert!(stdout.contains("Learning is off"));
+        assert!(stdout.contains("Private state is ready"));
         assert!(stdout.contains("Codex: not found on PATH"));
     }
     let only_child = |path: &Path| {
@@ -86,8 +85,10 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         assert!(entries.next().is_none());
         child
     };
-    let state = only_child(&only_child(&projects));
-    let shared = only_child(&only_child(&repositories));
+    // By the path of the repository, its identity and the random name of the setup.
+    let setup_in = |dir: &Path| only_child(&only_child(&only_child(dir)));
+    let shared = setup_in(&repositories);
+    let state = only_child(&shared);
     assert!(fyrr_storage::is_private_directory(
         &shared.symlink_metadata().unwrap()
     ));
@@ -99,7 +100,10 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     assert!(init(&repo).output().unwrap().status.success());
     assert_eq!(
         metadata.ino(),
-        only_child(&only_child(&projects)).metadata().unwrap().ino()
+        only_child(&setup_in(&repositories))
+            .metadata()
+            .unwrap()
+            .ino()
     );
 
     let refused = |command: &mut Command| {
@@ -137,7 +141,6 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     fs::write(repo.join("code"), "original").unwrap();
     fs::write(linked.join("code"), "different").unwrap();
     // First setup from the detached worktree also binds the primary checkout.
-    // No repeat from a sibling may fill a removed or damaged path slot.
     let isolated = home.join("fresh-state");
     let setup = || {
         init(&linked)
@@ -148,50 +151,36 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     let output = setup();
     assert_clean(&sentinels, &output, &sandbox, "linked init");
     assert!(output.status.success());
-    let slots = isolated.join("fyrr/mcp/projects");
-    assert_eq!(fs::read_dir(&slots).unwrap().count(), 2);
-    let primary = slots.join(state.parent().unwrap().file_name().unwrap());
-    let reservation = only_child(&primary);
-    assert_eq!(reservation.file_name(), state.file_name());
-    assert!(fyrr_storage::is_private_directory(
-        &reservation.symlink_metadata().unwrap()
-    ));
-    // Simulate interruption between the two mkdirs for the last peer.
-    // Only explicit setup can finish publishing the repository.
-    let repository = only_child(&slots.with_file_name("repositories"));
-    let pending = repository.with_extension("pending");
-    fs::rename(&repository, &pending).unwrap();
-    fs::remove_dir(&reservation).unwrap();
-    fs::rename(&primary, primary.with_extension("pending")).unwrap();
+    let slots = isolated.join("fyrr/mcp/repositories");
+    let old = setup_in(&slots);
+    assert_eq!(fs::read_dir(&old).unwrap().count(), 2);
+    // A setup that was interrupted before its last step is completed, but
+    // never publishes memory. Its new name keeps everything of the old one out.
+    let pending = old.with_file_name("pending");
+    fs::rename(&old, &pending).unwrap();
+    let debris = pending.join("memory.sqlite");
+    fs::write(&debris, "old").unwrap();
+    refused(init(&linked).env("XDG_STATE_HOME", &isolated));
+    fs::remove_file(debris).unwrap();
     assert!(setup().status.success());
-    assert!(repository.is_dir() && !pending.exists());
-    assert_eq!(only_child(&primary), reservation);
-
-    fs::remove_dir(&reservation).unwrap();
-    assert!(setup().status.success());
-    assert!(fs::read_dir(&primary).unwrap().next().is_none());
+    let new = setup_in(&slots);
+    assert!(new != old && !pending.exists());
+    // A repeat does not fill a record that is missing for another worktree.
+    let primary = new.join(state.file_name().unwrap());
     fs::remove_dir(&primary).unwrap();
     assert!(setup().status.success());
+    assert_eq!(setup_in(&slots), new);
     assert!(!primary.exists());
-    fs::remove_dir(only_child(&repository)).unwrap();
+    // A second setup beside it, for example from a backup, is not chosen.
+    fs::create_dir(&old).unwrap();
     refused(init(&linked).env("XDG_STATE_HOME", &isolated));
-    fs::remove_dir(&repository).unwrap();
-    refused(init(&linked).env("XDG_STATE_HOME", &isolated));
-    fs::set_permissions(&linked, fs::Permissions::from_mode(0o000)).unwrap();
-    let missing = init(&repo)
-        .env("XDG_STATE_HOME", &isolated)
-        .output()
-        .unwrap();
-    fs::set_permissions(&linked, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(missing.status.code(), Some(78));
-    refused(init(&repo).env("XDG_STATE_HOME", &isolated));
-    assert!(!repository.exists() && !primary.exists());
+    fs::remove_dir(&old).unwrap();
 
     let first = init(&linked).spawn().unwrap();
     assert!(init(&repo).output().unwrap().status.success());
     assert!(first.wait_with_output().unwrap().status.success());
-    assert_eq!(fs::read_dir(&projects).unwrap().count(), 2);
-    assert_eq!(only_child(&only_child(&repositories)), shared);
+    assert_eq!(setup_in(&repositories), shared);
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 2);
     fs::write(shared.join("record"), "kept").unwrap();
     let copy = home.join("copy");
     fs::create_dir(&copy).unwrap();
@@ -203,33 +192,15 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     assert_eq!(fs::read_to_string(shared.join("record")).unwrap(), "kept");
     run_git(&repo, &["clone", "-q", "--local", ".", "../clone"]);
     let clone = home.join("clone");
-    // The other repository can use its own root, but cannot take the
-    // removed linked worktree's binding, even if the inode is recycled.
+    // Another repository can use the path of the removed worktree. It gets
+    // its own state.
     run_git(&clone, &["worktree", "add", "-q", "--detach", "../linked"]);
-    // Interrupted just before publishing the old sibling. Keep the
-    // reservation intact, but let the new repository use its other trees.
-    let old = only_child(&slots);
-    let staged = old.with_extension("pending");
-    fs::rename(&old, &staged).unwrap();
-    let identity = only_child(&staged);
-    let debris = identity.join("unexpected");
-    fs::write(&debris, "keep").unwrap();
-    refused(init(&clone).env("XDG_STATE_HOME", &isolated));
-    fs::remove_file(debris).unwrap();
-    let output = init(&clone)
-        .env("XDG_STATE_HOME", &isolated)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{:?}", common::text(&output));
-    refused(init(&linked).env("XDG_STATE_HOME", &isolated));
-    assert_eq!(only_child(&staged), identity);
-    assert!(!old.exists());
     fs::set_permissions(&linked, fs::Permissions::from_mode(0o000)).unwrap();
     let fresh = init(&clone).output().unwrap();
     fs::set_permissions(&linked, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(fresh.status.success(), "{:?}", common::text(&fresh));
-    assert!(init(&clone).output().unwrap().status.success());
-    refused(&mut init(&linked));
+    assert!(init(&linked).output().unwrap().status.success());
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 3);
     run_git(&clone, &["worktree", "remove", "../linked"]);
     assert_eq!(fs::read_dir(&repositories).unwrap().count(), 2);
     // Even an ineligible sibling must stay outside the state directory.
@@ -258,7 +229,6 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     fs::create_dir(&repo).unwrap();
     run_git(&repo, &["init", "-q"]);
     refused(&mut init(&repo));
-    assert_eq!(fs::read_dir(&projects).unwrap().count(), 3);
     run_git(&home, &["init", "-q"]);
     refused(&mut init(&home));
     refused(&mut init(&home.join(".git")));
@@ -278,6 +248,10 @@ fn init_connects_clients_with_their_own_commands() {
     const ADD: [&str; 2] = [
         "claude mcp add --scope local fyrr -- fyrr mcp",
         "codex mcp add fyrr -- fyrr mcp",
+    ];
+    const REMOVE: [&str; 2] = [
+        "claude mcp remove --scope local fyrr",
+        "codex mcp remove fyrr",
     ];
     let sandbox = Sandbox::new("init-clients");
     let mut sentinels = Sentinels::new();
@@ -310,7 +284,9 @@ fn init_connects_clients_with_their_own_commands() {
         // It fails after it wrote the entry, and its message quotes a setting.
         let text = format!(
             "#!/bin/sh\necho \"{name} $*\" >> \"$HOME/calls\"; echo {secret} | /usr/bin/tee /dev/stderr\n\
-             [ -e \"$HOME/{name}.none\" ] || /bin/cp \"$HOME/{name}.good\" \"$HOME/{file}\"; exit 1\n"
+             [ -e \"$HOME/{name}.none\" ] || case $2 in\n\
+             add) /bin/cp \"$HOME/{name}.good\" \"$HOME/{file}\" ;;\n\
+             remove) /bin/rm \"$HOME/{file}\" ;;\nesac\nexit 1\n"
         );
         script(&bin.join(name), &text);
     }
@@ -332,8 +308,8 @@ fn init_connects_clients_with_their_own_commands() {
     run_git(&["init", "-q"]);
     run_git(&["commit", "-q", "--allow-empty", "-m", "1"]);
     run_git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
-    // The output and every call of a client.
-    let init = |path: &str, args: &[&str]| {
+    // The exit code, the output and every call of a client.
+    let run = |path: &str, args: &[&str]| {
         let _ = fs::remove_file(home.join("calls"));
         let output = command(&fyrr, &repo.join("sub/leaf"), path)
             .arg("init")
@@ -341,10 +317,15 @@ fn init_connects_clients_with_their_own_commands() {
             .output();
         let output = output.unwrap();
         let (stdout, stderr) = common::text(&output);
-        assert!(output.status.success(), "{stdout}{stderr}");
         assert!(sentinels.found_in(&(stdout.clone() + &stderr)).is_empty());
         let calls = fs::read_to_string(home.join("calls")).unwrap_or_default();
-        (stdout, calls.lines().map(str::to_owned).collect::<Vec<_>>())
+        let calls: Vec<_> = calls.lines().map(str::to_owned).collect();
+        (output.status.code(), stdout, calls)
+    };
+    let init = |path: &str, args: &[&str]| {
+        let (code, shown, calls) = run(path, args);
+        assert_eq!(code, Some(0), "{shown}");
+        (shown, calls)
     };
     let reset = || {
         for file in [
@@ -383,9 +364,10 @@ fn init_connects_clients_with_their_own_commands() {
 
     // One client cannot be connected. Its entry and settings stay, the other one connects.
     let [other, codex_other] = [entry, CODEX].map(|text| text.replace("mcp\"]", "other\"]"));
+    let foreign = project(&other);
     let broken = format!("token = {secret}");
     for (file, text, why) in [
-        (".claude.json", project(&other), "another entry"),
+        (".claude.json", foreign.clone(), "another entry"),
         (".claude.json", other.clone(), "another entry"),
         (
             ".claude.json",
@@ -415,6 +397,8 @@ fn init_connects_clients_with_their_own_commands() {
         fs::write(home.join(file), &text).unwrap();
         let (shown, _) = init(path, &["--yes"]);
         assert!(shown.contains(why), "{why}: {shown}");
+        // Codex reads no `.mcp.json`.
+        assert!(!file.contains("codex") || !shown.contains(".mcp.json"));
         assert_eq!(shown.matches(": connected\n").count(), 1, "{shown}");
         assert_eq!(fs::read_to_string(home.join(file)).unwrap(), text);
     }
@@ -453,6 +437,130 @@ fn init_connects_clients_with_their_own_commands() {
         assert!(!calls.concat().contains("claude"));
     }
 
+    // `--remove` takes back its own entries and names every other one.
+    let bare = home.join("bare");
+    fs::create_dir(&bare).unwrap();
+    symlink(bin.join("git"), bare.join("git")).unwrap();
+    let all = ["--remove", "--yes", "--delete-data"];
+    let (claude, codex) = (project(entry), CODEX.to_owned());
+    for (claude, codex, path, args, code, expected, why) in [
+        (
+            &claude,
+            &codex,
+            path,
+            &all[..1],
+            2,
+            &[][..],
+            "ALL repositories",
+        ),
+        (
+            &claude,
+            &codex,
+            path,
+            &all,
+            0,
+            &REMOVE,
+            "Codex: not connected\n",
+        ),
+        (
+            &foreign,
+            &codex,
+            path,
+            &all,
+            0,
+            &REMOVE[1..],
+            "another entry",
+        ),
+        (
+            &claude,
+            &codex_other,
+            path,
+            &all,
+            0,
+            &REMOVE[..1],
+            "another entry",
+        ),
+        (
+            &entry.into(),
+            &codex,
+            path,
+            &all,
+            0,
+            &REMOVE[1..],
+            "your own entry",
+        ),
+        (&broken, &codex, path, &all, 1, &REMOVE[1..], "cannot tell"),
+        (
+            &claude,
+            &format!("{CODEX}enabled = false"),
+            path,
+            &all,
+            0,
+            &REMOVE,
+            "Codex: not connected by fyrr. It has fyrr disabled",
+        ),
+        (
+            &claude,
+            &codex,
+            bare.to_str().unwrap(),
+            &all,
+            1,
+            &[],
+            "still there",
+        ),
+    ] {
+        reset();
+        fs::write(home.join(".claude.json"), claude).unwrap();
+        fs::write(home.join(".codex/config.toml"), codex).unwrap();
+        let (status, shown, calls) = run(path, args);
+        assert_eq!(
+            (status, &*calls),
+            (
+                Some(code),
+                &*expected.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>()
+            ),
+            "{shown}"
+        );
+        assert!(shown.contains(why), "{why}: {shown}");
+        // What no command removed is still the same file.
+        for (file, text, command) in [
+            (".claude.json", claude, REMOVE[0]),
+            (".codex/config.toml", codex, REMOVE[1]),
+        ] {
+            let left = fs::read_to_string(home.join(file)).ok();
+            assert_eq!(
+                left.as_ref(),
+                (!expected.contains(&command)).then_some(text)
+            );
+        }
+    }
+    reset();
+    init(path, &["--yes"]);
+    fs::write(home.join("claude.none"), "").unwrap();
+    let (code, shown, calls) = run(path, &all);
+    assert_eq!((code, calls.len()), (Some(1), 2), "{shown}");
+    assert!(shown.contains("Claude Code: still connected"), "{shown}");
+
+    let in_terminal = |args: &[&str]| {
+        let (master, slave) = crate::cli::check::pty();
+        let mut command = command(&fyrr, &repo, path);
+        command.args(args).stdin(slave.try_clone().unwrap());
+        (master, command.stdout(slave).spawn().unwrap())
+    };
+    // Each client has its own question, and no is the default.
+    fs::remove_file(home.join("claude.none")).unwrap();
+    for (replies, expected) in [("y\n\n\n", &REMOVE[..1]), ("\ny\n\n", &REMOVE[1..])] {
+        reset();
+        init(path, &["--yes"]);
+        fs::remove_file(home.join("calls")).unwrap();
+        let (mut master, mut child) = in_terminal(&["init", "--remove"]);
+        master.write_all(replies.as_bytes()).unwrap();
+        let _ = master.read_to_end(&mut Vec::new());
+        assert!(child.wait().unwrap().success());
+        let calls = fs::read_to_string(home.join("calls")).unwrap();
+        assert_eq!(calls.lines().collect::<Vec<_>>(), expected);
+    }
+
     // On a terminal one answer decides. An entry or another file can appear while it waits.
     for (reply, appears, expected) in [
         ("\x04", ".claude/other", &ADD[..0]),
@@ -461,13 +569,7 @@ fn init_connects_clients_with_their_own_commands() {
     ] {
         reset();
         let _ = fs::remove_file(home.join("calls"));
-        let (mut master, slave) = crate::cli::check::pty();
-        let mut child = command(&fyrr, &repo, path)
-            .arg("init")
-            .stdin(slave.try_clone().unwrap())
-            .stdout(slave)
-            .spawn()
-            .unwrap();
+        let (mut master, mut child) = in_terminal(&["init"]);
         let (mut seen, mut byte) = (Vec::new(), [0]);
         while !seen.ends_with(b"[y/N] ") {
             master.read_exact(&mut byte).unwrap();

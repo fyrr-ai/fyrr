@@ -97,9 +97,15 @@ enum Command {
     /// Set up private findings for the worktrees of this Git repository and connect Claude Code and Codex. Does not index files.
     #[cfg(feature = "writer")]
     Init {
-        /// Connect the clients without asking. The Codex entry applies to all repositories.
+        /// Connect or disconnect the clients without asking. The Codex entry applies to all repositories.
         #[arg(long)]
         yes: bool,
+        /// Disconnect the clients, then delete the private data of this repository. Asks before each step.
+        #[arg(long)]
+        remove: bool,
+        /// Delete the private data without asking. It cannot be restored.
+        #[arg(long, requires = "remove")]
+        delete_data: bool,
     },
     /// Run a command that you approved once by name, and keep its result for 24 hours.
     #[cfg(feature = "writer")]
@@ -220,7 +226,13 @@ fn main() -> ExitCode {
             fyrr_reader::cli::run(&ReaderCommand::Search(args.clone()), &cli.config)
         }
         #[cfg(feature = "writer")]
-        Command::Init { yes } => fyrr_writer::project::init(*yes),
+        Command::Init {
+            yes,
+            remove: true,
+            delete_data,
+        } => fyrr_writer::project::remove(*yes, *delete_data),
+        #[cfg(feature = "writer")]
+        Command::Init { yes, .. } => fyrr_writer::project::init(*yes),
         #[cfg(feature = "writer")]
         Command::Check(args) => fyrr_writer::confirmed::run(args),
         #[cfg(feature = "writer")]

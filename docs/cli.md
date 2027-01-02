@@ -81,17 +81,17 @@ times. Setup skips siblings with non-UTF-8 paths.
 
 | Command | Effect |
 | --- | --- |
-| `init` | Creates or checks the private directories that [`fyrr remember`](#private-findings-in-git) and `fyrr recall` need. Learning stays off. |
+| `init` | Creates or checks the private directories that [`fyrr remember`](#private-findings-in-git) and `fyrr recall` need. |
 | `init --yes` | Also [connects Claude Code and Codex](#connect-claude-code-and-codex) without a question. |
+| `init --remove [--yes] [--delete-data]` | [Disconnects the clients and deletes the private data](#remove-fyrr) of this repository, each after its own question. |
 
 Run `fyrr init` once for a new repository. This also reserves private
 directories for your existing, readable linked worktrees with verified
-local commits. They share repository state under
-`$XDG_STATE_HOME/fyrr/mcp/repositories`. Each has its own directory under
-`$XDG_STATE_HOME/fyrr/mcp/projects`. If setup stops midway, rerun
+local commits. They share one directory under
+`$XDG_STATE_HOME/fyrr/mcp/repositories`. If setup stops midway, rerun
 `fyrr init` from any of those worktrees. Reads never register worktrees or
-restore removed directories. For an older setup or a worktree added later,
-run `fyrr init` in that worktree.
+restore removed directories. For a worktree added later, run `fyrr init` in
+that worktree.
 
 Removing a linked worktree leaves your [private findings](#fyrr-remember)
 in the shared directory. A separate clone at a new path gets its own
@@ -99,12 +99,11 @@ repository state.
 
 Keep the state directory (by default `~/.local/state`) outside the worktrees.
 Setup refuses your home directory and its parents as worktree roots. If
-another directory replaces the worktree or Git common directory at the same
-path, setup refuses to reuse its state. This includes deleting and recreating
-a worktree at the same path. A stale sibling at that path does not block
-setup in another checkout. Moving a repository and running
-`git worktree repair` does not transfer its state. Restore the original
-directory or choose a new path for the new checkout.
+another directory replaces the Git common directory at the same path, setup
+refuses to reuse its state. Restore the original directory or choose a new path
+for the new checkout. Moving a repository and running `git worktree repair`
+does not transfer its state. A new worktree at the path of a removed one needs
+its own `fyrr init`.
 
 The device, inode and creation time of both directories must stay stable.
 On OverlayFS, the first write to a checkout in an image layer can copy a
@@ -160,8 +159,48 @@ can quote your settings. The other client still connects and the exit code
 stays 0. fyrr stops a client that hangs, but not the processes that the client
 started.
 
-To disconnect, run `claude mcp remove --scope local fyrr` in the repository or
-`codex mcp remove fyrr`.
+### Remove fyrr
+
+Run `fyrr init --remove` in any worktree of the repository. It asks up to three
+questions, and the default answer to each is no.
+
+| Question | Without a terminal | Effect |
+| --- | --- | --- |
+| Disconnect Claude Code? | `--yes` | Runs `claude mcp remove --scope local fyrr` for this repository and its linked worktrees. |
+| Disconnect Codex? | `--yes` | Runs `codex mcp remove fyrr`. Codex then starts without fyrr in **all repositories**. |
+| Delete the private data? | `--delete-data` | Deletes the findings, approved commands, check results and notes of unfinished work of this repository. **fyrr cannot restore them.** |
+
+Before the last question you see how much there is and every worktree that Git
+lists, also one that is not reachable now. If any of this changes before you
+answer, nothing is deleted. The same applies if the directory holds a file that
+fyrr did not create, for example your own copy of a store. The output names it.
+
+`--yes` does not answer that question, because `fyrr init` can connect a client
+again but cannot bring a finding back. Use both flags to remove everything in a
+script.
+
+fyrr removes only an entry named `fyrr` that starts `fyrr mcp`, and only where
+`fyrr init` adds it. Any other entry stays, and the output names its file. The
+data of other repositories stays too. A later `fyrr init` starts empty under a
+new random name. A session, check or question that is still open belongs to the
+old setup and saves nothing in the new one. If the removal is interrupted, run
+it or `fyrr init` again. Both finish it.
+
+fyrr does not delete your backups. Single files from one bring nothing back in a
+new setup. Putting back the whole state directory, or the whole directory of
+this repository, does: findings that have not expired, check results and
+approved commands work again.
+
+The exit code is 0 if nothing is left to do or you answered no, 2 if a question
+needs a flag, 1 if a client is still connected, its settings cannot be read or
+the data changed before you answered, and 78 outside a Git worktree or if the
+data cannot be deleted. After a failure, run the command again.
+
+To remove fyrr completely, run this in each repository. Then uninstall the
+binary, for example with `uv tool uninstall fyrr`, and delete what is left in
+`~/.local/state/fyrr` or `$XDG_STATE_HOME/fyrr`. That directory also holds the
+indexes of [`fyrr mcp FOLDER`](#fyrr-mcp) and the data of repositories that you
+deleted or replaced before. Git and your repositories are not changed.
 
 ## `fyrr approve`
 
@@ -273,7 +312,8 @@ are not compared either. Repeat the check where that matters.
 
 The private `checks.sqlite` belongs to one repository and your account. fyrr
 refuses a copy from another clone, a link or a file that others can access. You can
-replace an approval, but not remove it.
+replace an approval. Only [`fyrr init --remove`](#remove-fyrr) deletes one, with
+all other data of the repository.
 
 ## `fyrr mcp`
 

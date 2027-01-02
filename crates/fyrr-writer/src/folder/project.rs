@@ -7,21 +7,21 @@ use rustix::fs::{Access, access};
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod clients;
+mod remove;
+pub use remove::remove;
 
-/// The current worktree and its private, user-owned state directory.
+/// The current worktree and the private state of its repository.
 #[derive(Debug)]
 pub struct Project {
     pub root: PathBuf,
-    /// State private to this worktree.
-    pub state: PathBuf,
-    /// Repository state shared with other verified worktrees.
+    /// State of this setup, shared with the other verified worktrees.
     pub shared: PathBuf,
     pub worktree_id: String,
     /// Full symbolic ref, or None for a detached HEAD.
@@ -90,13 +90,6 @@ impl Identity {
             path: root.path,
             key,
         })
-    }
-
-    fn verify(&self) -> io::Result<()> {
-        if Self::open(&self.path)? != *self {
-            return Err(changed());
-        }
-        Ok(())
     }
 }
 
@@ -251,8 +244,8 @@ fn directory(path: &Path, create: bool) -> io::Result<()> {
 }
 
 fn slot(parent: &Path, path: &Path) -> PathBuf {
-    // Lock by path, independently of inode. A replacement at the same path
-    // must not acquire either the old state or a second, silent binding.
+    // Named by path, independently of inode. A replacement at the same path
+    // must not acquire either the old state or a second, silent setup.
     let key = digest_json(path, Json::Compact);
     parent.join(key.trim_start_matches("sha256:"))
 }
@@ -280,44 +273,39 @@ pub(crate) fn writable(path: &Path) -> io::Result<()> {
     })
 }
 
-fn bind(binding: &Path, source: &Identity, id: &str, create: bool) -> io::Result<PathBuf> {
-    directory(binding, create)?;
-    let lock = lock_directory(binding)?;
-    source.verify()?;
-    let state = binding.join(id);
-    for entry in fs::read_dir(binding)? {
-        if entry?.path() != state {
-            return Err(changed());
-        }
-    }
-    directory(&state, create)?;
-    access(&state, Access::READ_OK | Access::EXEC_OK).map_err(|error| {
-        io::Error::other(format!("cannot read the private state {state:?}: {error}"))
-    })?;
-    writable(&state)?;
-    if create {
-        // Staging contains only an empty identity directory. Never publish
-        // old memory or an index found under an unfinished name.
-        if fs::read_dir(&state)?.next().is_some() {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        lock.sync_all()?;
-    }
-    source.verify()?;
-    Ok(state)
+/// The paths in a private directory, or none if it is missing.
+fn children(path: &Path) -> io::Result<Vec<PathBuf>> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        result => result?,
+    };
+    directory(path, false)?;
+    fs::read_dir(path)?.map(|entry| Ok(entry?.path())).collect()
 }
 
-// Under the setup lock, publish both levels together. An interrupted mkdir
-// leaves a private staging directory, never an ambiguous empty live slot.
-fn reserve(projects: &Path, root: &Identity, id: &str) -> io::Result<()> {
-    let active = slot(projects, &root.path);
-    if !active.try_exists()? {
-        let pending = active.with_extension("pending");
-        bind(&pending, root, id, true)?;
-        fs::rename(pending, active)?;
-        File::open(projects)?.sync_all()?;
+const PENDING: &str = "pending";
+
+/// The directory of the current setup, if there is one. Its random name keeps
+/// processes and files of an earlier setup out: they know another path, and the
+/// stores are bound to theirs.
+fn current(active: &Path, id: &str) -> io::Result<Option<PathBuf>> {
+    if children(active)?.iter().any(|path| !path.ends_with(id)) {
+        return Err(changed());
     }
-    Ok(())
+    let mut setups = children(&active.join(id))?;
+    setups.retain(|path| !path.ends_with(PENDING));
+    if setups.len() > 1 || setups.iter().any(|path| directory(path, false).is_err()) {
+        return Err(io::Error::other(
+            "the private state is damaged or from an earlier build. Run `fyrr init --remove`, which deletes its findings, then `fyrr init`",
+        ));
+    }
+    Ok(setups.pop())
+}
+
+/// The directory of a repository, by its path and then by its identity.
+fn place<'a>(common: &'a Identity, base: &Path) -> (PathBuf, &'a str) {
+    let active = slot(&base.join("repositories"), &common.path);
+    (active, common.key.trim_start_matches("sha256:"))
 }
 
 fn tree_id(repository: &str, root: &Identity) -> String {
@@ -325,46 +313,10 @@ fn tree_id(repository: &str, root: &Identity) -> String {
     id.trim_start_matches("sha256:").to_owned()
 }
 
-// Under the setup lock, an interrupted sibling registration can belong
-// to an older checkout. Leave only well-formed foreign reservations alone.
-// The current tree always goes through reserve and must match its binding.
-fn foreign_reservation(projects: &Path, peer: &Identity, id: &str) -> io::Result<bool> {
-    let pending = slot(projects, &peer.path).with_extension("pending");
-    if !pending.try_exists()? {
-        return Ok(false);
-    }
-    directory(&pending, false)?;
-    let mut entries = fs::read_dir(&pending)?;
-    let Some(entry) = entries.next().transpose()? else {
-        return Ok(false);
-    };
-    let name = entry.file_name();
-    if name == id {
-        return Ok(false);
-    }
-    directory(&entry.path(), false)?;
-    if name.len() != id.len()
-        || !name.as_bytes().iter().all(u8::is_ascii_hexdigit)
-        || entries.next().transpose()?.is_some()
-        || fs::read_dir(entry.path())?.next().transpose()?.is_some()
-    {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    Ok(true)
-}
-
-// Only the first explicit repository setup may reserve additional private
-// bindings. Never infer consent from a missing directory on a read. Even an
-// empty path slot (removed worktree state) must not be filled by another tree.
-fn register_linked(
-    home: &Path,
-    projects: &Path,
-    common: &Identity,
-    current: &Identity,
-    list: &[u8],
-) -> io::Result<()> {
+// Only the first explicit repository setup also covers the other worktrees.
+fn register_linked(home: &Path, shared: &Path, common: &Identity, list: &[u8]) -> io::Result<()> {
     for path in paths(list) {
-        if path == current.path || !path.is_absolute() || home.starts_with(path) {
+        if !path.is_absolute() || home.starts_with(path) {
             continue;
         }
         // Git can list prunable, inaccessible and foreign checkouts. Do not
@@ -382,15 +334,13 @@ fn register_linked(
         {
             continue;
         }
-        let id = tree_id(&common.key, &peer);
-        if !foreign_reservation(projects, &peer, &id)? {
-            reserve(projects, &peer, &id)?;
-        }
+        directory(&shared.join(tree_id(&common.key, &peer)), true)?;
     }
     Ok(())
 }
 
-fn resolve(create: bool) -> io::Result<Project> {
+/// The home and current directory, the worktree and the Git common directory.
+fn here() -> io::Result<(PathBuf, PathBuf, Identity, Identity)> {
     let home = env::home_dir()
         .ok_or(ErrorKind::InvalidInput)?
         .canonicalize()?;
@@ -403,119 +353,128 @@ fn resolve(create: bool) -> io::Result<Project> {
             "run in a readable Git worktree with Git 2.36 or newer on PATH. The root cannot be your home directory or its parent",
         )
     })?;
+    Ok((home, cwd, root, common))
+}
+
+fn resolve(create: bool) -> io::Result<Project> {
+    let (home, cwd, root, common) = here()?;
     let base = state_base(&home);
     if create {
         head(&home, &root, &registered(&home, &cwd, &base)?)?;
     }
     directory(&base, create)?;
     let base = base.canonicalize()?;
-    let repository = &common.key;
-    let worktree_id = tree_id(repository, &root);
+    let worktree_id = tree_id(&common.key, &root);
     let repositories = base.join("repositories");
-    let projects = base.join("projects");
     directory(&repositories, create)?;
-    directory(&projects, create)?;
-    let active = slot(&repositories, &common.path);
-    let pending = active.with_extension("pending");
-    let id = repository.trim_start_matches("sha256:");
-    // Serialize explicit registrations. Reads require both published bindings
-    // and never wait for the registration of an unrelated repository.
-    let setup = create.then(|| lock_directory(&repositories)).transpose()?;
+    let (active, id) = place(&common, &base);
+    // Serialize setups and removals. Reads never wait for them.
+    let lock = create.then(|| lock_directory(&repositories)).transpose()?;
     if create && worktree(&home, &cwd)? != (root.clone(), common.clone()) {
         return Err(changed());
     }
-    let publish = if let Some(lock) = &setup
-        && !active.try_exists()?
-    {
-        let list = registered(&home, &cwd, &base)?;
-        head(&home, &root, &list)?;
-        // Existing worktree bindings without a matching pending setup
-        // indicate removed repository state, not a first initialization.
-        if !pending.join(id).try_exists()? {
-            for path in paths(&list).filter(|path| path.to_str().is_some()) {
-                let binding = slot(&projects, path);
-                if !binding.try_exists()? {
-                    continue;
-                }
-                if path == root.path {
-                    bind(&binding, &root, &worktree_id, false)?;
-                } else {
-                    // Even an unreadable directory can prove ownership of
-                    // a surviving binding. A stale path alone cannot.
-                    let Some(peer) =
-                        Root::open(path).and_then(|root| Identity::identify(root).ok())
-                    else {
-                        continue;
-                    };
-                    if !binding.join(tree_id(repository, &peer)).try_exists()? {
-                        continue;
-                    }
-                }
-                return Err(io::Error::other(
-                    "repository state is missing. Restore the original state before running init",
-                ));
+    let setup = current(&active, id)?;
+    let staged = active.join(id).join(PENDING);
+    let shared = match &setup {
+        Some(setup) => setup,
+        None if create => {
+            remove::finish(&active)?;
+            // An interrupted setup holds only empty directories. Never publish
+            // old memory found under an unfinished name.
+            for record in children(&staged)? {
+                fs::remove_dir(record)?;
             }
+            directory(&staged, true)?;
+            register_linked(&home, &staged, &common, &registered(&home, &cwd, &base)?)?;
+            &staged
         }
-        bind(&pending, &common, id, true)?;
-        lock.sync_all()?;
-        register_linked(&home, &projects, &common, &root, &list)?;
-        Some(lock)
-    } else {
-        bind(&active, &common, id, false)?;
-        None
+        None => return Err(ErrorKind::NotFound.into()),
     };
-    if create {
-        reserve(&projects, &root, &worktree_id)?;
-    }
-    let state = bind(&slot(&projects, &root.path), &root, &worktree_id, false)?;
-    // Either binding lock can block. Recheck Git's links after waiting.
+    // Each worktree has a directory in the setup.
+    directory(&shared.join(&worktree_id), create)?;
+    access(shared, Access::READ_OK | Access::EXEC_OK).map_err(|error| {
+        io::Error::other(format!("cannot read the private state {shared:?}: {error}"))
+    })?;
+    writable(shared)?;
+    // The lock can block. Recheck Git's links after waiting.
     if env::current_dir()? != cwd || worktree(&home, &cwd)? != (root.clone(), common.clone()) {
         return Err(changed());
     }
     let list = registered(&home, &cwd, &base)?;
     let (branch, revision) = head(&home, &root, &list)?;
-    if let Some(lock) = publish {
-        fs::rename(&pending, &active)?;
-        lock.sync_all()?;
+    let shared = if let Some(setup) = setup {
+        setup
+    } else {
+        let name = crate::random_hex_16().map_err(io::Error::other)?;
+        let setup = staged.with_file_name(name);
+        fs::rename(&staged, &setup)?;
+        setup
+    };
+    if lock.is_some() {
+        for path in shared.ancestors().take(4) {
+            File::open(path)?.sync_all()?;
+        }
     }
     Ok(Project {
         root: root.path,
-        state,
-        shared: active.join(id),
+        shared,
         worktree_id,
         branch,
         revision,
     })
 }
 
-/// Revalidate the binding without initializing a missing project.
+/// Revalidate the setup without initializing a missing one.
 pub fn open() -> io::Result<Project> {
     resolve(false)
 }
 
+/// Whether the person agrees, which `yes` answers in advance. None if nobody can
+/// be asked.
+#[allow(clippy::print_stdout)]
+fn ask(question: &str, yes: bool) -> Option<bool> {
+    if yes {
+        return Some(true);
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return None;
+    }
+    print!("{question} [y/N] ");
+    let mut answer = String::new();
+    let _ = io::stdout().flush();
+    // Ctrl-D leaves the cursor behind the question.
+    if matches!(io::stdin().read_line(&mut answer), Ok(0)) {
+        println!();
+    }
+    Some(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+#[allow(clippy::print_stderr)]
+fn refused(error: &io::Error) -> ExitCode {
+    if error.kind() == ErrorKind::Other {
+        eprintln!("error: {error}");
+    } else {
+        eprintln!(
+            "error: check that your state directory is private, writable and outside the worktree"
+        );
+    }
+    ExitCode::from(exit::CONFIG)
+}
+
 /// Prepare local state without starting a writer, then offer to connect the
 /// installed clients. `yes` connects them without asking.
-#[allow(clippy::print_stdout, clippy::print_stderr)]
+#[allow(clippy::print_stdout)]
 pub fn init(yes: bool) -> ExitCode {
     match resolve(true) {
         Ok(project) => {
             println!(
                 "Private state is ready. Use `fyrr remember` and `fyrr recall` to share findings\n\
                  between the worktrees of this repository. Each finding lasts 24 hours.\n\
-                 Learning is off. Setup does not index files."
+                 Setup does not index files."
             );
             clients::connect(yes, &project.root);
             ExitCode::SUCCESS
         }
-        Err(error) => {
-            if error.kind() == ErrorKind::Other {
-                eprintln!("error: {error}");
-            } else {
-                eprintln!(
-                    "error: check that your state directory is private, writable and outside the worktree"
-                );
-            }
-            ExitCode::from(exit::CONFIG)
-        }
+        Err(error) => refused(&error),
     }
 }

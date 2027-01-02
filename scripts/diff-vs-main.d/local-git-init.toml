@@ -48,4 +48,4 @@ want = 1
 
 [[expect]]
 match = '^init \| report\[\d+\]: '
-why = "setup lists the coding agents found on PATH and offers to connect them"
+why = "setup says nothing about learning, which it does not have"

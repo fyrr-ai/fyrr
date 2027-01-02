@@ -4,6 +4,8 @@
 
 #[cfg(feature = "writer")]
 pub(crate) mod check;
+#[cfg(feature = "writer")]
+mod remove;
 
 use crate::common;
 use common::ReplaceExactly;

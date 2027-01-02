@@ -35,3 +35,7 @@ host = "git"
 files = { "git/čaj 1.py" = "@retry(1)\ndef nalij(): pass\n\ndef pij(): return 1\n" }
 run = ["recall", "0123456789abcdef0123456789abcdef"]
 want = 1
+
+[[expect]]
+match = '^init \| report\[\d+\]: '
+why = "setup says nothing about learning, which it does not have"

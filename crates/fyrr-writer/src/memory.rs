@@ -945,7 +945,6 @@ fn private_scope_and_expiry_survive_reopening() {
     let project = Project {
         root: root.path().to_owned(),
         shared: state.path().to_owned(),
-        state: state.join("tree"),
         worktree_id: "1".repeat(64),
         branch: None,
         revision: Some("a".repeat(40)),
