@@ -45,6 +45,20 @@ impl Record {
             refs.iter().map(String::as_str).zip(hashes).collect()
         })
     }
+
+    /// Where the finding was first saved, from the record alone. A lookup of
+    /// that worktree would delay the reply after its last permission check.
+    fn origin(&self, project: &Project) -> Value {
+        let branch = self.branch.as_deref().map(|name| {
+            // Git allows C1 terminal controls in branch names.
+            let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+            name.replace(char::is_control, " ")
+        });
+        json!({
+            "this_worktree":self.worktree_id == project.worktree_id,
+            "branch":branch,"commit":self.revision
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -483,7 +497,12 @@ fn apply(
         return Ok(withheld());
     }
     match action {
-        Action::Inspect | Action::Recall => Ok(finding(id, version, note)),
+        Action::Inspect => Ok(finding(id, version, note)),
+        Action::Recall => {
+            let mut reply = finding(id, version, note);
+            reply["origin"] = record.origin(project);
+            Ok(reply)
+        }
         Action::Remember(input) if version == 1 && note == input => Ok(saved(id, version)),
         Action::Replace(v, edit) if *v == version => {
             note.text.clone_from(&edit.text);
@@ -583,7 +602,7 @@ fn list(db: &Connection, project: &Project, actor: &str, after: &str) -> Result<
                 rows.push((id, proof));
             }
         }
-        let findings = finish_page(db, actor, rows)?;
+        let findings = finish_page(db, &current, actor, rows)?;
         if exhausted || !findings.is_empty() {
             return Ok(json!({"findings":findings}));
         }
@@ -688,7 +707,7 @@ fn finish_group(
     }
     let findings: Vec<_> = rows
         .iter()
-        .map(|(id, head, note)| finding(id, head.1, note))
+        .map(|(id, head, record)| finding(id, head.1, &record.note))
         .collect();
     Ok(together(&group.paths, &findings, group.truncated))
 }
@@ -745,11 +764,16 @@ fn retire(db: &Connection, rows: &[(String, i64)]) -> rusqlite::Result<()> {
 
 fn finish_page(
     db: &Connection,
+    project: &Project,
     actor: &str,
     rows: Vec<(String, Head)>,
 ) -> Result<Vec<Value>, Stop> {
-    let rows = fence(db, actor, rows)?;
-    Ok(rows.iter().map(|(id, head, _)| saved(id, head.1)).collect())
+    let receipt = |(id, head, record): &(String, Head, Record)| {
+        let mut receipt = saved(id, head.1);
+        receipt["origin"] = record.origin(project);
+        receipt
+    };
+    Ok(fence(db, actor, rows)?.iter().map(receipt).collect())
 }
 
 /// Read the rows that are still current and unexpired in one transaction.
@@ -757,7 +781,7 @@ fn fence(
     db: &Connection,
     actor: &str,
     mut rows: Vec<(String, Head)>,
-) -> Result<Vec<(String, Head, Finding)>, Stop> {
+) -> Result<Vec<(String, Head, Record)>, Stop> {
     loop {
         let tx = db.unchecked_transaction()?;
         let mut current = Vec::new();
@@ -767,7 +791,7 @@ fn fence(
                 && head(&tx, &id)?.as_ref() == Some(&observed)
                 && let Some(record) = record(&tx, &id, checksum)?
             {
-                current.push((id, observed, record.note));
+                current.push((id, observed, record));
             }
         }
         drop(tx);
@@ -912,7 +936,7 @@ fn private_scope_and_expiry_survive_reopening() {
         .unwrap();
         let expires = row.2;
         assert_eq!(
-            finish_page(&db, &owner, vec![(id.clone(), row)]).unwrap(),
+            finish_page(&db, &project, &owner, vec![(id.clone(), row)]).unwrap(),
             empty
         );
         // An edit keeps the deadline. A withdrawal is already final.
@@ -930,9 +954,11 @@ fn private_scope_and_expiry_survive_reopening() {
         (id.clone(), row)
     });
     clock.advance(chrono::Duration::seconds(LIFETIME - 5));
+    let mut receipt = saved(&newer, 1);
+    receipt["origin"] = json!({"this_worktree":true,"branch":null,"commit":project.revision});
     assert_eq!(
-        finish_page(&db, &owner, rows.into()).unwrap(),
-        [saved(&newer, 1)]
+        finish_page(&db, &project, &owner, rows.into()).unwrap(),
+        [receipt]
     );
     clock.advance(chrono::Duration::seconds(-10));
     assert!(qualify(&db, &project, &owner, &id).unwrap().is_none());
@@ -1090,7 +1116,7 @@ fn private_scope_and_expiry_survive_reopening() {
             let id = &ids[0];
             let stop = match case {
                 "list" => list(db, &project, &owner, "").err(),
-                "page" => finish_page(db, &owner, rows.into()).err(),
+                "page" => finish_page(db, &project, &owner, rows.into()).err(),
                 "proof" => qualify(db, &project, &owner, id).err(),
                 _ => {
                     let tx = db.unchecked_transaction()?;

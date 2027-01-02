@@ -1138,9 +1138,15 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
                 .success()
         );
     };
-    git(&["init", "-q"]);
+    // Git allows C1 terminal controls in a branch name.
+    git(&["init", "-q", "-b", "fix/\u{9b}2J"]);
     git(&["add", "."]);
     git(&["commit", "-qm", "evidence"]);
+    let head = fs::read_to_string(repo.join(".git/refs/heads/fix/\u{9b}2J")).unwrap();
+    let from = |mut reply: Value, here: bool, branch: Option<&str>| {
+        reply["origin"] = json!({"this_worktree":here,"branch":branch,"commit":head.trim()});
+        reply
+    };
     git(&["worktree", "add", "-q", "--detach", "../linked"]);
     git(&["clone", "-q", "--no-hardlinks", ".", "../clone"]);
     let linked = sandbox.output().join("linked");
@@ -1170,7 +1176,8 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
     assert_eq!(run_at(&linked, &save, &finding, 0), saved);
     let recall = ["recall", id];
     let denied = json!({"error":"withheld"});
-    let first = json!({"findings":[saved]});
+    let listed = from(saved.clone(), false, None);
+    let first = json!({"findings":[listed]});
     assert_eq!(run_at(&clone, &list, "", 0), empty);
     assert_eq!(run(&list, "not JSON", 0), first);
     assert_eq!(run(&["remember", "--list", "--after", id], "", 0), empty);
@@ -1222,7 +1229,8 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
     assert_eq!(run(&recall, "", 0)["text"], "Čaj 📦");
     fs::write(&source, "different in this checkout").unwrap();
     assert_eq!(run(&list, "", 0), empty);
-    assert_eq!(run_at(&linked, &list, "", 0), first);
+    let own = json!({"findings":[from(saved.clone(), true, None)]});
+    assert_eq!(run_at(&linked, &list, "", 0), own);
     assert_eq!(run(&recall, "", 1), denied);
     assert_eq!(run_at(&linked, &recall, "", 0)["text"], "Čaj 📦");
     fs::write(&source, "evidence").unwrap();
@@ -1305,7 +1313,9 @@ PATH=${PATH#*:} exec git "$@"
         denied
     );
     git(&["worktree", "remove", "../linked"]);
-    assert_eq!(run(&recall, "", 0)["text"], "Čaj 📦");
+    let reply = run(&recall, "", 0);
+    assert_eq!(reply["text"], "Čaj 📦");
+    assert_eq!(reply["origin"], listed["origin"]);
     assert_eq!(run(&save, &finding, 0), saved);
     let database = sandbox
         .written_files()
@@ -1363,17 +1373,16 @@ PATH=${PATH#*:} exec git "$@"
     }
     fs::write(&source, "different").unwrap();
     let item = |n: u32| json!({"id":format!("{n:032x}"),"version":1,"status":"saved"});
-    assert_eq!(
-        run(&list, "", 0),
-        json!({"findings":(33..=40).map(item).collect::<Vec<_>>()})
-    );
+    let here = |reply: Value| from(reply, true, Some("fix/ 2J"));
+    let page: Vec<_> = (33..=40).map(|n| here(item(n))).collect();
+    assert_eq!(run(&list, "", 0), json!({"findings":page}));
     assert_eq!(
         run(
             &["remember", "--list", "--after", &format!("{:032x}", 40)],
             "",
             0
         ),
-        json!({"findings":[item(41)]})
+        json!({"findings":[here(item(41))]})
     );
     let note = |n: u32, text: &str| {
         let mut note = item(n);
@@ -1403,7 +1412,7 @@ PATH=${PATH#*:} exec git "$@"
         group(&repo, 42, 0),
         json!({"evidence_refs":["košík","src/čaj 1"],"truncated":false,"findings":findings})
     );
-    assert_eq!(run(&["recall", &last], "", 0), note(42, "opposite"));
+    assert_eq!(run(&["recall", &last], "", 0), here(note(42, "opposite")));
     assert_eq!(group(&clone, 42, 1), denied);
     // A large finding is left out whole, or returned whole when requested.
     let long = "x".repeat(9000);

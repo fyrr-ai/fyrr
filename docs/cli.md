@@ -435,8 +435,9 @@ same bytes at the same path can make it readable again.
 
 To find a lost ID, run `fyrr remember --list`. Its `findings` array contains
 only your accessible saved receipts in ascending ID order, each with
-`id`, `version` and `status`. Use `fyrr remember --list --after ID` with
-the last returned ID until the array is empty. Each page rechecks the
+`id`, `version`, `status` and [`origin`](#where-a-finding-comes-from).
+Use `fyrr remember --list --after ID` with the last returned ID until the
+array is empty. Each page rechecks the
 current worktree and cited files. When many citations are inaccessible,
 one page can require checking every remaining active finding. The scan
 also retires the expired findings it passes, up to 32 per write, so the
@@ -527,6 +528,27 @@ Locally, run the command in any initialized worktree of the same repository
 under your OS account. For remote requests, the runner
 checks assignment, revision, branch, lifetime and access to every source again.
 A new assignee does not inherit the previous worker's findings.
+
+### Where a finding comes from
+
+Locally, `recall ID` and each entry of `remember --list` have an `origin`
+that tells where the finding was first saved. Corrections keep it. For
+example, a finding from another worktree (formatted here):
+
+```json
+{"id":"0123456789abcdef0123456789abcdef","version":1,"status":"saved",
+ "text":"Reuse the charge key","reason":"The check exited with 1",
+ "origin":{"this_worktree":false,"branch":"fix/retry",
+  "commit":"70528df346d4c0bcfb71fdde6c99dd3c6988437a"}}
+```
+
+| Field | Value |
+| --- | --- |
+| `this_worktree` | `true` if the finding was saved in the worktree where you run the command. `false` does not tell whether the other worktree still exists. |
+| `branch` | Branch at the time of saving, or `null` for a detached HEAD. A space replaces each control character. |
+| `commit` | Full ID of the commit at the time of saving. |
+
+### Compare findings on the same files
 
 Two findings based on the same files can repeat or contradict each other.
 Compare them in one reply (formatted here):
