@@ -476,10 +476,91 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     assert!(output.status.success(), "{:?}", common::text(&output));
     let answer: fyrr_core::mcp::SearchOutput = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(answer.hits.len(), files.len());
-    for (path, _, body) in files {
+    let revision = common::text(&run_git(&repo, &["rev-parse", "HEAD"])).0;
+    let read = |command: &mut Command, input: serde_json::Value| {
+        let input = sandbox.input("lookup.json", &input.to_string());
+        let output = command
+            .stdin(fs::File::open(input).unwrap())
+            .output()
+            .unwrap();
+        assert_clean(&sentinels, &output, &sandbox, "local definition");
+        output
+    };
+    let lookup = |uri: &str, name: &str| {
+        let input = serde_json::json!({"file_uri":uri,"definition":name});
+        let output = read(command(&subdir).args(["context", "read"]), input);
+        assert!(output.status.success(), "{:?}", common::text(&output));
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        reply["items"][0].clone()
+    };
+    let before = stored();
+    for (path, comment, body) in files {
         let hit = answer.hits.iter().find(|h| h.root_id == path).unwrap();
         assert_eq!(hit.content.as_ref().unwrap(), &format!("{body}\r\n"));
+        // The citation leads to the declaration itself, in bytes of the file.
+        let declaration = body.lines().last().unwrap();
+        let name = declaration.split_once('(').unwrap().0;
+        let name = name.rsplit_once(' ').unwrap().1;
+        let end = comment.len() + 2 + body.len();
+        let start = end - declaration.len();
+        let line = format!("{comment}\n{body}").lines().count();
+        let item = lookup(&hit.source_uri, name);
+        assert_eq!(item["status"], "ok", "{path}: {item}");
+        assert_eq!(item["qualified_name"], name);
+        assert_eq!(item["revision"], revision.trim());
+        assert_eq!(
+            item["source_span"],
+            serde_json::json!({"start_byte":start,"end_byte":end,"start_line":line,"end_line":line})
+        );
     }
+    let cited = |path: &str| {
+        let hit = answer.hits.iter().find(|h| h.root_id == path).unwrap();
+        hit.source_uri.as_str()
+    };
+    let go = cited("cup.go");
+    let text = go.replace("cup.go", "many/64.txt");
+    let absent = go.replace("cup.go", "absent.go");
+    let other = go.replace(revision.trim(), &"a".repeat(revision.trim().len()));
+    let literal = cited("čaj.py").replace("%C4%8D", "č");
+    for (uri, name, status) in [
+        (go, "sip", "not_found_in_file"),
+        (&text, "apple", "incomplete"),
+        (&absent, "Sip", "unavailable"),
+        (&other, "Sip", "unavailable"),
+        (&literal, "sip", "unavailable"),
+    ] {
+        let expected = serde_json::json!({"status":status});
+        assert_eq!(lookup(uri, name), expected, "{uri}");
+    }
+    // Any explicit reader configuration, even a broken one, rules it out.
+    let input = serde_json::json!({"file_uri":go,"definition":"Sip"});
+    let plain = ["context", "read"];
+    let explicit = |change: &dyn Fn(&mut Command)| {
+        let mut command = command(&repo);
+        change(&mut command);
+        let output = read(command.args(plain), input.clone());
+        assert_eq!(output.status.code(), Some(78));
+        assert!(output.stdout.is_empty());
+    };
+    explicit(&|command| _ = command.current_dir(&home));
+    explicit(&|command| _ = command.args(["--config", "fyrr.toml"]));
+    explicit(&|command| _ = command.env("FYRR_CONFIG", "fyrr.toml"));
+    for name in ["FYRR_READER", "FYRR_NAMESPACE", "FYRR_API_KEY"] {
+        explicit(&|command| _ = command.env(name, ""));
+    }
+    fs::write(repo.join("fyrr.toml"), "invalid").unwrap();
+    explicit(&|_| ());
+    fs::remove_file(repo.join("fyrr.toml")).unwrap();
+    for (input, code) in [
+        (serde_json::json!({"file_uri":go}), 78),
+        (serde_json::json!({"uri":go}), 78),
+        (serde_json::json!({"file_uri":go,"definition":"Sip."}), 2),
+        (serde_json::json!({"file_uri":go,"name":"Sip"}), 2),
+    ] {
+        let output = read(command(&repo).args(plain), input);
+        assert_eq!(output.status.code(), Some(code));
+    }
+    assert_eq!(stored(), before);
 
     for (term, hits) in [("orangenectarine", 1), ("orange", 0), ("nectarine", 0)] {
         let output = command(&repo)
@@ -512,7 +593,9 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     let original = fs::read_to_string(&first).unwrap();
     let edited = original.replace("🍵", "🫖");
     assert!(edited != original && edited.len() == original.len());
+    let first_uri = cited(clean.0.as_ref().unwrap());
     fs::write(&first, &edited).unwrap();
+    assert_eq!(lookup(first_uri, "sip")["status"], "unavailable");
     let partial = top();
     assert!(partial.0.is_some() && partial.0 != clean.0);
     assert_eq!((&partial.1, &partial.2), (&Some(1.into()), &clean.2));
@@ -525,6 +608,10 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     // A denied or replaced file fails, whether or not its text was edited.
     fs::set_permissions(&first, fs::Permissions::from_mode(0o000)).unwrap();
     unavailable("cranberry");
+    let input = serde_json::json!({"file_uri":first_uri,"definition":"sip"});
+    let denied = read(command(&repo).args(plain), input);
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(denied.stdout.is_empty());
     fs::remove_file(&first).unwrap();
     assert_eq!(top(), partial);
     symlink(many.join("0.txt"), &first).unwrap();
@@ -540,6 +627,10 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     assert_eq!(top(), clean);
 
     run_git(&repo, &["checkout", "-q", "renamed"]);
+    // A citation of another commit must not index the one checked out now.
+    let before = stored();
+    assert_eq!(lookup(go, "Sip")["status"], "unavailable");
+    assert_eq!(stored(), before);
     search(&repo, "platby.rs");
 
     let linked = home.join("linked");

@@ -127,6 +127,20 @@ impl Index {
         .map_err(fyrr_reader::ReaderError::as_str)
     }
 
+    /// Look up one exact name in the file that a search of this commit cited.
+    /// The refresh repeats the checks of a search. No reader is opened.
+    pub(super) async fn definition(&self, uri: &str, name: &str) -> Result<String> {
+        // Never index a new commit only to refuse a citation of an older one.
+        let file = if snapshot::is_current(&self.project, uri) {
+            self.refresh().await?.cited(&self.project, uri)?
+        } else {
+            None
+        };
+        let revision = self.project.revision.as_deref().unwrap_or_default();
+        let reply = crate::code::lookup(file, revision, name);
+        Ok(fyrr_reader::cli::context::bounded(reply).to_string())
+    }
+
     // A confirmed cursor can precede publication, including after a crash.
     // A hit's revision is a record digest, not a Git object ID.
     async fn check_publication(&self, reader: &PreparedReader) -> Result<()> {

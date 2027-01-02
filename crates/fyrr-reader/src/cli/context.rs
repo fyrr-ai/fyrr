@@ -35,7 +35,8 @@ enum Command {
         feature = "writer-support",
         command(
             after_help = "For a GitHub file_uri, add definition to find an exact simple or qualified name in the indexed file. \
-                          A long file also needs \"read_all\":true, which can send up to 64 requests."
+                          A long file also needs \"read_all\":true, which can send up to 64 requests. \
+                          Without a reader, a file_uri from a local Git search works the same way and sends nothing."
         )
     )]
     Read,
@@ -77,6 +78,34 @@ pub fn run(args: &ContextArgs) -> ExitCode {
 #[cfg(feature = "writer-support")]
 pub fn run_with_definitions(args: &ContextArgs, definition: Definition) -> ExitCode {
     dispatch(args, Some(definition))
+}
+
+#[cfg(feature = "writer-support")]
+pub use read::bounded;
+
+#[cfg(feature = "writer-support")]
+impl ContextArgs {
+    pub fn is_read(&self) -> bool {
+        self.command.is_some()
+    }
+}
+
+/// The citation and name on stdin for a lookup in the caller's own Git index.
+/// Anything else that is valid needs a reader. Call this only without one.
+#[cfg(feature = "writer-support")]
+pub fn local_definition(is_name: fn(&str) -> bool) -> Result<(String, String), ExitCode> {
+    let (uri, name) = match super::input(MAX_INPUT) {
+        Some(read::Input::Definition(input)) => (input.file_uri, input.definition),
+        Some(_) => return Err(fail(exit::CONFIG, "configuration_invalid")),
+        None => return Err(fail(exit::USAGE, "invalid_input")),
+    };
+    if !uri.starts_with("fyrr-git://") {
+        return Err(fail(exit::CONFIG, "configuration_invalid"));
+    }
+    if !is_name(&name) {
+        return Err(fail(exit::USAGE, "invalid_input"));
+    }
+    Ok((uri, name))
 }
 
 fn dispatch(args: &ContextArgs, definition: Option<Definition>) -> ExitCode {
