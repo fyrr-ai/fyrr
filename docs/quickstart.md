@@ -70,7 +70,7 @@ and deletions. Stop it with `docker compose down` when you finish.
 With the sample running, register the reader from the same directory.
 
 ```sh
-claude mcp add fyrr --scope user -- docker compose --env-file "$PWD/.env" -f "$PWD/compose.yaml" exec -T fyrr python3 /cache reader serve
+claude mcp add fyrr-notes --scope user -- docker compose --env-file "$PWD/.env" -f "$PWD/compose.yaml" exec -T fyrr python3 /cache reader serve
 ```
 
 Start Claude Code and ask it to use the notes.
@@ -139,7 +139,7 @@ In a new shell, go back to the checkout and repeat the `export` lines of both st
 ### 3. Connect Claude Code
 
 ```sh
-claude mcp add fyrr --scope user \
+claude mcp add fyrr-notes --scope user \
   -- "$PWD/target/debug/fyrr" --config "$FYRR_CONFIG" reader serve
 ```
 

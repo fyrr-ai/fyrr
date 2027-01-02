@@ -537,7 +537,7 @@ async fn connect_page_is_public_and_reads_nothing() {
         assert!(page.contains(&format!("https://{address}/mcp")));
         for path in ["customize", "admin-settings"] {
             assert!(page.contains(&format!(
-                "https://claude.ai/{path}/connectors?modal=add-custom-connector&amp;connectorName=fyrr&amp;connectorUrl=https%3A%2F%2F{}%2Fmcp\"",
+                "https://claude.ai/{path}/connectors?modal=add-custom-connector&amp;connectorName=fyrr-team&amp;connectorUrl=https%3A%2F%2F{}%2Fmcp\"",
                 address.replace(':', "%3A")
             )));
         }

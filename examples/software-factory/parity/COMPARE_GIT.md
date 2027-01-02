@@ -343,5 +343,5 @@ arms. Then, for fyrr:
    `grp:shop`, give the key to [the proxy](#for-the-operator) and connect the client:
 
    ```sh
-   claude mcp add --scope user --transport http fyrr "$PROXY_URL/mcp"
+   claude mcp add --scope user --transport http fyrr-team "$PROXY_URL/mcp"
    ```

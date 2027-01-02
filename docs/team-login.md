@@ -208,7 +208,7 @@ at `https://fyrr.example.com/`. The example enables it and shows the public
 client ID `fyrr-mcp`. The pinned 0.2 image serves no page. Use the command below.
 
 ```bash
-claude mcp add --scope user --transport http --client-id fyrr-mcp fyrr https://fyrr.example.com/mcp
+claude mcp add --scope user --transport http --client-id fyrr-mcp fyrr-team https://fyrr.example.com/mcp
 ```
 
 Open `/mcp`, authenticate with the company provider and ask for the backup
@@ -233,8 +233,8 @@ Keycloak accepts the client’s chosen loopback port when you omit it here.
 | [ChatGPT](https://developers.openai.com/plugins/build/auth) | Select OAuth with a public client. The realm allows `https://chatgpt.com/connector_platform_oauth_redirect`. If the app shows a callback ID, add that exact URI to the client in Keycloak. |
 | [Cursor IDE](https://forum.cursor.com/t/oauth-redirect-uri-changed-from-cursor-to-http-localhost-for-streamable-http-mcp/165019) | Set `url` and `"auth": {"CLIENT_ID": "fyrr-mcp"}` in the [MCP entry](connect.md#cursor). Use `http://localhost:8787/callback`. |
 | [Codex](https://developers.openai.com/codex/mcp) | Use [the Codex command](http-users.md#5-connect-an-mcp-client). Check the printed callback against `http://127.0.0.1/callback` or `http://127.0.0.1/callback/*` for an ID. |
-| OpenCode | After adding the server, run `opencode mcp auth fyrr`. Allow `http://127.0.0.1/mcp/oauth/callback`. |
-| VS Code | Start `fyrr` from **MCP: List Servers**. Allow `http://127.0.0.1/` and `https://vscode.dev/redirect`. |
+| OpenCode | After adding the server, run `opencode mcp auth fyrr-team`. Allow `http://127.0.0.1/mcp/oauth/callback`. |
+| VS Code | Start `fyrr-team` from **MCP: List Servers**. Allow `http://127.0.0.1/` and `https://vscode.dev/redirect`. |
 
 ## First answer and removal
 
