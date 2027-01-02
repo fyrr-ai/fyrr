@@ -12,14 +12,14 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 /// An initialized repository with a commit, a linked worktree and a clone.
-struct Lab {
+pub(crate) struct Lab {
     sandbox: common::Sandbox,
-    repo: PathBuf,
-    linked: PathBuf,
+    pub repo: PathBuf,
+    pub linked: PathBuf,
 }
 
 impl Lab {
-    fn new(name: &str) -> Self {
+    pub fn new(name: &str) -> Self {
         let sandbox = common::Sandbox::new(name);
         let repo = sandbox.output().join("cwd");
         let linked = sandbox.output().join("linked ž");
@@ -48,7 +48,7 @@ impl Lab {
         command
     }
 
-    fn git(&self, args: &[&str]) {
+    pub fn git(&self, args: &[&str]) {
         let out = self
             .command("git", &self.repo)
             .args(["-c", "user.name=fixture", "-c", "user.email=fixture"])
@@ -63,19 +63,19 @@ impl Lab {
         self.git(&["commit", "-qm", "files"]);
     }
 
-    fn fyrr(&self, dir: &Path, args: &[&str]) -> Command {
+    pub fn fyrr(&self, dir: &Path, args: &[&str]) -> Command {
         let mut command = self.command(common::binary(), dir);
         command.args(args);
         command
     }
 
-    fn ok(&self, dir: &Path, args: &[&str]) -> String {
+    pub fn ok(&self, dir: &Path, args: &[&str]) -> String {
         let out = self.fyrr(dir, args).output().unwrap();
         assert!(out.status.success(), "{args:?} {:?}", text(&out));
         text(&out).0
     }
 
-    fn approve(&self, name: &str, argv: &[&str]) {
+    pub fn approve(&self, name: &str, argv: &[&str]) {
         let args = [&["approve", name, "--yes", "--"], argv].concat();
         self.ok(&self.repo, &args);
     }
@@ -86,10 +86,15 @@ impl Lab {
 
     /// The check store, while only one repository is initialized.
     fn store(&self) -> PathBuf {
-        only(&only(&self.repositories())).join("checks.sqlite")
+        self.data().join("checks.sqlite")
     }
 
-    fn repositories(&self) -> PathBuf {
+    /// The directory of the setup, while only one repository is initialized.
+    pub fn data(&self) -> PathBuf {
+        only(&only(&only(&self.repositories())))
+    }
+
+    pub fn repositories(&self) -> PathBuf {
         let home = self.sandbox.output().join("home");
         home.join(".local/state/fyrr/mcp/repositories")
     }
@@ -107,6 +112,10 @@ impl Lab {
         let opened = mcp.call("open_work", json!({}))["structuredContent"]["work"].take();
         assert_eq!(opened, json!(work));
         (mcp, first, work)
+    }
+
+    pub fn input(&self, name: &str, text: &str) -> PathBuf {
+        self.sandbox.input(name, text)
     }
 
     /// The lines of the latest result.
@@ -343,7 +352,7 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     // Nor does a copied or readable file bring approvals along.
     let cloned = fs::read_dir(lab.repositories())
         .unwrap()
-        .map(|entry| only(&entry.unwrap().path()).join("checks.sqlite"))
+        .map(|entry| only(&only(&entry.unwrap().path())).join("checks.sqlite"))
         .find(|path| *path != store)
         .unwrap();
     assert_eq!(
@@ -592,7 +601,7 @@ fn another_client_continues_after_the_first_one_dies() {
 #[test]
 fn read_only_state_is_named() {
     let lab = Lab::new("check-read-only");
-    let state = only(&only(&lab.repositories()));
+    let state = lab.data();
     let store = lab.store();
     lab.approve("test", &["true"]);
     let mode =

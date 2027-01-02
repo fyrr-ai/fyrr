@@ -2,12 +2,12 @@
 //! fyrr only reads their settings and never repeats anything from them. No
 //! client runs before the person agrees, because even `claude mcp get` rewrites
 //! the settings and starts servers.
-use super::{git, paths};
+use super::{ask, git, paths};
+use fyrr_core::exit;
 use rustix::fs::{Access, access};
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ struct Client {
     /// Moves the settings.
     variable: &'static str,
     add: &'static str,
+    remove: &'static str,
     scope: &'static str,
 }
 
@@ -28,6 +29,7 @@ const CLAUDE: Client = Client {
     program: "claude",
     variable: "CLAUDE_CONFIG_DIR",
     add: "mcp add --scope local fyrr -- fyrr mcp",
+    remove: "mcp remove --scope local fyrr",
     scope: "this repository and its linked worktrees",
 };
 const CODEX: Client = Client {
@@ -35,6 +37,7 @@ const CODEX: Client = Client {
     program: "codex",
     variable: "CODEX_HOME",
     add: "mcp add fyrr -- fyrr mcp",
+    remove: "mcp remove fyrr",
     scope: "ALL repositories you open with Codex, not only this one",
 };
 
@@ -98,28 +101,32 @@ fn get<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     })
 }
 
-/// Whether the limit stopped the command. It shares our process group, so that
-/// Ctrl-C stops both.
-fn run(program: &Path, args: &str) -> bool {
-    let started = Instant::now();
-    let mut command = Command::new(program);
-    command.args(args.split(' ')).stdin(Stdio::null());
-    command.stdout(Stdio::null()).stderr(Stdio::null());
-    let Ok(mut child) = command.spawn() else {
-        return false;
-    };
-    while matches!(child.try_wait(), Ok(None)) {
-        if started.elapsed() > LIMIT {
-            let _ = child.kill();
-            let _ = child.wait();
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    false
+/// The worktrees that Git lists, main one first, and every folder whose
+/// `.mcp.json` Claude Code reads: also each one above the current folder.
+fn places(home: &Path, root: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let list = git(home, root, &["worktree", "list", "--porcelain", "-z"]).ok()?;
+    let trees: Vec<_> = paths(&list).map(Path::to_owned).collect();
+    let cwd = env::current_dir().unwrap_or_default();
+    let above = cwd.ancestors().map(Path::to_owned);
+    let folders = trees.iter().cloned().chain(above).collect();
+    Some((trees, folders))
+}
+
+fn ours(entry: &Value) -> bool {
+    entry["command"] == "fyrr" && entry["args"] == json!(["mcp"])
 }
 
 impl Client {
+    /// The entry that `add` writes and `remove` deletes, or null.
+    fn own<'a>(&self, all: &'a Value, folders: &[PathBuf]) -> Option<&'a Value> {
+        if self.program == "codex" {
+            return get(all, &["mcp_servers", "fyrr"]);
+        }
+        // Claude Code files a repository under the first path that Git lists.
+        let main = folders.first()?.to_string_lossy();
+        get(all, &["projects", &main, "mcpServers", "fyrr"])
+    }
+
     fn settings(&self, home: &Path) -> PathBuf {
         // Both clients treat an empty variable as unset.
         let moved = env::var_os(self.variable).filter(|dir| !dir.is_empty());
@@ -139,16 +146,14 @@ impl Client {
     fn state(&self, home: &Path, folders: &[PathBuf]) -> Option<State> {
         let file = self.settings(home);
         let all = read(&file)?;
-        let mut entry = get(&all, &["mcp_servers", "fyrr"])?;
+        let mut entry = self.own(&all, folders)?;
         let mut disabled = entry["enabled"] == false;
         if self.program == "claude" {
-            // Claude Code files a repository under the first path that Git
-            // lists. It takes the private entry, then an approved one in
-            // `.mcp.json`, then the one of the user.
+            // It takes the private entry, then an approved one in `.mcp.json`,
+            // then the one of the user.
             let project = get(&all, &["projects", &folders.first()?.to_string_lossy()])?;
             let off = project["disabledMcpServers"].as_array();
             disabled = off.is_some_and(|off| off.contains(&json!("fyrr")));
-            entry = get(project, &["mcpServers", "fyrr"])?;
             if entry.is_null() {
                 for folder in folders {
                     let file = folder.join(".mcp.json");
@@ -164,15 +169,39 @@ impl Client {
             State::Left("It has fyrr disabled", file)
         } else if entry.is_null() {
             State::Missing
-        } else if entry["command"] == "fyrr" && entry["args"] == json!(["mcp"]) {
+        } else if ours(entry) {
             State::Connected
         } else {
             State::Left("It has another entry named fyrr", file)
         })
     }
 
+    /// Run a command of the client for a limited time. It shares our process
+    /// group, so that Ctrl-C stops both.
     #[allow(clippy::print_stdout)]
-    fn report(&self, state: Option<&State>) {
+    fn run(&self, program: &Path, args: &str) {
+        let started = Instant::now();
+        let mut command = Command::new(program);
+        command.args(args.split(' ')).stdin(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let Ok(mut child) = command.spawn() else {
+            return;
+        };
+        while matches!(child.try_wait(), Ok(None)) {
+            if started.elapsed() > LIMIT {
+                let _ = child.kill();
+                let _ = child.wait();
+                let limit = LIMIT.as_secs();
+                println!("  {}: stopped after {limit} seconds.", self.name);
+                println!("    A process that it started can still change its settings.");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[allow(clippy::print_stdout)]
+    fn report(&self, state: Option<&State>, args: &str) {
         let Self { name, program, .. } = self;
         match state {
             Some(State::Connected) => println!("  {name}: connected"),
@@ -182,11 +211,85 @@ impl Client {
                 println!("    See {}", file.display());
             }
             None => {
-                println!("  {name}: fyrr cannot tell. It cannot read the settings or .mcp.json.");
-                println!("    To connect it yourself, run: {program} {}", self.add);
+                let shared = if *program == "claude" {
+                    " or a .mcp.json"
+                } else {
+                    ""
+                };
+                println!("  {name}: fyrr cannot tell. It cannot read its settings{shared}.");
+                println!("    To do it yourself, run: {program} {args}");
             }
         }
     }
+
+    /// Remove the entry that `add` wrote, after its own question. Any other entry
+    /// stays and is named.
+    #[allow(clippy::print_stdout)]
+    fn disconnect(&self, yes: bool, home: &Path, trees: &[PathBuf], folders: &[PathBuf]) -> u8 {
+        let Self { name, program, .. } = self;
+        let file = self.settings(home);
+        let connected = || {
+            let all = read(&self.settings(home))?;
+            self.own(&all, folders).map(ours)
+        };
+        if connected() == Some(true) {
+            let Some(path) = on_path(program, trees) else {
+                println!("  {name}: not found on PATH, but its entry fyrr is still there.");
+                println!("    Delete the entry in {}", file.display());
+                return exit::FAILURE;
+            };
+            println!("  {name}: connected. This command disconnects it.\n");
+            println!("  {program} {}", self.remove);
+            println!("    Changes {}", file.display());
+            println!("    Applies to {}\n", self.scope);
+            match ask(&format!("Disconnect {name}?"), yes) {
+                Some(true) => {}
+                Some(false) => {
+                    println!("  {name}: still connected");
+                    return 0;
+                }
+                None => {
+                    println!("  {name}: still connected. To run this command, add `--yes`.");
+                    return exit::USAGE;
+                }
+            }
+            if self.settings(home) != file || connected() != Some(true) {
+                println!("  {name}: its settings changed. Run `fyrr init --remove` again.");
+                return exit::FAILURE;
+            }
+            self.run(&path, self.remove);
+            if connected() == Some(true) {
+                println!("  {name}: still connected. To see why, run:");
+                println!("    {program} {}", self.remove);
+                return exit::FAILURE;
+            }
+        }
+        match self.state(home, folders) {
+            Some(State::Connected) => {
+                println!("  {name}: your own entry for all repositories stays.");
+                println!("    See {}", file.display());
+            }
+            state => {
+                self.report(state.as_ref(), self.remove);
+                if state.is_none() {
+                    return exit::FAILURE;
+                }
+            }
+        }
+        0
+    }
+}
+
+/// Returns the exit code.
+#[allow(clippy::print_stdout)]
+pub(super) fn disconnect(yes: bool, home: &Path, root: &Path) -> u8 {
+    println!("Coding agents");
+    let Some((trees, folders)) = places(home, root) else {
+        println!("  not checked. Run `fyrr init --remove` again.");
+        return exit::FAILURE;
+    };
+    let codes = [CLAUDE, CODEX].map(|client| client.disconnect(yes, home, &trees, &folders));
+    codes.into_iter().max().unwrap_or_default()
 }
 
 /// List the clients and connect the missing ones after one confirmation. A
@@ -195,15 +298,10 @@ impl Client {
 pub(super) fn connect(yes: bool, root: &Path) {
     println!("\nCoding agents");
     let home = env::home_dir().unwrap_or_default();
-    let Ok(list) = git(&home, root, &["worktree", "list", "--porcelain", "-z"]) else {
+    let Some((trees, folders)) = places(&home, root) else {
         println!("  not checked. Run `fyrr init` again.");
         return;
     };
-    let trees: Vec<_> = paths(&list).map(Path::to_owned).collect();
-    // Claude Code also reads `.mcp.json` in each folder above the current one.
-    let cwd = env::current_dir().unwrap_or_default();
-    let above = cwd.ancestors().map(Path::to_owned);
-    let folders: Vec<_> = trees.iter().cloned().chain(above).collect();
     let mut missing = Vec::new();
     for client in [CLAUDE, CODEX] {
         let Some(program) = on_path(client.program, &trees) else {
@@ -211,7 +309,7 @@ pub(super) fn connect(yes: bool, root: &Path) {
             continue;
         };
         let state = client.state(&home, &folders);
-        client.report(state.as_ref());
+        client.report(state.as_ref(), client.add);
         if matches!(state, Some(State::Missing)) {
             let file = client.settings(&home);
             missing.push((client, program, file));
@@ -235,20 +333,14 @@ pub(super) fn connect(yes: bool, root: &Path) {
         println!("    Applies to {}", client.scope);
     }
     println!();
-    if !yes {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            println!("Nothing was connected. To run these commands, use `fyrr init --yes`.");
+    match ask("Run them now?", yes) {
+        Some(true) => {}
+        Some(false) => {
+            println!("Nothing was connected.");
             return;
         }
-        print!("Run them now? [y/N] ");
-        let mut answer = String::new();
-        let _ = io::stdout().flush();
-        // Ctrl-D leaves the cursor behind the question.
-        if matches!(io::stdin().read_line(&mut answer), Ok(0)) {
-            println!();
-        }
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            println!("Nothing was connected.");
+        None => {
+            println!("Nothing was connected. To run these commands, use `fyrr init --yes`.");
             return;
         }
     }
@@ -264,16 +356,12 @@ pub(super) fn connect(yes: bool, root: &Path) {
             continue;
         }
         if matches!(state, Some(State::Missing)) {
-            if run(&program, client.add) {
-                let limit = LIMIT.as_secs();
-                println!("  {}: stopped after {limit} seconds.", client.name);
-                println!("    A process that it started can still change its settings.");
-            }
+            client.run(&program, client.add);
             // The entry decides. A client can fail after it wrote the entry.
             state = client.state(&home, &folders);
             changed |= matches!(state, Some(State::Connected));
         }
-        client.report(state.as_ref());
+        client.report(state.as_ref(), client.add);
         if matches!(state, Some(State::Missing)) {
             println!("    The command added no entry. To see why, run:");
             println!("    {} {}", client.program, client.add);

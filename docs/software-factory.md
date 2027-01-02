@@ -25,8 +25,8 @@ remain untested with Claude Code, Codex and Gemini CLI.
 Use the full development binary with Git and a local commit. Leave
 `FYRR_HANDOFF` and `FYRR_HANDOFF_KEY` unset. Run [`fyrr init`](cli.md#fyrr-init)
 once in a new repository. This also covers existing readable linked worktrees
-with verified commits. Run it in any worktree added later. Setup leaves
-learning off and does not index files or start a service. It asks before it
+with verified commits. Run it in any worktree added later. Setup does
+not index files or start a service. It asks before it
 [connects Claude Code and Codex](cli.md#connect-claude-code-and-codex).
 
 Try this in a worktree with a readable `README.md` at its root.
