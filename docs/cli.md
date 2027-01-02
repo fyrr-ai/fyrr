@@ -619,7 +619,8 @@ unchanged with the exact name. On a terminal, it is the `fyrr-git` link
 below the title. This example takes the first hit.
 
 ```sh
-uri=$(fyrr search charge_once --json | jq -r '.hits[0].source_uri // empty')
+uri=$(fyrr search charge_once --limit 1 --output metadata --json |
+  jq -r '.hits[0].source_uri // empty')
 [ -n "$uri" ] &&
   jq -nc --arg uri "$uri" '{file_uri:$uri,definition:"charge_once"}' |
   fyrr context read
@@ -633,9 +634,16 @@ the declaring file from the search results and replace the first command. A
 hit's `root_id` is the file's path from the repository root.
 
 ```sh
-uri=$(fyrr search charge_once --json |
+uri=$(fyrr search charge_once --output metadata --json |
   jq -r '.hits[] | select(.root_id == "src/pay.rs").source_uri')
 ```
+
+A search lists at most 50 files by default and does not say when more match.
+If a full list omits the file, add a word from the declaration to the search,
+as in `"charge_once cents"`, and keep `definition` exact. You can also add
+`--limit 75`, the maximum, but the search then reads up to 25 more files.
+Even then a matching file can be missing. fyrr ranks only the 200 best-matching
+sections, and one file can use several of them.
 
 Names, [results and limits](#find-a-declaration-in-one-indexed-github-file)
 are those of a GitHub file, but the lookup stays on this computer. It works
@@ -672,8 +680,11 @@ Search uses local text matching without an embedding model. Only nonempty
 UTF-8 files without NUL bytes are eligible. The default [folder exclusions](#fyrr-mcp)
 apply. The index also skips links, submodules and paths with a non-UTF-8
 name, a colon or a backslash. A name with leading or trailing whitespace
-or a final dot is skipped too. These exclusions are separate from the
-count of files changed or deleted since the commit.
+or a final dot is skipped too. So is a path with a control character or
+over 512 bytes in UTF-8, counted from the repository root. Non-ASCII
+characters take more than one byte. fyrr does not list these files. These
+exclusions are separate from the count of files changed or deleted since
+the commit.
 
 A text file over 8 MiB stops indexing. Binary files are skipped, but
 their bytes still count toward the 1 GiB limit for scanned trees and files.
