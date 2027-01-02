@@ -70,6 +70,33 @@ edit and uncomment the [MediaWiki](connectors/mediawiki.md) block in
 [fyrr.toml](../examples/team-server/fyrr.toml). The connector is
 [checked daily](connectors/README.md).
 
+## Add a source
+
+Follow the page of the [connector](connectors/README.md#all-connectors) for its credential
+and its `[[sources]]` block, with these differences:
+
+- Put the credential into `.env`. With [company sign-in](team-login.md), use `.env.keys`,
+  because the writer does not get `.env` there.
+- In `readers`, use a group from `fyrr.toml`: `grp:team`, or with company sign-in the long
+  `grp:keycloak:…` ID of the `handbook` source.
+- To index another folder, also mount it under `writer` → `volumes` in `compose.yaml`, like
+  `handbook`. The source needs the path inside the container.
+
+A GitHub App key has several lines. Single quotes keep them together. With company sign-in,
+write to `.env.keys` here too.
+
+```bash
+(umask 077; printf "FYRR_GITHUB_APP_KEY='%s'\n" "$(cat fyrr.private-key.pem)" >> .env)
+```
+
+Recreate the writer, then check the source by its `id` (`writer check` needs v0.3.0).
+
+```bash
+docker compose up --wait --force-recreate --no-deps writer
+docker compose exec writer fyrr writer check github
+docker compose logs writer
+```
+
 ## Test your own questions
 
 Before opening search to the team, check that one person can find a page

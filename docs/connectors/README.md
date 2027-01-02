@@ -35,6 +35,8 @@ project. The steps are the same for every connector.
    export FYRR_ASANA_TOKEN="…"
    ```
 
+   On the Docker Compose team server, [put it into a file](../team-server.md#add-a-source) instead.
+
 3. **Describe the source.** Start with one space, project or folder so the first sync
    finishes quickly and you can check what it reads and costs. The connector's page has a
    block to copy:

@@ -19,8 +19,8 @@ certificates for both. The writer and reader reach Keycloak through Caddy
 at the same HTTPS name as users. Plain HTTP between containers fails
 fyrr's [URL check](identity.md#identitydirectory).
 
-From a checkout, copy the example and its sample files. Check that the
-Compose project name `fyrr-login` is unused.
+From a [checkout](https://github.com/fyrr-ai/fyrr) of fyrr, copy the example
+and its sample files. Check that the Compose project name `fyrr-login` is unused.
 
 ```bash
 mkdir -m 700 "$HOME/fyrr-login" &&

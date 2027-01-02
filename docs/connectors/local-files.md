@@ -86,6 +86,9 @@ to make the new revisions visible.
 | `title` | With `metadata`: the `title` from the front matter of a Markdown file, else its first `#` heading, else the file's name without its ending |
 | `updated_at` | With `metadata`: when the file last changed |
 
+- **The link of a result** is the `file://` path on the writer's host or in its container.
+  Other people cannot open it. Use a connector with web links, or
+  [JSON Lines](jsonl.md) with a `url` (needs v0.3.0), if they need one.
 - **Several `paths`:** the ID starts with the number of the directory, such as
   `0/ops/backup.md`.
 - **Going from one path to several, or back,** gives every file a new ID. The next sync

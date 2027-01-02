@@ -23,6 +23,7 @@ It can read the entire source. Neither command writes to the index.
    read-only access to **Metadata**, **Contents**, **Issues** and **Pull requests**. It
    needs no access to the organization's members or administration, also not for `sync`.
 2. Install it on the account that owns the repositories, and select the repositories.
+   This applies to public repositories too. To index one that you do not own, fork it.
 3. Create a private key for the App. GitHub gives you a file. Put its whole text into the
    writer's environment: `export FYRR_GITHUB_APP_KEY="$(cat fyrr.private-key.pem)"`.
 4. Collect the first three numbers. For the setup below, also look up the repository ID.
