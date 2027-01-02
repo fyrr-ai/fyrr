@@ -120,11 +120,12 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
     excerpt.highlights = Some(vec![[12, 17]]);
     assert_eq!(
         verify(&matched).unwrap().unwrap(),
-        format!("{path}:4 [text only, no grammar]")
+        (format!("{path}:4 [text only, no grammar]"), [12, 17])
     );
     // The whole query as written wins, but not inside a longer or a cut name.
     for (start, end, first, query, line) in [
         (0, 31, [0, 3], " čaj_šálek ", 5),
+        (12, 31, [12, 17], "čaj_šálek", 5),
         (0, 31, [0, 3], "Čaj_šálek", 2),
         (0, 31, [0, 3], "čaj_šál", 2),
         (0, 31, [0, 3], "te", 2),
@@ -142,7 +143,10 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
         excerpt.highlights = Some(vec![first]);
         assert_eq!(
             tree.verify(&project, &named, query).unwrap().unwrap(),
-            format!("{path}:{line} [text only, no grammar]"),
+            (
+                format!("{path}:{line} [text only, no grammar]"),
+                if line == 5 { [18, 27] } else { first }
+            ),
             "{query} in {start}..{end}"
         );
     }
@@ -299,7 +303,7 @@ async fn published_syntax_stays_when_parsing_takes_too_long() {
         "excerpt":{"start":0,"end":10,"text":"def sip():","highlights":[[4,7]]}
     }))
     .unwrap();
-    let cited = Some("čaj.py:2".to_owned());
+    let cited = Some(("čaj.py:2".to_owned(), [4, 7]));
     assert_eq!(verify(&[path], Some(&known), &hit).unwrap(), cited);
     assert!(verify(&[path], None, &hit).is_err());
     // Lengths are only a hint. Wrong ones cost a parse.

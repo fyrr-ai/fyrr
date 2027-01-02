@@ -539,13 +539,14 @@ impl Snapshot {
 
     /// Check one hit against the committed bytes and its section. Returns its
     /// title with a line number when the search located a match: the line of the
-    /// whole query if the passage shows it, else of the first matching token.
+    /// whole query if the passage shows it, else of the first matching token. The
+    /// range of that match counts characters of the record, as highlights do.
     fn verify(
         &self,
         project: &Project,
         hit: &SearchHit,
         query: &str,
-    ) -> io::Result<Option<String>> {
+    ) -> io::Result<Option<(String, [u32; 2])>> {
         let revision = self.revision.as_str();
         let denied = io::ErrorKind::PermissionDenied;
         let path = hit.root_id.as_str();
@@ -612,14 +613,22 @@ impl Snapshot {
             start + at.map_or(text.len(), |(at, _)| at)
         };
         let passage = offset(excerpt.start)..offset(excerpt.end);
-        let at = whole(file, passage, query).unwrap_or_else(|| offset(from));
+        let chars = |text: &str| u32::try_from(text.chars().count()).map_err(|_| denied);
+        let cited = match whole(file, passage.clone(), query) {
+            Some(at) => {
+                let from = excerpt.start + chars(&file[passage.start..at])?;
+                [from, from + chars(query.trim())?]
+            }
+            None => [from, to],
+        };
+        let at = offset(cited[0]);
         let line = 1 + data[..at].iter().filter(|&&b| b == b'\n').count();
         let suffix = if crate::code::text_only(path, data) {
             " [text only, no grammar]"
         } else {
             ""
         };
-        Ok(Some(format!("{path}:{line}{suffix}")))
+        Ok(Some((format!("{path}:{line}{suffix}"), cited)))
     }
 
     /// The path and committed text of the indexed file behind a citation. None for
@@ -662,8 +671,12 @@ impl Snapshot {
         }
         self.check(project)?;
         for hit in hits {
-            if let Some(title) = self.verify(project, hit, query).map_err(|_| denied)? {
+            if let Some((title, cited)) = self.verify(project, hit, query).map_err(|_| denied)? {
                 hit.title = Some(title);
+                // The terminal shows the part of the passage around this match.
+                if let Some(excerpt) = &mut hit.excerpt {
+                    excerpt.highlights = Some(vec![cited]);
+                }
             }
         }
         reopen(project)?;
