@@ -39,6 +39,8 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
             &Origin {
                 branch: p.branch.clone(),
                 upgrade: false,
+                slow: BTreeSet::new(),
+                sections: BTreeMap::new(),
             },
             &revision,
             path,
@@ -46,6 +48,7 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
             bytes.as_bytes(),
         )
         .unwrap()
+        .0
     };
     let doc = make(&project);
     let map = doc
@@ -58,7 +61,7 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
     assert_eq!(map["ref"], "refs/heads/main");
     assert_eq!(map["commit_sha"], revision);
     assert_eq!(map["revision"], revision);
-    assert_eq!(doc.source_revision, Some(format!("git1:{revision}")));
+    assert_eq!(doc.source_revision, Some(format!("git2:{revision}")));
     assert_eq!(map["worktree_id"], project.worktree_id);
     assert_eq!(doc.readers, ["usr:me"]);
     assert_eq!(doc.sections[1].text, text);
@@ -84,6 +87,8 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
         origin: Origin {
             branch: project.branch.clone(),
             upgrade: false,
+            slow: BTreeSet::new(),
+            sections: BTreeMap::new(),
         },
         revision: revision.clone(),
         files: [(path.to_owned(), (blob.clone(), bytes.len()))].into(),
@@ -175,4 +180,146 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
     assert!(readable(&project, path).is_err());
     project.branch = None;
     assert!(make(&project).metadata.unwrap().connector_map.unwrap()["ref"].is_null());
+}
+
+#[tokio::test]
+async fn published_syntax_stays_when_parsing_takes_too_long() {
+    let (_, dir) = crate::lease::tests::local_config("git-slow");
+    let loaded = fyrr_core::config::parse(&format!(
+        "[namespace]\nname='folder'\n[storage]\nuri='file://{}'\n\
+         [identity]\nstdio_user='me'\nstdio_readers=['usr:me']\nhashing_key={{env='PATH'}}\n\
+         [[sources]]\nid='folder'\ntype='local-files'\npermissions='fixed'\nreaders=['usr:me']\n",
+        dir.display()
+    ))
+    .unwrap();
+    let config = &loaded.config;
+    crate::commit::create(config).await.unwrap();
+    let revision = "a".repeat(40);
+    let project = Project {
+        root: dir.join("root"),
+        state: dir.join("state"),
+        shared: dir.join("b".repeat(64)),
+        worktree_id: "c".repeat(64),
+        branch: None,
+        revision: Some(revision.clone()),
+    };
+    let origin = |upgrade: bool, slow: &[&str]| Origin {
+        branch: None,
+        upgrade,
+        slow: slow.iter().map(|&path| path.to_owned()).collect(),
+        sections: BTreeMap::new(),
+    };
+    let text = "# 🍵\ndef sip(): pass\n";
+    let blob = hex::encode(ring::digest::digest(
+        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        format!("blob {}\0{text}", text.len()).as_bytes(),
+    ));
+    let render = |origin: &Origin, path: &str, text: &str| {
+        document(&project, origin, &revision, path, &blob, text.as_bytes()).unwrap()
+    };
+
+    // What the older renderer published, before it knew scripts without a suffix.
+    let old = crate::folder::project::Renderers(&[1]);
+    let fast = origin(false, &[]);
+    let late = origin(false, &["slow's.py", "sip"]);
+    let changes = [
+        render(&late, "slow's.py", text),
+        render(&fast, "sip", text),
+        render(&fast, "čaj.py", text),
+        render(&fast, "broken.py", "def sip(\n"),
+    ]
+    .map(|(mut change, _)| {
+        change.source_revision = Some(old.revision(&revision));
+        change
+    });
+    crate::python::sync_git_snapshot(&loaded, old, &revision, changes.into())
+        .await
+        .unwrap();
+    for (slow, expected) in [
+        (&["slow's.py", "sip"][..], Ok(())),
+        (&["čaj.py"], Err(WriterError::BatchInvalid)),
+        (&["sip", "čaj.py"], Err(WriterError::BatchInvalid)),
+        (&["broken.py"], Err(WriterError::BatchInvalid)),
+        (&["unknown.py"], Err(WriterError::BatchInvalid)),
+    ] {
+        let kept = keeps_syntax(config, &origin(true, slow), &revision).await;
+        assert_eq!(kept, expected, "{slow:?}");
+    }
+    // Without both an upgrade and a slow file, nothing is read from storage.
+    let missing =
+        fyrr_core::config::parse("[namespace]\nname='folder'\n[storage]\nuri='file:///missing'\n")
+            .unwrap()
+            .config;
+    for origin in [origin(true, &[]), origin(false, &["čaj.py"])] {
+        assert_eq!(keeps_syntax(&missing, &origin, &revision).await, Ok(()));
+    }
+
+    // A file published as text stays text, even if it could be parsed by now.
+    let python = "#!/usr/bin/env python3\n".to_owned() + text;
+    let (parsed, timeout) = render(&fast, "sip", &python);
+    assert!(!timeout && parsed.sections.len() == 2);
+    let (kept, timeout) = render(&late, "sip", &python);
+    assert!(timeout && kept.sections.len() == 1);
+    assert_eq!(kept.sections[0].text, python);
+    let map = kept.metadata.unwrap().connector_map.unwrap();
+    assert_eq!(map["extraction_status"], "text_fallback");
+    assert_eq!(map["reason"], "parse_limit");
+
+    // Nor must a hit depend on how fast a file parses. Here `slow` stands for a
+    // parser that is now out of time.
+    let path = "čaj.py";
+    let (published, _) = render(&fast, path, text);
+    fs::create_dir_all(&project.root).unwrap();
+    fs::write(project.root.join(path), text).unwrap();
+    let known: Vec<_> = published.sections.iter().map(|s| s.text.len()).collect();
+    let verify = |slow: &[&str], lengths: Option<&[usize]>, hit: &SearchHit| {
+        let mut origin = origin(false, slow);
+        origin.sections = lengths
+            .map(|lengths| (path.to_owned(), lengths.to_vec()))
+            .into_iter()
+            .collect();
+        let snapshot = Snapshot {
+            worktree: project.worktree_id.clone(),
+            branch: None,
+            origin,
+            revision: revision.clone(),
+            files: [(path.to_owned(), (blob.clone(), text.len()))].into(),
+            skipped: BTreeSet::new(),
+            unpublished: false,
+        };
+        snapshot.verify(&project, hit, "sip")
+    };
+    let location = json!([path, published.sections[1].location]);
+    let id = digest_json(&location, Json::Compact) + ":0";
+    let body = published.sections[1].text.as_str();
+    let hit: SearchHit = serde_json::from_value(json!({
+        "root_id":path,"record_id":id,"source_id":"folder","source_type":"local-files",
+        "source_uri":source_uri(&project.worktree_id, &revision, path).unwrap(),"title":path,
+        "labels":[],"score":1.0,"revision":record_revision("folder",path,&id,body),"content":body,
+        "excerpt":{"start":0,"end":10,"text":"def sip():","highlights":[[4,7]]}
+    }))
+    .unwrap();
+    let cited = Some("čaj.py:2".to_owned());
+    assert_eq!(verify(&[path], Some(&known), &hit).unwrap(), cited);
+    assert!(verify(&[path], None, &hit).is_err());
+    // Lengths are only a hint. Wrong ones cost a parse.
+    for wrong in [
+        &[][..],
+        &[1],
+        &[3, text.len() - 3],
+        &[known[0], usize::MAX],
+        &[known[0], known[1], 1],
+        &[text.len()],
+    ] {
+        assert_eq!(verify(&[], Some(wrong), &hit).unwrap(), cited, "{wrong:?}");
+        assert!(verify(&[path], Some(wrong), &hit).is_err(), "{wrong:?}");
+    }
+    for field in ["record_id", "revision", "content", "source_uri"] {
+        let mut changed = serde_json::to_value(&hit).unwrap();
+        changed[field] = json!("changed");
+        let changed = serde_json::from_value(changed).unwrap();
+        assert!(verify(&[path], Some(&known), &changed).is_err(), "{field}");
+    }
+    fs::write(project.root.join(path), text.replace("sip", "tea")).unwrap();
+    assert!(verify(&[path], Some(&known), &hit).is_err());
 }

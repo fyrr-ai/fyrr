@@ -6,7 +6,7 @@ use super::{Index, Project, RENDERERS, reclaim};
 use crate::prepare::{self, ContentChange, Judged};
 use crate::{Result, WriterError};
 use fyrr_core::config::{Config, LoadedConfig, PermissionsMode, SourceConfig};
-use fyrr_core::connector::{ChangeOp, DocumentChange, DocumentMetadata, SyncKind};
+use fyrr_core::connector::{ChangeOp, DocumentChange, DocumentMetadata, Section, SyncKind};
 use fyrr_core::limits::{Json, digest_json, record_revision, try_json_len};
 use fyrr_core::mcp::SearchHit;
 use fyrr_core::publication::ContentManifest;
@@ -80,6 +80,15 @@ fn source_uri(worktree: &str, revision: &str, path: &str) -> io::Result<String> 
     Ok(uri.to_string())
 }
 
+/// The rows of this commit from any renderer that this build knows.
+fn known_rows(revision: &str) -> String {
+    let known: Vec<_> = RENDERERS
+        .revisions(revision)
+        .map(|known| format!("source_revision = {}", fyrr_storage::sql(&known)))
+        .collect();
+    format!("source_id = 'folder' AND ({})", known.join(" OR "))
+}
+
 fn content_rows(revision: &str) -> String {
     format!(
         "source_id = 'folder' AND source_revision = {}",
@@ -96,6 +105,43 @@ struct Origin {
     branch: Option<String>,
     /// An older renderer published this commit.
     upgrade: bool,
+    /// Paths that took too long to parse, so their text is published instead.
+    /// A later attempt could finish in time and must not differ from that.
+    slow: BTreeSet<String>,
+    /// The length in bytes of each published section of a path, unless it has
+    /// only one. A search uses these to find a hit again, because parsing
+    /// could now run out of time.
+    /// They can come from a receipt, so check what they select.
+    sections: BTreeMap<String, Vec<usize>>,
+}
+
+/// The source revision and connector map of one published row.
+async fn stored(
+    dataset: &lance::Dataset,
+    rows: &str,
+) -> Result<Option<(String, serde_json::Value)>> {
+    let bad = WriterError::PublicationUnavailable;
+    let row = dataset
+        .scan()
+        .project(&["connector_map", "source_revision"])?
+        .filter(rows)?
+        .limit(Some(1), None)?
+        .try_into_batch()
+        .await?;
+    if row.num_rows() == 0 {
+        return Ok(None);
+    }
+    let revision = crate::apply::strings(&row, "source_revision")?.value(0);
+    let maps = row
+        .column_by_name("connector_map")
+        .and_then(|column| {
+            column
+                .as_any()
+                .downcast_ref::<arrow_array::LargeBinaryArray>()
+        })
+        .ok_or(bad)?;
+    let map = serde_json::from_slice(maps.value(0)).map_err(|_| bad)?;
+    Ok(Some((revision.to_owned(), map)))
 }
 
 async fn origin(project: &Project, config: &Config) -> Result<Origin> {
@@ -105,39 +151,17 @@ async fn origin(project: &Project, config: &Config) -> Result<Origin> {
     let new = Origin {
         branch: project.branch.clone(),
         upgrade: false,
+        slow: BTreeSet::new(),
+        sections: BTreeMap::new(),
     };
     if head.content.is_none() {
         return Ok(new);
     }
-    let known: Vec<_> = RENDERERS
-        .revisions(revision)
-        .map(|known| format!("source_revision = {}", fyrr_storage::sql(&known)))
-        .collect();
     let dataset = fyrr_storage::pinned(config, &head).await?;
-    let row = dataset
-        .scan()
-        .project(&["connector_map", "source_revision"])?
-        .filter(&format!(
-            "source_id = 'folder' AND ({})",
-            known.join(" OR ")
-        ))?
-        .limit(Some(1), None)?
-        .try_into_batch()
-        .await?;
-    if row.num_rows() == 0 {
+    let Some((rendered, map)) = stored(&dataset, &known_rows(revision)).await? else {
         return Ok(new);
-    }
-    let upgrade =
-        crate::apply::strings(&row, "source_revision")?.value(0) != RENDERERS.revision(revision);
-    let maps = row
-        .column_by_name("connector_map")
-        .and_then(|column| {
-            column
-                .as_any()
-                .downcast_ref::<arrow_array::LargeBinaryArray>()
-        })
-        .ok_or(bad)?;
-    let map: serde_json::Value = serde_json::from_slice(maps.value(0)).map_err(|_| bad)?;
+    };
+    let upgrade = rendered != RENDERERS.revision(revision);
     if map["worktree_id"] != project.worktree_id || map["commit_sha"] != revision {
         return Err(bad);
     }
@@ -148,9 +172,47 @@ async fn origin(project: &Project, config: &Config) -> Result<Origin> {
         }
         _ => return Err(bad),
     };
-    Ok(Origin { branch, upgrade })
+    Ok(Origin {
+        branch,
+        upgrade,
+        ..new
+    })
 }
 
+/// A slow machine is no reason to replace published syntax. An older renderer's
+/// text has none to lose, so only such a file may become text in an upgrade.
+async fn keeps_syntax(config: &Config, origin: &Origin, revision: &str) -> Result<()> {
+    if !origin.upgrade || origin.slow.is_empty() {
+        return Ok(());
+    }
+    let head = fyrr_storage::optional_head(config)
+        .await?
+        .ok_or(WriterError::PublicationUnavailable)?;
+    let dataset = fyrr_storage::pinned(config, &head).await?;
+    for path in &origin.slow {
+        let id = fyrr_storage::sql(path);
+        let rows = format!("{} AND root_id = {id}", known_rows(revision));
+        let prior = stored(&dataset, &rows).await?;
+        if prior.is_none_or(|(_, map)| map["extraction_status"] != "text_fallback") {
+            return Err(WriterError::BatchInvalid);
+        }
+    }
+    Ok(())
+}
+
+/// The section with this record ID, and the byte where it starts.
+fn find(path: &str, sections: Vec<Section>, record: &str) -> Option<(usize, Section)> {
+    let mut start = 0;
+    for section in sections {
+        if digest_json(&json!([path, section.location]), Json::Compact) + ":0" == record {
+            return Some((start, section));
+        }
+        start += section.text.len();
+    }
+    None
+}
+
+/// Also returns whether parsing ran out of time. See [`crate::code::extract`].
 fn document(
     project: &Project,
     origin: &Origin,
@@ -158,7 +220,7 @@ fn document(
     path: &str,
     blob: &str,
     data: &[u8],
-) -> io::Result<DocumentChange> {
+) -> io::Result<(DocumentChange, bool)> {
     let invalid = io::ErrorKind::InvalidData;
     // The local connector map is private to this worktree. Never store absolute paths.
     let repo = project
@@ -172,11 +234,8 @@ fn document(
         ("worktree_id".to_owned(), json!(project.worktree_id)),
         ("blob_sha".to_owned(), json!(blob)),
     ]);
-    let (sections, timeout) = crate::code::extract(path, revision, data, &mut map);
-    // A slow machine is no reason to replace a published rendering.
-    if timeout && origin.upgrade {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
+    let slow = origin.slow.contains(path);
+    let (sections, timeout) = crate::code::extract(path, revision, data, &mut map, slow);
     // Syntax may fall back to text. Losing bytes or introducing a placeholder
     // instead of the committed file would be a partial scan.
     if sections.is_empty()
@@ -187,7 +246,7 @@ fn document(
     {
         return Err(invalid.into());
     }
-    Ok(DocumentChange {
+    let document = DocumentChange {
         op: ChangeOp::Upsert,
         root_id: path.to_owned(),
         source_revision: Some(RENDERERS.revision(revision)),
@@ -211,7 +270,8 @@ fn document(
         }),
         attributes: Vec::new(),
         sections,
-    })
+    };
+    Ok((document, timeout))
 }
 
 /// One complete scan of the commit. Every blob was verified and every file was
@@ -238,6 +298,8 @@ struct Receipt {
     cursor: String,
     publication_id: String,
     rows: u64,
+    slow: BTreeSet<String>,
+    sections: BTreeMap<String, Vec<usize>>,
 }
 
 /// Everything besides the Git objects that decides how a commit is rendered.
@@ -308,7 +370,7 @@ impl Stage {
 fn collect(
     project: &Project,
     config: &Config,
-    origin: Origin,
+    mut origin: Origin,
     render: bool,
 ) -> Result<(Snapshot, Vec<DocumentChange>)> {
     let revision = project
@@ -346,11 +408,11 @@ fn collect(
             if !render {
                 return Ok(());
             }
-            stage.push(
-                config,
-                source,
-                document(project, &origin, revision, path, blob, data)?,
-            )
+            let (document, timeout) = document(project, &origin, revision, path, blob, data)?;
+            if timeout {
+                origin.slow.insert(path.to_owned());
+            }
+            stage.push(config, source, document)
         },
     )
     .map_err(|err| match err.kind() {
@@ -456,7 +518,7 @@ impl Snapshot {
         self.unpublished
     }
 
-    /// Check one hit against the committed bytes, rendered again. Returns its
+    /// Check one hit against the committed bytes and its section. Returns its
     /// title with a line number when the search located a match: the line of the
     /// whole query if the passage shows it, else of the first matching token.
     fn verify(
@@ -489,61 +551,58 @@ impl Snapshot {
         let data = current(project, path, *size)?
             .filter(|data| git::matches_oid(blob, "blob", data))
             .ok_or(denied)?;
-        let doc = document(project, &self.origin, revision, path, blob, &data)?;
-        let mut start = 0;
-        for section in &doc.sections {
-            let text = section.text.as_str();
-            let id = digest_json(&json!([path, section.location]), Json::Compact) + ":0";
-            if id == hit.record_id {
-                if hit.revision != record_revision("folder", path, &id, text)
-                    || hit.content.as_deref().is_some_and(|s| s != text)
-                {
-                    return Err(denied.into());
-                }
-                if let Some(excerpt) = &hit.excerpt {
-                    if excerpt.start >= excerpt.end
-                        || excerpt.end as usize > text.chars().count()
-                        || !text
-                            .chars()
-                            .skip(excerpt.start as usize)
-                            .take((excerpt.end - excerpt.start) as usize)
-                            .eq(excerpt.text.chars())
-                    {
-                        return Err(denied.into());
-                    }
-                    // Highlights count Unicode scalars from the record start.
-                    // A passage alone cannot locate a match within a multiline file.
-                    if let Some(&[from, to]) = excerpt.highlights.as_deref().and_then(|h| h.first())
-                    {
-                        if from < excerpt.start || from >= to || to > excerpt.end {
-                            return Err(denied.into());
-                        }
-                        let file = str::from_utf8(&data).map_err(|_| denied)?;
-                        let offset = |chars: u32| {
-                            let at = text.char_indices().nth(chars as usize);
-                            start + at.map_or(text.len(), |(at, _)| at)
-                        };
-                        let passage = offset(excerpt.start)..offset(excerpt.end);
-                        let at = whole(file, passage, query).unwrap_or_else(|| offset(from));
-                        let line = 1 + data[..at].iter().filter(|&&b| b == b'\n').count();
-                        let map = doc.metadata.and_then(|meta| meta.connector_map);
-                        // Only a missing grammar sets this reason.
-                        let text_only = map.is_some_and(|m| {
-                            m.get("reason") == Some(&json!("unsupported_grammar"))
-                        });
-                        let suffix = if text_only {
-                            " [text only, no grammar]"
-                        } else {
-                            ""
-                        };
-                        return Ok(Some(format!("{path}:{line}{suffix}")));
-                    }
-                }
-                return Ok(None);
-            }
-            start += text.len();
+        let file = str::from_utf8(&data).map_err(|_| denied)?;
+        // The hit's record ID confirms the lengths. Without a match, render again.
+        let single = [file.len()];
+        let lengths = self.origin.sections.get(path);
+        let known = crate::code::cut(file, lengths.map_or(&single[..], Vec::as_slice))
+            .and_then(|sections| find(path, sections, &hit.record_id));
+        let (start, section) = if let Some(known) = known {
+            known
+        } else {
+            let (doc, _) = document(project, &self.origin, revision, path, blob, &data)?;
+            find(path, doc.sections, &hit.record_id).ok_or(denied)?
+        };
+        let text = section.text.as_str();
+        if hit.revision != record_revision("folder", path, &hit.record_id, text)
+            || hit.content.as_deref().is_some_and(|s| s != text)
+        {
+            return Err(denied.into());
         }
-        Err(denied.into())
+        let Some(excerpt) = &hit.excerpt else {
+            return Ok(None);
+        };
+        if excerpt.start >= excerpt.end
+            || excerpt.end as usize > text.chars().count()
+            || !text
+                .chars()
+                .skip(excerpt.start as usize)
+                .take((excerpt.end - excerpt.start) as usize)
+                .eq(excerpt.text.chars())
+        {
+            return Err(denied.into());
+        }
+        // Highlights count Unicode scalars from the record start.
+        // A passage alone cannot locate a match within a multiline file.
+        let Some(&[from, to]) = excerpt.highlights.as_deref().and_then(|h| h.first()) else {
+            return Ok(None);
+        };
+        if from < excerpt.start || from >= to || to > excerpt.end {
+            return Err(denied.into());
+        }
+        let offset = |chars: u32| {
+            let at = text.char_indices().nth(chars as usize);
+            start + at.map_or(text.len(), |(at, _)| at)
+        };
+        let passage = offset(excerpt.start)..offset(excerpt.end);
+        let at = whole(file, passage, query).unwrap_or_else(|| offset(from));
+        let line = 1 + data[..at].iter().filter(|&&b| b == b'\n').count();
+        let suffix = if crate::code::text_only(path, &data) {
+            " [text only, no grammar]"
+        } else {
+            ""
+        };
+        Ok(Some(format!("{path}:{line}{suffix}")))
     }
 
     /// All hits must pass before any bytes or counts can be printed.
@@ -578,12 +637,20 @@ pub(super) async fn refresh(index: &Index) -> Result<Snapshot> {
     let current = reopen(project)?;
     check_config(&current, &loaded.config)?;
     let config = loaded.config.clone();
-    let origin = origin(&current, &config).await?;
+    let mut origin = origin(&current, &config).await?;
     let inputs = inputs(&current, &config, &origin);
     let path = project.state.join("snapshot.json");
     let receipt = fs::read(&path)
         .ok()
         .and_then(|data| serde_json::from_slice::<Receipt>(&data).ok());
+    // Render a commit the same way again, also in another build of this renderer.
+    if let Some(receipt) = &receipt
+        && let Some(oid) = &current.revision
+        && RENDERERS.cursor_revision(&receipt.cursor).ok() == Some(&RENDERERS.revision(oid))
+    {
+        origin.slow.clone_from(&receipt.slow);
+        origin.sections.clone_from(&receipt.sections);
+    }
     // A receipt can only confirm. Anything else is decided by a full scan.
     if let Some(receipt) = &receipt
         && inputs.as_ref() == Some(&receipt.inputs)
@@ -631,6 +698,17 @@ async fn publish(
     }
     reopen(project)?;
     check_config(project, &loaded.config)?;
+    keeps_syntax(&loaded.config, &snapshot.origin, &snapshot.revision).await?;
+    if render {
+        snapshot.origin.sections = documents
+            .iter()
+            .filter(|d| d.sections.len() > 1)
+            .map(|d| {
+                let lengths = d.sections.iter().map(|s| s.text.len()).collect();
+                (d.root_id.clone(), lengths)
+            })
+            .collect();
+    }
     // The sync owner binds this exact document set to the OID, finishes
     // reconciliation and confirms the commit before returning success.
     let scanned = documents.iter().map(|d| d.sections.len() as u64).sum();
@@ -670,6 +748,8 @@ async fn publish(
         cursor,
         publication_id: manifest.publication_id,
         rows,
+        slow: snapshot.origin.slow.clone(),
+        sections: snapshot.origin.sections.clone(),
     };
     Ok((snapshot, Some(receipt)))
 }

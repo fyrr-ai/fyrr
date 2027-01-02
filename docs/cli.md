@@ -600,6 +600,14 @@ Use `--json` for the same structured output as a pipe.
 For Rust, Python, TypeScript, TSX, JavaScript, JSX and Go, the index uses
 Tree-sitter to split text at recognized declarations. To read the
 matching section, run `fyrr search charge_once --output content`.
+A file without an extension is read as Python if its first line starts
+Python directly or through `env`, such as `#!/usr/bin/env python3`.
+Use `#!/usr/bin/env -S python3 -u` for arguments on Linux. The index
+recognizes `env python3 -u` as Python too, but Linux passes `python3 -u`
+as one program name without `-S`. If options leave the program unclear,
+the file stays text.
+In Go, a comment directly above a declaration stays in its section unless
+it is too long. An empty line between them keeps it out.
 Other UTF-8 text stays searchable. When a file has no supported grammar,
 the terminal excerpt marks its verified line with `[text only, no grammar]`.
 A line number locates a matching term. It cannot prove which definition
@@ -641,8 +649,7 @@ Each new commit adds a copy of the worktree's index. After an index is an
 hour old, the first search or `fyrr init` at a new commit removes copies
 that were replaced over an hour ago, at most about once an hour. It first
 checks the new copy. It leaves Git, your files, private findings and the
-indexes of other worktrees alone. A search of the same commit never starts
-it, so old copies stay until you search a new one.
+indexes of other worktrees alone. Reusing an index never starts cleanup.
 
 That one command takes longer, more so for a large index, and other
 searches in the worktree wait for it. If the cleanup stops early, the command
@@ -650,6 +657,26 @@ prints a warning and some old copies may remain. The new copy is checked
 again before the search answers. If you interrupt a command while it updates
 the index, searches in this worktree can fail with `committer_busy` for up
 to a minute.
+
+**Upgrading a development build.** When a newer build splits files
+differently, its first search or `fyrr init` in each worktree rebuilds
+that worktree's index once, even at the same commit. That command takes
+longer and can also start the cleanup. From then on, an older development
+build refuses to search or update that index and stops with
+`cursor_invalid`. A new commit does not help: use the newer build in that
+worktree. No released version uses this index, and the rebuild does not
+touch team namespaces.
+
+A file that takes too long to parse is indexed as text. During a rebuild at
+the same commit, this applies only to files that the old index also held as
+text. Otherwise the command stops with `batch_invalid` and keeps the old
+index. Repeat it when the computer is less busy. If that does not help,
+make a new commit.
+
+Another build, or a lost `snapshot.json` in the worktree's private state,
+makes the next command parse every file again. If a file near the time limit
+then gives another result, the command stops with `changed_rows_invalid` and
+keeps the index. Repeat it, or make a new commit.
 
 An explicit `--config`, `FYRR_CONFIG`, an existing `fyrr.toml` in the
 current directory, or any of `FYRR_READER`, `FYRR_NAMESPACE` and

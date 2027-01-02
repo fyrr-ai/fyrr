@@ -267,6 +267,15 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
             assert_eq!(search(&repo, "platby.rs"), published);
             assert_eq!(fs::read_to_string(&receipt).unwrap(), valid);
         }
+        // Stand in for a parser that now runs out of time. The published
+        // sections still confirm the hit and its line.
+        fs::write(&receipt, with("slow", serde_json::json!(["platby.rs"]))).unwrap();
+        assert_eq!(search(&repo, "platby.rs"), published);
+        assert!(terminal("apricot").starts_with("1. platby.rs:3 (folder)"));
+        // Wrong lengths of its sections only cost a parse.
+        let lengths = serde_json::json!({"platby.rs": [1, u64::MAX]});
+        fs::write(&receipt, with("sections", lengths)).unwrap();
+        assert_eq!(search(&repo, "platby.rs"), published);
         // Stand in for an index from a parser with different output. The one
         // that made it can search. Any other fails closed after a full scan.
         let cursor = state.join("index/namespaces/folder/cursors/folder-content.json");
@@ -281,8 +290,8 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         assert!(!stale.status.success() && stale.stdout.is_empty());
         assert!(common::text(&stale).1.contains("changed_rows_invalid"));
         // Only a newer build can read its rendering, even with a receipt.
-        fs::write(&cursor, confirmed.replace("git1:", "git2:")).unwrap();
-        fs::write(&receipt, valid.replace("git1:", "git2:")).unwrap();
+        fs::write(&cursor, confirmed.replace("git2:", "git3:")).unwrap();
+        fs::write(&receipt, valid.replace("git2:", "git3:")).unwrap();
         let newer = command(&repo).args(query).output().unwrap();
         assert!(!newer.status.success() && newer.stdout.is_empty());
         assert!(common::text(&newer).1.contains("cursor_invalid"));
@@ -418,9 +427,15 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     assert!(summary.contains("Commit an eligible text file"));
     assert!(!summary.contains("fyrr search"));
 
-    // Search returns only the matching committed declaration, without its preamble.
+    // Search returns only the matching committed declaration, without its preamble
+    // but with its Go documentation.
     let files = [
         ("čaj.py", "# 🍵", "def sip(): return 'cranberry'"),
+        (
+            "sip",
+            "#!/usr/bin/env python3\r\n# 🍵",
+            "def sip(): return 'cranberry'",
+        ),
         ("cup.ts", "// 🍵", "function sip() { return 'cranberry' }"),
         (
             "view.tsx",
@@ -433,6 +448,11 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
             "function Cup() { return <b>cranberry</b> }",
         ),
         ("cup.mjs", "// 🍵", "function* sip() { yield 'cranberry' }"),
+        (
+            "cup.go",
+            "package tea\r\n",
+            "// Sip drinks 🍵.\r\nfunc Sip() string { return \"cranberry\" }",
+        ),
     ];
     for (path, comment, body) in files {
         fs::write(repo.join(path), format!("{comment}\r\n{body}\r\n")).unwrap();

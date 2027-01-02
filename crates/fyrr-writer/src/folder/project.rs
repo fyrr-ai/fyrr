@@ -26,7 +26,7 @@ use index::Index;
 #[derive(Clone, Copy)]
 pub(crate) struct Renderers(pub(crate) &'static [u32]);
 
-pub(crate) const RENDERERS: Renderers = Renderers(&[1]);
+pub(crate) const RENDERERS: Renderers = Renderers(&[1, 2]);
 
 impl Renderers {
     fn revisions(self, oid: &str) -> impl DoubleEndedIterator<Item = String> {

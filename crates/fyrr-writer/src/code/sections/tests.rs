@@ -5,7 +5,7 @@ const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 fn check(path: &str, source: &str, status: &str) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert("ref".into(), "main".into());
-    let (sections, _) = extract(path, REVISION, source.as_bytes(), &mut map);
+    let (sections, _) = extract(path, REVISION, source.as_bytes(), &mut map, false);
     assert_eq!(map["path"], path);
     assert_eq!(map["ref"], "main");
     assert_eq!(map["revision"], REVISION);
@@ -139,6 +139,59 @@ fn fallback_and_limits_do_not_publish_spurious_definitions() {
         assert_eq!(map["reason"], "unsupported_grammar");
         assert!(map["sections"][0].get("code_symbol").is_none());
     }
+    // Only an interpreter named python counts, and only without an extension.
+    let python = "#!/usr/bin/env python3";
+    for (path, line, language) in [
+        ("sip", "#!/bin/sh\n# python3", "unknown"),
+        ("sip", "#!/bin/sh # /usr/bin/python3", "unknown"),
+        ("sip", "#!/usr/bin/env bash python3", "unknown"),
+        ("sip", "#!/opt/python3/bin/bash", "unknown"),
+        ("sip", "#!/usr/bin/python3-config", "unknown"),
+        ("sip", "\n#!/usr/bin/python3", "unknown"),
+        // `env` runs another program here, or nothing that is certain.
+        (
+            "sip",
+            "#!/usr/bin/env -S --chdir=./python3 /bin/cat",
+            "unknown",
+        ),
+        (
+            "sip",
+            "#!/usr/bin/env -S --chdir ./python3 /bin/cat",
+            "unknown",
+        ),
+        ("sip", "#!/usr/bin/env -S -C ./python3 /bin/cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S -iC./python3 /bin/cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S -u python3 cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S --argv0 python3 cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S P=/bin/python3 cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S -- cat python3", "unknown"),
+        ("sip", "#!/usr/bin/env -S -u FOO\\_cat python3", "unknown"),
+        ("sip", "#!/usr/bin/env -S P='a python3' cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S -u ${X} python3 cat", "unknown"),
+        ("sip", "#!/usr/bin/env -S -u # python3", "unknown"),
+        ("sip", "#!/usr/bin/env -S -0 python3", "unknown"),
+        ("sip", "#!/usr/bin/env -S --unknown python3", "unknown"),
+        ("sip", "#!/usr/bin/env -S -u", "unknown"),
+        ("sip", "#!/usr/bin/env -u python3", "unknown"),
+        ("sip", "#!/usr/bin/env -iS python3", "unknown"),
+        ("sip", "#!/usr/bin/env P=1 python3", "unknown"),
+        ("sip", "#!/usr/bin/env", "unknown"),
+        ("sip.in", python, "unknown"),
+        ("sip.json", python, "json"),
+        ("Makefile", python, "unknown"),
+        ("a/Dockerfile", python, "unknown"),
+        ("Gemfile", python, "unknown"),
+        ("Rakefile", python, "unknown"),
+        (".bashrc", python, "unknown"),
+    ] {
+        let map = check(
+            path,
+            &format!("{line}\ndef ghost(): pass\n"),
+            "text_fallback",
+        );
+        assert_eq!(map["language"], language, "{path} {line}");
+        assert_eq!(map["reason"], "unsupported_grammar");
+    }
     let map = check("many.rs", &"fn f() {}\n".repeat(200), "partial");
     assert_eq!(map["reason"], "metadata_limit");
     let long = format!("fn {}() {{}}\n", "á".repeat(129));
@@ -163,7 +216,7 @@ fn fallback_and_limits_do_not_publish_spurious_definitions() {
     check("empty.rs", "", "parsed");
     for (bytes, reason) in [(b"\x00", "binary"), (b"\xff", "invalid_utf8")] {
         let mut map = Map::new();
-        let (sections, _) = extract("bad.rs", REVISION, bytes, &mut map);
+        let (sections, _) = extract("bad.rs", REVISION, bytes, &mut map, false);
         assert_eq!(map["reason"], reason);
         assert_eq!(map["extraction_status"], "text_fallback");
         assert!(!map.contains_key("sections"));
@@ -201,6 +254,33 @@ fn python_methods_and_nested_functions_keep_original_offsets() {
         stub["sections"][0]["code_symbol"]["signature"],
         "def read() -> str:"
     );
+    for (path, line) in [
+        ("bin/sip", "#!/usr/bin/env python3"),
+        ("čaj.d/v1.2/sip", "#! /usr/bin/python3.12 -u"),
+        (".sip", "#!/usr/bin/env -S LANG=C python -u"),
+        ("sip", "#!/usr/bin/env python3 -u"),
+        ("sip", "#!/usr/bin/env -S -u FOO python3"),
+        (
+            "sip",
+            "#!/usr/bin/env -S -uFOO --unset BAR --unset=BAZ python3",
+        ),
+        ("sip", "#!/usr/bin/env -S -C /čaj --chdir=/bin/cat python3"),
+        ("sip", "#!/usr/bin/env -S -- python3"),
+        ("sip", "#!/usr/bin/env -S - P=${HOME}/čaj python3"),
+        ("sip", "#!/usr/bin/env -S -i --default-signal=PIPE python3"),
+        ("sip", "#!/usr/bin/env -vS python3"),
+        ("sip", "#!/usr/bin/env -Spython3 -u"),
+        ("sip", "#!/usr/bin/env --split-string=python3 -u"),
+    ] {
+        let map = check(path, &format!("{line}\r\n{source}"), "parsed");
+        assert_eq!(map["language"], "python");
+        assert_eq!(map["extractor_version"], "ts-python-1");
+        let symbol = &map["sections"][2]["code_symbol"];
+        assert_eq!(symbol["qualified_name"], "Čaj.brew");
+        let span = &symbol["source_span"];
+        assert_eq!(span["start_byte"], line.len() + 2 + 44);
+        assert_eq!(span["start_line"], 5);
+    }
     let broken = check(
         "broken.PYW",
         &(source.to_owned() + "def unfinished("),
@@ -273,4 +353,55 @@ fn typescript_javascript_and_go_use_distinct_grammars() {
     );
     assert_eq!(symbol(3)["signature"], "type Pot int");
     assert_eq!(symbol(3)["source_span"]["end_byte"], source.len());
+
+    // Only documentation directly above a declaration joins its section.
+    let body = "\t// 🍵\r\n".repeat(600);
+    let split = format!("// Brew.\r\nfunc Brew() {{\r\n{body}}}");
+    let func = format!("func Brew() string {{return\"{}\" }}", "č".repeat(99));
+    let [near, long] = [508, 510].map(|n| "// 🍵\n".repeat(n) + &func);
+    for (source, expected) in [
+        (
+            "// A.\r\n\r\n// Brew vaří 🍵.\r\n//go:noinline\r\nfunc Brew() {} // B.\r\nfunc Pour() {}",
+            vec![
+                "// Brew vaří 🍵.\r\n//go:noinline\r\nfunc Brew() {} // B.\r\n",
+                "func Pour() {}",
+            ],
+        ),
+        (
+            "var a = 1 // A.\n/* Brew. */ // B.\nfunc Brew() {}",
+            vec!["/* Brew. */ // B.\nfunc Brew() {}"],
+        ),
+        ("var a = `\n// A.`\nfunc Brew() {}", vec!["func Brew() {}"]),
+        (
+            "// A.\ntype (\n\t// Cup.\n\tCup interface {\n\t\t// Pour.\n\t\tPour()\n\t}\n)\n\
+             // Pot.\ntype /* B. */ Pot int",
+            vec![
+                "// Cup.\n\tCup interface {\n\t\t",
+                "// Pour.\n\t\tPour()\n\t}\n)\n",
+                "// Pot.\ntype /* B. */ Pot int",
+            ],
+        ),
+        // A section ends at the last line break within 4 KiB, or before the name
+        // that the limit cuts, but never before the end of the signature. A
+        // comment that leaves no room for the signature stays out.
+        (split.as_str(), vec![&split[..4095]]),
+        (near.as_str(), vec![&near[..4091]]),
+        (long.as_str(), vec![func.as_str()]),
+    ] {
+        let source = format!("package tea\n\n{source}");
+        let map = check("doc.go", &source, "parsed");
+        let text = |span: &Value| {
+            let at = |key: &str| usize::try_from(span[key].as_u64().unwrap()).unwrap();
+            &source[at("start_byte")..at("end_byte")]
+        };
+        let mut found = Vec::new();
+        for record in map["sections"].as_array().unwrap() {
+            if let Some(symbol) = record.get("code_symbol") {
+                let signature = symbol["signature"].as_str().unwrap();
+                assert!(text(&symbol["source_span"]).starts_with(signature));
+                found.push(text(&record["source_span"]));
+            }
+        }
+        assert_eq!(found, expected);
+    }
 }
