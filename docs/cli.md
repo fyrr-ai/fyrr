@@ -616,12 +616,25 @@ a caller uses.
 A caller can rank above the declaration, and a file gives only one hit.
 To find the declaration in the file of a hit, pass the hit's `source_uri`
 unchanged with the exact name. On a terminal, it is the `fyrr-git` link
-below the title.
+below the title. This example takes the first hit.
 
 ```sh
-fyrr search charge_once --json |
-  jq -c '{file_uri:.hits[0].source_uri,definition:"charge_once"}' |
+uri=$(fyrr search charge_once --json | jq -r '.hits[0].source_uri // empty')
+[ -n "$uri" ] &&
+  jq -nc --arg uri "$uri" '{file_uri:$uri,definition:"charge_once"}' |
   fyrr context read
+```
+
+Without a hit, the example skips the lookup and exits silently with status 1. Run
+`fyrr search charge_once` to see whether edited or deleted files were skipped.
+
+`not_found_in_file` can mean that the first hit only calls the function. Choose
+the declaring file from the search results and replace the first command. A
+hit's `root_id` is the file's path from the repository root.
+
+```sh
+uri=$(fyrr search charge_once --json |
+  jq -r '.hits[] | select(.root_id == "src/pay.rs").source_uri')
 ```
 
 Names, [results and limits](#find-a-declaration-in-one-indexed-github-file)
