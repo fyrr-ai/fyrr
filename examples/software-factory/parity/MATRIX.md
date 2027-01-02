@@ -14,16 +14,18 @@ manual file edits, elapsed time and the result for each client and task.
 More than one setup command fails the task. After a fix, repeat failed tasks
 on a new clean machine.
 
-| Task | Claude Code | Codex | Gemini CLI | Loom comparison |
-| --- | --- | --- | --- | --- |
-| 1. Install in one command and get a cited answer about the repository | Untested | Untested | Untested | Untested |
-| 2. Find a definition and its callers | Untested | Untested | Untested | Untested |
-| 3. Save a lesson about a function and recall it after a rename | Untested | Untested | Untested | Untested |
-| 4. Fail a test, fix it and get the fix offered in a later session | Untested | Untested | Untested | Untested |
-| 5. Kill the client and continue in a different client | Untested | Untested | Untested | Untested |
-| 6. Send a finding to someone who cannot read one source and verify it stays hidden | Untested | Untested | Untested | Out of scope |
-| 7. Answer a ticket using a company source outside Git | Untested | Untested | Untested | Out of scope |
-| 8. Delete a finding and remove the installation | Untested | Untested | Untested | Untested |
+| Task | Claude Code | Codex | Gemini CLI |
+| --- | --- | --- | --- |
+| 1. Install with one command and connect the client | Untested | Untested | Untested |
+| 2. Find a definition and its callers in a repository that is not cloned, through the team reader | Untested | Untested | Untested |
+| 3. Save a lesson about a function, move the function unchanged to another file and get the lesson back | Untested | Untested | Untested |
+| 4. Only if [#2246](https://github.com/fyrr-ai/fyrr/issues/2246) stays: fail a test, fix it and get the fix offered in a later session | Untested | Untested | Untested |
+| 5. Kill the client and continue in a different one | Untested | Untested | Untested |
+| 7. Answer a ticket that needs a company source outside Git, such as an email or a CRM record | Untested | Untested | Untested |
+| 8. Delete a finding and remove the installation | Untested | Untested | Untested |
+
+Task 6 was dropped. The numbers stay those of
+[#2456](https://github.com/fyrr-ai/fyrr/issues/2456).
 
 For tasks 3, 5 and 8, use two linked Git worktrees of the same repository
 under one user. Resume in a different client in the other worktree. Delete
@@ -33,9 +35,10 @@ code suppresses stale advice. Check that a separate clone stays isolated
 and removing one setup leaves the other working. Record any extra setup
 commands.
 
-Use the current Loom release and its installer on the same machine and
-repositories for tasks 1–5 and 8. Report where Loom performs better.
-Engram remains untested without early access.
+These tasks show that the product works, not that it helps. For that, see the
+[comparison with `rg` and Git](COMPARE_GIT.md) and the
+[comparison with Loom](COMPARE_LOOM.md) on the use cases that Loom documents.
+Engram is no longer compared. Its rows in [tasks.tsv](tasks.tsv) stay untested.
 
 ## Replay results
 
@@ -104,11 +107,7 @@ HTTP errors by status.
   at the 2026-12-29 commit. Target coding MCP, fast and listed compiler tiers,
   SQL statements, Python/shell/host islands, PR history, graph and coverage,
   recording and briefs. Claude Code and Codex plugins 1.2.839, Gemini extension 1.4.1.
-- [Engram study](https://engineering.atlassian.com/blog/engram-memory-for-coding-agents)
-  (2026-12-17) and [EAP plugin](https://github.com/atlassian-labs/atlassian-agent-plugins-beta/blob/d1356c9b621901ae4564c0fc712f5211a89a6043/docs/plugins/memory/README.md)
-  0.1.1 (2026-12-09), TWG 1.3.7 upload and recall on connected GitHub or
-  Bitbucket. Gemini automation is unconfirmed. The release replay leaves both
-  alternatives and live clients untested. The [optional Loom replay](LOOM.md)
+- Live clients and Loom are untested in the release replay. The [optional Loom replay](LOOM.md)
   reports offline discovery and literal lookup separately. Target Claude Code 2.1.358,
   Codex 0.180.0 and Gemini CLI 0.74.1. No vendor scores enter the matrix.
 
@@ -495,7 +494,7 @@ three windows have no structural labels. Null means unmeasured.
   REST request or reader query. In the native control, cold import
   exhausts the allowance after fetching 20 of 30 distinct principals.
 
-Loom, Engram, live Claude Code, Codex and Gemini CLI, unsupported grammars
+Loom, live Claude Code, Codex and Gemini CLI, unsupported grammars
 and the human pilot remain untested or unavailable. No planning, scheduling
 or agent execution is scored.
 
