@@ -327,6 +327,7 @@ impl PreparedReader {
             .map(|queries| queries.iter().map(String::as_str).collect::<Vec<_>>());
         let queries = batch.as_deref().unwrap_or(&single);
         let k = args.effective_limit() as usize;
+        let passed = lexical::IdentifierPage::parse(search.cursor.as_deref())?.start;
 
         let stage = Instant::now();
         let filter_counters = self.mirror.counters();
@@ -373,6 +374,10 @@ impl PreparedReader {
             super::dense::exact_scan_bound(selected)?;
         }
         if selected == 0 {
+            // An earlier page had records.
+            if search.cursor.is_some() {
+                return Err(StaleCursor);
+            }
             return Ok(self.nothing_admitted(args));
         }
         if batch.is_some() {
@@ -397,9 +402,9 @@ impl PreparedReader {
             && args.members.caps.is_none()
             && args.members.boosts.is_none();
         // Inspect the same admitted records before grouping at every page size.
-        let identifier = args.members.query_match == Some(TermMatch::Identifier);
+        let identifier = args.search.query_match == Some(TermMatch::Identifier);
         let (dense_k, lexical_k) = if identifier {
-            (DENSE_CANDIDATES, lexical::IDENTIFIER_ROWS + 1)
+            (DENSE_CANDIDATES, passed + lexical::IDENTIFIER_ROWS + 1)
         } else if dense_requested && text.is_some() {
             hybrid_mode.candidate_limits(depth, one_per_doc_uncapped)
         } else {
@@ -592,6 +597,8 @@ impl PreparedReader {
         SearchOutput {
             hits: Vec::new(),
             truncated: None,
+            identifier: (args.search.query_match == Some(TermMatch::Identifier))
+                .then(|| IdentifierMatches::new(false, None)),
             metadata,
         }
     }
@@ -1694,10 +1701,10 @@ impl PreparedReader {
             vec![]
         };
         let choice = args.members.rerank.as_ref();
-        let mut identifier = Vec::new();
-        if args.members.query_match == Some(TermMatch::Identifier) {
+        let (mut identifier, mut matches) = (Vec::new(), None);
+        if args.search.query_match == Some(TermMatch::Identifier) {
             let (start, before) = (Instant::now(), self.mirror.counters());
-            identifier = self
+            let (texts, found) = self
                 .identifier_hits(
                     &mut ranked_queries[0],
                     args,
@@ -1705,6 +1712,8 @@ impl PreparedReader {
                     &mut degraded,
                 )
                 .await?;
+            matches = Some(found);
+            identifier = texts;
             self.stage(&mut telemetry, "fusion", start, before);
         } else if !defer_root
             && (args.has_text() || choice.is_some_and(|r| r.query.is_some()))
@@ -1727,18 +1736,23 @@ impl PreparedReader {
                 hit.defer_root = true;
             }
         }
-        self.hydrate_selected(
-            selected,
-            degraded,
-            telemetry,
-            args.search
-                .text_hits
-                .filter(|_| args.search.order == Some(SearchOrder::UpdatedAt))
-                .map(|count| (count, output)),
-            args.members.fields.as_ref(),
-            snippets,
-        )
-        .await
+        let output = self
+            .hydrate_selected(
+                selected,
+                degraded,
+                telemetry,
+                args.search
+                    .text_hits
+                    .filter(|_| args.search.order == Some(SearchOrder::UpdatedAt))
+                    .map(|count| (count, output)),
+                args.members.fields.as_ref(),
+                snippets,
+            )
+            .await?;
+        Ok(SearchOutput {
+            identifier: matches,
+            ..output
+        })
     }
 
     /// Nested stages share mirror counters with the other lane. Keep their

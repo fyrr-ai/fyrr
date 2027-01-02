@@ -1,7 +1,7 @@
 use crate::error::*;
 use crate::generation::pages;
 use fyrr_core::limits::{Json, json_len};
-use fyrr_core::mcp::{SearchHit, SearchOutput, Truncation};
+use fyrr_core::mcp::{IdentifierMatches, SearchHit, SearchOutput, Truncation};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -202,6 +202,7 @@ fn envelope_len(output: &SearchOutput, sent: Sent) -> Result<usize> {
     let empty = SearchOutput {
         hits: Vec::new(),
         truncated: output.truncated.clone(),
+        identifier: output.identifier.clone(),
         metadata: output.metadata.clone(),
     };
     answer_len(&empty, sent)
@@ -326,6 +327,10 @@ pub(crate) fn fit_response(output: &mut SearchOutput, max: usize, sent: Sent) ->
         text_dropped: 0,
         hits_dropped: 0,
     });
+    // The next cursor would pass over the lines that are dropped here.
+    if let Some(identifier) = &mut output.identifier {
+        *identifier = IdentifierMatches::new(true, None);
+    }
     envelope = envelope_len(output, sent)?;
     let mut remaining = BTreeMap::<Option<u32>, usize>::new();
     for hit in &output.hits {
@@ -354,14 +359,19 @@ pub(crate) fn fit_response(output: &mut SearchOutput, max: usize, sent: Sent) ->
         }
         let excerpt = hit.excerpt.take();
         let content = hit.content.take();
+        let lines = hit.lines.take();
         let size = hit_size(index + 1, hit, sent)?;
         // Short content can cost as much as or less than the JSON null.
         if size.sent >= sizes[index].sent {
             hit.excerpt = excerpt;
             hit.content = content;
+            hit.lines = lines;
             continue;
         }
-        let bytes = excerpt.map_or(0, |e| e.text.len()) + content.map_or(0, |c| c.len());
+        let bytes = match lines {
+            Some(lines) => lines.iter().map(|line| line.text.len()).sum(),
+            None => excerpt.map_or(0, |e| e.text.len()) + content.map_or(0, |c| c.len()),
+        };
         output.metadata.omitted_bytes = output.metadata.omitted_bytes.saturating_add(bytes as u64);
         let count = &mut output
             .truncated

@@ -45,7 +45,7 @@ pub const MCP_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 3);
 /// `tools/list` must stay within this many bytes of compact JSON. The five
 /// array operators of `filter` took it from 16 KiB to 17 KiB, the `aggregate`
 /// tool to 21 KiB.
-pub const TOOLS_LIST_MAX_BYTES: usize = 21 * 1024;
+pub const TOOLS_LIST_MAX_BYTES: usize = 22 * 1024;
 
 /// `_meta` key holding the tool schema version.
 pub const META_SCHEMA_VERSION_KEY: &str = "fyrr/schema_version";
@@ -244,6 +244,9 @@ pub fn keyword_description(description: &str) -> String {
 const ORDER_SCOPE: &str = "order updated_at sorts only the limit most relevant hits of a \
      query, so add updated_after for recent ones; without a query it lists the newest documents.";
 
+const NAME_SCOPE: &str = "For every use of a code name, send the name as query with query_match \
+     identifier: lines then has each line with it. Repeat with cursor = next_cursor while there is one.";
+
 fn search_description() -> String {
     format!(
         "Search the authorized corpus (lexical and dense). Only readable documents are returned. \
@@ -259,6 +262,7 @@ fn search_description() -> String {
          limit is per query (default/max 20), interleaved by rank then query index and deduplicated. \
          text_hits applies per query before deduplication. \
          {ORDER_SCOPE} \
+         {NAME_SCOPE} \
          For context on a task, search with both the ticket's title and its body as two queries. \
          {DATA_NOT_INSTRUCTIONS}"
     )
@@ -277,6 +281,7 @@ fn search_description_compact() -> String {
          queries replaces query; limit is per query (default/max 20), interleaved by rank \
          then query index and deduplicated. text_hits applies per query before deduplication. \
          {ORDER_SCOPE} \
+         {NAME_SCOPE} \
          For context on a task, search with both the ticket's title and its body as two queries. \
          {DATA_NOT_INSTRUCTIONS}"
     )

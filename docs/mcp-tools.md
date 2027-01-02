@@ -116,6 +116,8 @@ only orders the results of one search. An empty result is not an error.
 | `queries` | 2–16 query texts of 1–4096 bytes instead of `query`. See [Several queries at once](#several-queries-at-once). |
 | `limit` | 1–1000 documents, default 50. The maximum depends on the [kind of search](#how-many-hits). |
 | `offset` | 0–999: documents that a listing skips. See [Paging and scanning](#paging-and-scanning). |
+| `query_match` | `any` (default) or `all` words of the query in the lexical lane. `identifier` finds [every use of a code name](http-search.md#every-use-of-a-name) (needs v0.3.0). |
+| `cursor` | With `query_match: "identifier"`: the `next_cursor` of the previous answer, with the same arguments (needs v0.3.0). |
 | `output` | The text of each hit: `excerpt` (default), `content` for the whole record, or `metadata` for none. |
 | `excerpt_chars` | 1–1200: caps the length of an excerpt. Only with `output: "excerpt"`. |
 | `text_hits` | 0 to the effective `limit`: only this many top hits carry text. See [How much text](#how-much-text). |
@@ -212,6 +214,7 @@ What `"order": "updated_at"` does depends on the search:
 | `source_uri`, `source_type`, `title`, `author`, `team`, `project`, `status`, `labels`, `created_at`, `updated_at` | What the source says about the document |
 | `score` | The rank value. Use it only to order the hits of one search. |
 | `excerpt` | `text`, `start`, `end` and, when only the beginning is shown, `head_only` (needs v0.3.0). The offsets count Unicode codepoints of the record. |
+| `lines` | With `query_match: "identifier"`: [every line with the name](http-search.md#every-use-of-a-name) (needs v0.3.0) |
 | `content` | The text of the record, instead of `excerpt`, with `output: "content"` |
 | `query_index` | With `queries`: which query found the hit |
 
@@ -448,7 +451,8 @@ To show pages of a listing:
 4. Send the request again. If `offset + limit` would be more than 1000, lower `limit` first.
 
 `offset` counts documents, not records. A request with `offset + limit` above 1000, or an
-`offset` with a query or a vector, is `invalid_argument`.
+`offset` with a query or a vector, is `invalid_argument`. `query_match: "identifier"`
+goes on with a [`cursor`](http-search.md#every-use-of-a-name) instead.
 
 - **Pages are not a snapshot.** When new content is published between two requests,
   `metadata.publication_id` changes. The next page can then skip or repeat a document.
@@ -844,7 +848,7 @@ A failed tool call returns `isError: true` with one of these codes:
 | `incompatible_index` | no | The published index does not match this reader. | Compare the releases of reader and writer ([compatibility](upgrades.md#compatibility)). |
 | `deadline_exceeded` | no | The request deadline passed. | Raise `deadline_ms`, or narrow the request. |
 | `cancelled` | no | The request was cancelled. | Nothing. The client asked for it. |
-| `stale_cursor` | no | The cursor is expired, malformed, belongs to another subject or namespace, or its content version changed. | Call `fetch` again without `cursor`. |
+| `stale_cursor` | no | The cursor is expired, malformed, belongs to another subject or namespace, or its content version changed. | Call the tool again without `cursor`. A [`search` cursor](http-search.md#every-use-of-a-name) also ends when an argument or a right changed. |
 | `busy` | yes | The namespace concurrency cap, queue or per-call work budget is exhausted. | Retry after a pause. If it stays, [make the request smaller](#when-busy-does-not-go-away). |
 | `rate_limited` | yes | A per-user or per-group request limit was reached. | Wait for the time in `Retry-After`. Only HTTP has this code. |
 | `scan_limit_exceeded` | no | The scan of the request reads more rows than the reader's bound. | Narrow the filter, or raise `reader.filter_count_max_rows`. |
@@ -906,7 +910,7 @@ In the `structured` format, every successful response carries `metadata`:
 | --- | --- |
 | `schema_version` | The version of the MCP contract. |
 | `publication_id`, `committed_at` | The published version that answered, and when it was committed. |
-| `degraded` | Parts of the search that did not contribute: `dense` (no query embedding) or `rerank`. `lexical` is reserved. |
+| `degraded` | Parts of the search that did not contribute: `dense` (no query embedding), `rerank`, or `lexical` when a page of an [identifier search](http-search.md#every-use-of-a-name) stopped before its last candidate. |
 | `stale_version` | `true` when the reader knows of a newer version and has not switched to it yet. `false` does not prove that your last write is included. |
 | `omitted_bytes` | Bytes clipped from the response. |
 | `telemetry` | What the request cost. See [Telemetry](#telemetry). |

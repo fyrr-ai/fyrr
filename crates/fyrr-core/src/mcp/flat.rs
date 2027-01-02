@@ -34,6 +34,7 @@ struct Body<'a> {
     diagnostics: Option<bool>,
     retrieval: Option<Retrieval>,
     query_match: Option<TermMatch>,
+    cursor: Option<String>,
     query_fuzziness: Option<Fuzziness>,
     group_documents: Option<bool>,
     consistency: Option<Consistency>,
@@ -138,6 +139,8 @@ pub(crate) fn query(bytes: &[u8]) -> Option<QueryRequest> {
         excerpt_chars: body.excerpt_chars,
         limit: body.limit,
         offset: body.offset,
+        query_match: body.query_match,
+        cursor: body.cursor,
         order: body.order,
         sources: body.sources,
         source_types: body.source_types,
@@ -155,7 +158,6 @@ pub(crate) fn query(bytes: &[u8]) -> Option<QueryRequest> {
     request.consistency = body.consistency;
     request.members.diagnostics = body.diagnostics;
     request.members.retrieval = body.retrieval;
-    request.members.query_match = body.query_match;
     request.members.query_fuzziness = body.query_fuzziness;
     request.members.group_documents = body.group_documents;
     Some(request)

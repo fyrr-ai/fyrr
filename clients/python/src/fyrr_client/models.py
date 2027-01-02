@@ -43,6 +43,10 @@ class QueryRequest(TypedDict):
     """Hits per query; default 50 for query, default/max 20 for queries. A listing takes up to 1000 less its offset."""
     offset: NotRequired[int | None]
     """Documents a listing skips: only without query or queries, and offset plus limit is at most 1000."""
+    query_match: NotRequired[TermMatch | None]
+    """With `query` or `queries`: `all` requires every term in the lexical lane only. Default `any`. To find the uses of a code name, send the name as `query` with `identifier`: each hit has every line with that whole, case-sensitive name, and `identifier.complete` says whether lines are left out."""
+    cursor: NotRequired[str | None]
+    """With `query_match` `identifier`: the `next_cursor` of the previous answer, with the same arguments."""
     output: NotRequired[OutputMode | None]
     """Text per hit; default excerpt."""
     order: NotRequired[SearchOrder | None]
@@ -89,8 +93,6 @@ class QueryRequest(TypedDict):
     """1-16 searches of their own, each with its filter, ranking and limit, instead of `query`, `queries` and `vector`."""
     retrieval: NotRequired[Retrieval | None]
     """Choose a single lane for `query` or `queries`. Omit for hybrid text search or a vector alone. With `sub_queries`, choose per entry instead."""
-    query_match: NotRequired[TermMatch | None]
-    """With `query` or `queries`: `all` requires every term in the lexical lane only. Default `any`. For a whole, case-sensitive code name use `identifier` with one lexical query and excerpt output. Checks at most 64 admitted records in BM25 order."""
     query_fuzziness: NotRequired[Fuzziness | None]
     """With `query` or `queries`: the edits of a character (insert, delete, substitute) a term of the text ranking may differ by from a word of a document; default 0. `auto` is 0 up to 2 characters of the term, 1 up to 5, 2 above. The first character is always exact. Not with `query_match` `all` or `identifier`, also not `0`."""
     query_attributes: NotRequired[list[QueryAttribute] | None]
@@ -716,6 +718,8 @@ class SearchOutput(TypedDict):
     hits: list[SearchHit]
     truncated: NotRequired[Truncation | None]
     """Set when the response budget trimmed text or hits (narrow or lower `limit`)."""
+    identifier: NotRequired[IdentifierMatches | None]
+    """With `query_match` `identifier`: what the `lines` of the hits cover."""
     metadata: ResponseMetadata
 
 
@@ -743,6 +747,8 @@ class SearchHit(TypedDict):
     score: float
     """Orders hits only."""
     excerpt: Excerpt | None
+    lines: NotRequired[list[IdentifierLine] | None]
+    """With `query_match` `identifier`: every line of the record that holds the name."""
     content: str | None
     snippet: NotRequired[Snippet]
     attributes: NotRequired[dict[str, Any]]
@@ -764,9 +770,26 @@ class Excerpt(TypedDict):
     """With `fields.highlights`: the `[start, end)` ranges of the tokens that match the query, as the index analyzer cuts and reduces them, in the codepoints `start` and `end` count."""
 
 
+class IdentifierLine(TypedDict):
+    """A line of the record that holds the name."""
+    start: int
+    """Unicode codepoints of the record before `text`."""
+    text: str
+    """The line, or a part of it around the name when it is longer than `excerpt_chars`."""
+
+
 class Truncation(TypedDict):
     text_dropped: int
     hits_dropped: int
+
+
+class IdentifierMatches(TypedDict):
+    """Whether the hits show every line with the name."""
+    complete: bool
+    """True when this answer and the pages before it have every indexed line that the caller may read."""
+    next_cursor: NotRequired[str | None]
+    """Send it as `cursor` with the same arguments to go on."""
+    note: str
 
 
 class ResponseMetadata(TypedDict):
@@ -968,6 +991,10 @@ class DenseExecution(TypedDict):
     """A larger candidate pool was used for refinement or a tie retry."""
 
 
+# Match any term (default), all terms, or a whole case-sensitive identifier within all-term candidates.
+TermMatch: TypeAlias = Literal["all", "any", "identifier"]
+
+
 # How much text a hit carries.
 OutputMode: TypeAlias = Literal["metadata", "excerpt", "content"]
 
@@ -1004,10 +1031,6 @@ FusionMethod: TypeAlias = Literal["rrf", "l2"]
 
 # Run only BM25 (`lexical`) or only vector search (`vector`). Lexical excludes
 Retrieval: TypeAlias = Literal["lexical", "vector"]
-
-
-# Match any term (default), all terms, or a whole case-sensitive identifier within all-term candidates.
-TermMatch: TypeAlias = Literal["all", "any", "identifier"]
 
 
 AutoFuzziness: TypeAlias = Literal["auto"]

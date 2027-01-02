@@ -117,7 +117,7 @@ def deployment(work, sections, files, revision, vectors=False, reader_binary=Non
                 status, result, _ = r.call(
                     "POST", ev["PATH"] + "query", env["EVAL_" + user], encode(kwargs)
                 )
-                if status != 200 and (status, result) != (400, {"error": "scan_limit_exceeded"}):
+                if status != 200:
                     raise RuntimeError(f"query HTTP {status} {result}")
                 response_bytes += len(encode(result))
                 return result

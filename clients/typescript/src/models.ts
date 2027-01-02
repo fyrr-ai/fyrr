@@ -38,6 +38,10 @@ export interface QueryRequest {
   limit?: number | null;
   /** Documents a listing skips: only without query or queries, and offset plus limit is at most 1000. */
   offset?: number | null;
+  /** With `query` or `queries`: `all` requires every term in the lexical lane only. Default `any`. To find the uses of a code name, send the name as `query` with `identifier`: each hit has every line with that whole, case-sensitive name, and `identifier.complete` says whether lines are left out. */
+  query_match?: TermMatch | null;
+  /** With `query_match` `identifier`: the `next_cursor` of the previous answer, with the same arguments. */
+  cursor?: string | null;
   /** Text per hit; default excerpt. */
   output?: OutputMode | null;
   /** Default relevance; updated_at sorts newest first, null dates last. With query or a vector it sorts only the `limit` most relevant hits, so newer matches can be missing; without them it lists the newest documents. */
@@ -85,8 +89,6 @@ export interface QueryRequest {
   sub_queries?: SubQuery[] | null;
   /** Choose a single lane for `query` or `queries`. Omit for hybrid text search or a vector alone. With `sub_queries`, choose per entry instead. */
   retrieval?: Retrieval | null;
-  /** With `query` or `queries`: `all` requires every term in the lexical lane only. Default `any`. For a whole, case-sensitive code name use `identifier` with one lexical query and excerpt output. Checks at most 64 admitted records in BM25 order. */
-  query_match?: TermMatch | null;
   /** With `query` or `queries`: the edits of a character (insert, delete, substitute) a term of the text ranking may differ by from a word of a document; default 0. `auto` is 0 up to 2 characters of the term, 1 up to 5, 2 above. The first character is always exact. Not with `query_match` `all` or `identifier`, also not `0`. */
   query_fuzziness?: Fuzziness | null;
   /** With `query` or `queries`: 1-8 attributes with a full-text index that the text ranking scores, each with a weight; default `searchable_text`. A string array attribute stands alone. */
@@ -100,6 +102,9 @@ export interface QueryRequest {
   /** 1-4 caps of at most `max` hits per value of an attribute; the total `limit` still applies. Not with a listing, `queries` or `sub_queries`. */
   caps?: ValueCap[] | null;
 }
+
+/** Match any term (default), all terms, or a whole case-sensitive identifier within all-term candidates. */
+export type TermMatch = "all" | "any" | "identifier";
 
 /** How much text a hit carries. */
 export type OutputMode = "metadata" | "excerpt" | "content";
@@ -280,9 +285,6 @@ export interface SubQuery {
  * requires a supplied vector or a successful embedding. Reranking is separate.
  */
 export type Retrieval = "lexical" | "vector";
-
-/** Match any term (default), all terms, or a whole case-sensitive identifier within all-term candidates. */
-export type TermMatch = "all" | "any" | "identifier";
 
 /**
  * The `query_fuzziness` member of a JSON `query` request: how many edits of a
@@ -937,6 +939,8 @@ export interface SearchOutput {
   hits: SearchHit[];
   /** Set when the response budget trimmed text or hits (narrow or lower `limit`). */
   truncated?: Truncation | null;
+  /** With `query_match` `identifier`: what the `lines` of the hits cover. */
+  identifier?: IdentifierMatches | null;
   metadata: ResponseMetadata;
 }
 
@@ -964,6 +968,8 @@ export interface SearchHit {
   /** Orders hits only. */
   score: number;
   excerpt: Excerpt | null;
+  /** With `query_match` `identifier`: every line of the record that holds the name. */
+  lines?: IdentifierLine[] | null;
   content: string | null;
   snippet?: Snippet;
   /** Typed attributes and vector asked for in `fields`. */
@@ -985,9 +991,26 @@ export interface Excerpt {
   highlights?: number[][];
 }
 
+/** A line of the record that holds the name. */
+export interface IdentifierLine {
+  /** Unicode codepoints of the record before `text`. */
+  start: number;
+  /** The line, or a part of it around the name when it is longer than `excerpt_chars`. */
+  text: string;
+}
+
 export interface Truncation {
   text_dropped: number;
   hits_dropped: number;
+}
+
+/** Whether the hits show every line with the name. */
+export interface IdentifierMatches {
+  /** True when this answer and the pages before it have every indexed line that the caller may read. */
+  complete: boolean;
+  /** Send it as `cursor` with the same arguments to go on. */
+  next_cursor?: string | null;
+  note: string;
 }
 
 /** Metadata on every response. */

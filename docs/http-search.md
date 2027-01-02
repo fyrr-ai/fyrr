@@ -117,7 +117,7 @@ describes the fields that only the JSON route has, and `phrase`, which both have
   The filter applies to every sub-query. An API key or a person without a linked
   account in the requested sources gets HTTP `400` with
   `{"error":"me_requires_linked_account"}`.
-- **HTTP only.** `/mcp` refuses the fields of this page except `phrase`. `fetch` over HTTP
+- **HTTP only.** `/mcp` refuses the fields of this page except `phrase`, `query_match` and `cursor`. `fetch` over HTTP
   takes `consistency`, but none of the others.
 - **`null` means the default** for every optional field at the top level of the body.
 - **A wrong request answers `400 invalid_argument`:** an unknown field or value, a number
@@ -141,6 +141,7 @@ A request is one of four kinds. This table shows which fields each kind accepts:
 | [`order: "updated_at"`](mcp-tools.md#search) | Yes | No | No | Yes |
 | [`order_by`, `offset`](mcp-tools.md#ordering-a-listing) | No | No | No | Yes |
 | `query_match`, `query_fuzziness`, `query_attributes` | With `query` | Except `identifier` | No | No |
+| `cursor` | With [`identifier`](#every-use-of-a-name) | No | No | No |
 | `contains`, `phrase` | Yes | Yes | No | No |
 | `boosts` | Yes | Without `fusion` | No | No |
 | `caps`, `group_documents: false` | Yes | No | No | No |
@@ -449,22 +450,63 @@ be positive. Disable any configured reranker. Boosts, caps,
 `query_attributes` and `query_fuzziness` are incompatible.
 
 After permissions and filters, the reader takes candidates as for `all`
-on `searchable_text`. It checks up to 64 records in BM25 and key order
-before grouping matching records by document. Use `group_documents: false`
-to keep separate matches from one document. Both `score` and the optional
-`lexical_score` keep the raw BM25 score. Neither the excerpt size nor
-the page size changes which record wins.
+on `searchable_text`, without regard to case. It checks up to 64 of them in
+BM25 and key order before grouping matching records by document. Both `score`
+and the optional `lexical_score` keep the raw BM25 score. Neither the excerpt
+size nor the page size changes which record wins.
 
-When candidates remain after 64 checks or the index cannot resolve a tie
-within its fetch bound, a short page has `lexical` in `metadata.degraded`.
-With no proven hit the reader returns HTTP 400 `scan_limit_exceeded` instead.
-Narrow the filter to search fewer records. The limit is independent of
-`reader.filter_count_max_rows`. Check response truncation separately.
+#### Every use of a name
 
-Each excerpt shows the first matching line that fits, excluding LF or CRLF.
-If none fits, the reader returns a window containing the name. Ingest whole
-lines to preserve physical source lines. Use the record ID, revision and
-excerpt offsets with `fetch` to read the same passage.
+This asks who uses `load_entry` in all repositories that the caller may read:
+
+```json
+{"query":"load_entry","retrieval":"lexical","query_match":"identifier","group_documents":false}
+```
+
+`lines` of a hit has every line of the record with the name, in order:
+
+```json
+{"hits":[{"project":"acme/shop","title":"src/cart.py","source_uri":"https://github.com/acme/shop/blob/4f1c…/src/cart.py",
+  "lines":[{"start":13,"text":"from lib.io import load_entry"},{"start":812,"text":"    entry = load_entry(path)"}]}],
+ "identifier":{"complete":false,"next_cursor":"64.0.9c1f…","note":"Matches by name, …"}}
+```
+
+- **`start`** counts the Unicode codepoints of the record before `text`. Use it
+  with the record ID and revision in a `window` of `fetch`. The line ending (LF
+  or CRLF) is not in `text`. Of a line longer than `excerpt_chars` you get a
+  part around the first occurrence of the name.
+- **`identifier.complete: true`** means that this answer and the pages before it have
+  every line with the name in the indexed records that the filters select and the caller
+  may read.
+- **`identifier.next_cursor`** is there when more records can hold the name. Send it as
+  `cursor` with the same arguments, also after an answer without a hit. A page ends
+  after 64 checked records, `limit` hits, or the record that brings it to 200 lines.
+- **`409 stale_cursor`** answers a cursor of another person, and a cursor after new
+  content was published or after an argument (except `deadline_ms`) or the caller's
+  rights to the records of earlier pages changed. Records may have moved between the
+  pages then, so start again without the cursor. In a namespace that publishes once a
+  minute, a long walk of 15 to 20 pages may have to start again: narrow the filter.
+- **`complete: false` without `next_cursor`** means that lines are left out which no
+  next page has: of a grouped document's other records, of hits after `text_hits`, of
+  hits cut by `reader.max_response_bytes`, or of records that no page reached: a
+  page can start after at most 999 candidates. Send `group_documents: false`, leave out
+  `text_hits`, lower `limit` or narrow the filter.
+- **Grouping is per page.** With `group_documents` on, a document can come again on a
+  later page with another record.
+- **Only the name is compared.** No compiler confirms that a line uses the same
+  function. A call through another name, such as `_load` after
+  `from lib.io import load_entry as _load`, is not listed, but the import is.
+  The list has comments and declarations, too, and never code that is not
+  indexed. So no hit does not prove that nobody uses the name.
+
+A page that stopped at 64 checked records, or at scores that the index cannot put
+in order, also has `lexical` in `metadata.degraded`. `excerpt` is the first of the
+lines that is not cut.
+
+The MCP [`search`](mcp-tools.md#search) tool takes `query_match: "identifier"` with
+`query` alone. It is always lexical and never groups.
+
+#### Find a declaration
 
 To find a declaration in indexed GitHub files when you know only its exact
 simple name, send this body to

@@ -368,6 +368,7 @@ impl PreparedReader {
         Ok(SearchOutput {
             hits,
             truncated: None,
+            identifier: None,
             metadata: {
                 let mut metadata = self.metadata(telemetry);
                 metadata.degraded = degraded;
@@ -746,12 +747,14 @@ impl PreparedReader {
             } else {
                 None
             };
+            let mut lines = None;
             let excerpt = if let Some(terms) = terms {
                 let row = text_row.ok_or(StorageUnavailable)?;
                 if fields.is_some_and(|fields| fields.highlights) {
                     highlights.push((index, row, terms.clone()));
                 }
-                if let Some((_, excerpt)) = hit.identifier {
+                if let Some((_, (excerpt, found))) = hit.identifier {
+                    lines = Some(found);
                     Some(excerpt)
                 } else if parallel_excerpts {
                     excerpt_jobs.push((index, row, terms, hit.excerpt_chars));
@@ -771,10 +774,11 @@ impl PreparedReader {
             } else {
                 None
             };
-            let returned = content
-                .as_ref()
-                .map_or_else(|| excerpt.as_ref().map_or(0, |e| e.text.len()), |t| t.len())
-                as u64;
+            let returned = match (&content, &lines, &excerpt) {
+                (Some(text), ..) => text.len(),
+                (_, Some(lines), _) => lines.iter().map(|line| line.text.len()).sum(),
+                (.., excerpt) => excerpt.as_ref().map_or(0, |e| e.text.len()),
+            } as u64;
             omitted_bytes = omitted_bytes
                 .checked_add(length.saturating_sub(returned))
                 .ok_or(PublicationRowsInvalid)?;
@@ -809,6 +813,7 @@ impl PreparedReader {
                 updated_at: metadata.updated_at.map(McpTime),
                 score: candidate.score,
                 excerpt,
+                lines,
                 snippet,
                 content,
                 attributes,

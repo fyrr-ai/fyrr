@@ -61,6 +61,12 @@ pub struct SearchInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(max = MAX_LISTING_WINDOW - 1))]
     pub offset: Option<u32>,
+    /// With `query` or `queries`: `all` requires every term in the lexical lane only. Default `any`. To find the uses of a code name, send the name as `query` with `identifier`: each hit has every line with that whole, case-sensitive name, and `identifier.complete` says whether lines are left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_match: Option<TermMatch>,
+    /// With `query_match` `identifier`: the `next_cursor` of the previous answer, with the same arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
     /// Text per hit; default excerpt.
     pub output: Option<OutputMode>,
     /// Default relevance; updated_at sorts newest first, null dates last. With query or a vector it sorts only the `limit` most relevant hits, so newer matches can be missing; without them it lists the newest documents.
@@ -347,13 +353,11 @@ impl SearchInput {
                 .map_err(|member| member.within(named("rerank")))?;
             check(!matches!(mode, Listing) || !rerank.on(), || named("rerank"))?;
         }
-        check(members.query_match.is_none() || text, || {
-            named("query_match")
-        })?;
+        check(self.query_match.is_none() || text, || named("query_match"))?;
         // Lance scores a fuzzy conjunction using all postings of each term.
         check(
             members.query_fuzziness.is_none_or(|fuzziness| {
-                text && fuzziness.is_valid() && members.query_match != Some(TermMatch::All)
+                text && fuzziness.is_valid() && self.query_match != Some(TermMatch::All)
             }),
             || named("query_fuzziness"),
         )?;
@@ -466,7 +470,11 @@ impl SearchInput {
             }
             _ => self.offset.is_none(),
         };
-        check(offset, || named("offset"))
+        check(offset, || named("offset"))?;
+        check(
+            self.cursor.is_none() || self.query_match == Some(TermMatch::Identifier),
+            || named("cursor"),
+        )
     }
 
     fn check_filters(&self) -> Result<(), Refused> {
@@ -621,7 +629,7 @@ impl QueryRequest {
         search.check_input(mode, members)?;
         search.check_ranking(mode, members)?;
         search.check_output(mode, members)?;
-        if members.query_match == Some(TermMatch::Identifier) {
+        if search.query_match == Some(TermMatch::Identifier) {
             let named = Member::named;
             check(
                 matches!(mode, Single(Some(_))) && members.retrieval == Some(Retrieval::Lexical),

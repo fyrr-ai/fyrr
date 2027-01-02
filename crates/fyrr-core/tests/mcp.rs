@@ -68,10 +68,11 @@ fn the_query_body_holds_the_search_arguments_its_members_and_consistency() {
         "consistency": "strong",
     }))
     .expect("the body decodes");
-    let search: SearchInput = serde_json::from_value(json!({"query": "text", "limit": 3})).unwrap();
+    let search: SearchInput =
+        serde_json::from_value(json!({"query": "text", "limit": 3, "query_match": "all"})).unwrap();
     assert_eq!(request.search, search);
     assert_eq!(request.members.group_documents, Some(false));
-    assert!(request.members.query_match.is_some() && request.members.fusion.is_none());
+    assert!(request.members.fusion.is_none());
     assert_eq!(request.consistency, Some(Consistency::Strong));
     // A member that does not decode is refused, and so is one of no part.
     let mut refused = vec![
@@ -221,6 +222,7 @@ fn the_short_cut_for_a_flat_query_body_reads_what_the_whole_decoder_reads() {
             "group_documents":false}"#
             .to_owned(),
         r#"{"order":"updated_at","offset":2}"#.to_owned(),
+        r#"{"query":"čaj","query_match":"identifier","cursor":"64.0.a"}"#.to_owned(),
         r#"{"queries":["čaj","káva"],"query_fuzziness":1}"#.to_owned(),
     ];
     for body in &short {
@@ -673,6 +675,7 @@ fn validation_enforces_bytes_relations_and_bounds() {
         json!({"order":"updated_at","offset":MAX_LISTING_WINDOW}),
         json!({"order":"updated_at","offset":u32::MAX}),
         json!({"query":"a","offset":0}),
+        json!({"query":"a","query_match":"all","cursor":"64.0.a"}),
         json!({"queries":["a","b"],"offset":0}),
     ] {
         assert!(search(value).is_err());

@@ -301,6 +301,7 @@ fn response_budget_cases() {
                         text_dropped: 0,
                         hits_dropped: 1,
                     }),
+                    identifier: None,
                     metadata: one.metadata.clone(),
                 };
                 let max = response_len(&envelope).unwrap();
@@ -346,6 +347,26 @@ fn a_json_answer_is_sized_by_its_body() {
         assert!(body(&cut).len() <= max, "{max}");
         assert_eq!(cut.truncated.is_none(), max >= size, "{max}");
     }
+
+    // Lines go with the excerpt. The next page would not have them, so the
+    // answer stops naming it and says that lines are left out.
+    let mut named = output(&[FLOOR], FLOOR);
+    named.identifier = Some(IdentifierMatches::new(false, Some("9".into())));
+    for hit in &mut named.hits {
+        hit.lines = Some(vec![fyrr_core::mcp::IdentifierLine {
+            start: 0,
+            text: "ž".repeat(400),
+        }]);
+    }
+    let max = body(&named).len() - 1;
+    fit_response(&mut named, max, Sent::Json).unwrap();
+    assert!(body(&named).len() <= max);
+    let last = named.hits.last().unwrap();
+    assert_eq!(
+        (named.hits.len(), &last.excerpt, &last.lines),
+        (FLOOR, &None, &None)
+    );
+    assert_eq!(named.identifier, Some(IdentifierMatches::new(true, None)));
 
     // Single-pass JSON encoding serializes once when fitting and matches
     // `fit_response` byte-for-byte across fitting, boundary, and overflow caps.
