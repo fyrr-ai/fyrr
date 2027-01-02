@@ -164,8 +164,10 @@ memberships. This example grants access to the sample handbook only.
 For other sources, copy the appropriate group ID from their `readers`.
 
 Keep API keys in a private `.env.keys` file and back it up with `.env`.
-The writer reads every variable in `.env.keys`, so keep Keycloak and
-provider credentials in `.env`. Run this once in the server directory.
+The writer reads every variable in `.env.keys`, so keep the credentials
+of Keycloak and your sign-in provider in `.env`. Credentials of
+[connectors](team-server.md#add-a-source) belong in `.env.keys`. Run this
+once in the server directory.
 
 ```bash
 (umask 077; echo "NIGHTLY_KEY=fyrr_key_$(openssl rand -hex 32)" >> .env.keys)
