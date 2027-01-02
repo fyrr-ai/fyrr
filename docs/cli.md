@@ -734,12 +734,41 @@ example `{"error":"withheld","declaration":"changed"}`.
 | `declaration` | Meaning |
 | --- | --- |
 | `changed` | The declaration or something that applies to it is different. |
-| `removed` | The file no longer declares this name. This includes a rename. |
-| `cannot_check` | The file is missing, moved or unreadable, does not parse completely in time, declares the name more than once, or has a name that is not certain. |
+| `removed` | The file no longer declares this name, and it was [not found elsewhere](#when-a-declaration-moves). This includes a rename. |
+| `several_copies` | The declaration left its file, and two or more new places have the same one. |
+| `cannot_check` | The file is missing or unreadable, does not parse completely in time, declares the name more than once, or has a name that is not certain. Or the search for a moved declaration had too much to read. |
 
-With several failed citations you get one reason, `cannot_check` before `removed`
-before `changed`. If a file cited as a whole fails too, there is no reason.
+With several failed citations you get one reason, `cannot_check` before
+`several_copies` before `removed` before `changed`. If a file cited as a whole fails
+too, there is no reason.
 Restoring the declaration makes the finding readable again.
+
+##### When a declaration moves
+
+A finding follows its declaration to another file. The reply then says where the
+declaration was and where it is now:
+
+```json
+{"moved":[{"from":"payments/charge.py:charge_once","to":"billing/cards.py:charge_once"}]}
+```
+
+fyrr looks only when the cited file is gone or no longer declares the name, and only
+in files that Git tracks in this worktree. Run `git add` on a new file. The
+declaration there must have the same name, the same bytes and the same
+[things that apply to it](#what-applies-to-a-declaration). So a method does not follow
+into another class, and a function not into a file with another `from __future__` import.
+The file must have the same extension. In Go it must also be in the same directory and
+have the same ending after the first `_`, as in `pay_linux.go` or `pay_test.go`.
+
+Exactly one new place must match. A file that declared the name already in the commit
+at which the finding was saved has a function of its own, so it does not count, even
+with the same text. fyrr cannot tell a moved function from a new copy of such a twin.
+Imports do not count: the same text can call something else in the new file.
+
+The search reads the files that contain the name and changed since that commit, at
+most 16 for one declaration and 64 for one reply. Beyond that the answer is
+`cannot_check`, and a list leaves the finding out. The stored finding keeps the old
+place, so each read searches again.
 
 ### Remote handoff
 

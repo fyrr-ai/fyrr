@@ -1038,6 +1038,8 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
     fs::create_dir(repo.join("src")).unwrap();
     fs::write(&source, "evidence").unwrap();
     fs::write(repo.join("košík"), "test").unwrap();
+    let nalij = "def nalij(): return 1\n";
+    fs::write(repo.join("old.py"), nalij).unwrap();
     let finding = FINDING.replace(r#""košík""#, r#""košík","src/čaj 1""#);
     let command = |dir: &Path| {
         let mut cmd = Command::new(common::binary());
@@ -1767,6 +1769,85 @@ PATH=${PATH#*:} exec git "$@"
     fs::write(repo.join("košík"), "changed").unwrap();
     assert_eq!(recalled(&both), denied);
     fs::write(repo.join("košík"), "test").unwrap();
+    // A declaration that leaves its file is followed to the only new one with the same
+    // content that Git tracks. `old.py` had a copy before the finding was saved.
+    let brew = "package p\n\nfunc Brew() {}\n";
+    // Path, name, content and what stays of it. Without a rest the file is removed.
+    let py = ("m.py", "nalij", nalij, "size = 1\n");
+    let whole = ("m.py", "nalij", nalij, "");
+    let go = ("p/a.go", "Brew", brew, "package p\n");
+    let future = format!("from __future__ import annotations\n{nalij}");
+    let files = |count: usize| -> Vec<(String, &str)> {
+        let calls = (1..count).map(|n| (format!("new/{n}.py"), "nalij()\n"));
+        calls.chain([("new/čaj 3.py".to_owned(), nalij)]).collect()
+    };
+    let one = |path: &str, source| vec![(path.to_owned(), source)];
+    let two = |first, second| {
+        vec![
+            ("new/a.py".to_owned(), first),
+            ("new/b.py".to_owned(), second),
+        ]
+    };
+    for ((path, name, source, rest), new, to) in [
+        (py, files(16), Ok("new/čaj 3.py")),
+        (py, files(17), Err("cannot_check")),
+        (whole, one("new/m.py", nalij), Ok("new/m.py")),
+        (py, two(nalij, nalij), Err("several_copies")),
+        (py, two(nalij, "def nalij(\n"), Err("cannot_check")),
+        (py, one("new/a.py", "def nalij(): pass\n"), Err("removed")),
+        (py, one("new/a.py", &future), Err("removed")),
+        (py, one("new/a.pyi", nalij), Err("removed")),
+        (go, one("p/b.go", brew), Ok("p/b.go")),
+        (go, one("new/b.go", brew), Err("removed")),
+        (go, one("p/a_linux.go", brew), Err("removed")),
+    ] {
+        for dir in ["new", "p"] {
+            fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        fs::write(repo.join(path), source).unwrap();
+        let cited = format!("{path}:{name}");
+        let saved = cite(&[&cited, "košík"], 0);
+        fs::write(repo.join(path), rest).unwrap();
+        let mut untracked = "removed";
+        if rest.is_empty() {
+            fs::remove_file(repo.join(path)).unwrap();
+            untracked = "cannot_check";
+        }
+        for (path, source) in &new {
+            fs::write(repo.join(path), source).unwrap();
+        }
+        assert_eq!(recalled(&saved), lost(untracked), "{new:?}");
+        git(&["add", "-A", "new", "p"]);
+        let id = saved["id"].as_str().unwrap();
+        match to {
+            Err(why) => assert_eq!(recalled(&saved), lost(why), "{new:?}"),
+            Ok(to) => {
+                let moved = json!([{"from":cited,"to":format!("{to}:{name}")}]);
+                let result = mcp.call("open_finding", json!({"id":id}));
+                for reply in [
+                    &recalled(&saved),
+                    &run(&["recall", id, "--same-evidence"], "", 0),
+                    &run(&["remember", "--id", id, "--inspect"], "", 0),
+                    &result["structuredContent"],
+                ] {
+                    assert_eq!(reply["moved"], moved, "{reply}");
+                }
+                assert!(session(&repo).1.contains(id));
+                // Another citation that changed still withholds the finding.
+                fs::write(repo.join("košík"), "changed").unwrap();
+                assert_eq!(recalled(&saved), denied);
+                fs::write(repo.join("košík"), "test").unwrap();
+                // Back in its file, the declaration is where the finding says.
+                fs::write(repo.join(path), source).unwrap();
+                assert_eq!(recalled(&saved)["moved"], Value::Null);
+            }
+        }
+        git(&["rm", "-rqf", "--cached", "--ignore-unmatch", "new", "p"]);
+        for dir in ["new", "p"] {
+            fs::remove_dir_all(repo.join(dir)).unwrap();
+        }
+        run(&["remember", "--id", id, "--withdraw", "1"], "", 0);
+    }
     // Every read by the owner gives the reason, until the finding is withdrawn.
     let cup = cup["id"].as_str().unwrap();
     let edit = r#"{"text":"oprava","reason":"retry"}"#;
