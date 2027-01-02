@@ -83,6 +83,8 @@ times. Setup skips siblings with non-UTF-8 paths.
 | --- | --- |
 | `init` | Creates or checks the private directories that [`fyrr remember`](#private-findings-in-git) and `fyrr recall` need. |
 | `init --yes` | Also [connects Claude Code and Codex](#connect-claude-code-and-codex) without a question. |
+| `init --server URL [--yes]` | Also [connects the clients to your team's server](#connect-to-your-teams-server). Works in any folder. |
+| `init --remove --server URL [--yes]` | [Disconnects the clients from your team's server](#disconnect-from-your-teams-server) and changes nothing else. |
 | `init --remove [--yes] [--delete-data]` | [Disconnects the clients and deletes the private data](#remove-fyrr) of this repository, each after its own question. |
 
 Run `fyrr init` once for a new repository. This also reserves private
@@ -158,6 +160,61 @@ command to run yourself. fyrr does not repeat the client's message, because it
 can quote your settings. The other client still connects and the exit code
 stays 0. fyrr stops a client that hangs, but not the processes that the client
 started.
+
+### Connect to your team's server
+
+Your administrator sends you one line. Run it in any folder.
+
+```sh
+fyrr init --server https://fyrr.example.com
+```
+
+fyrr asks the server how people sign in. Then it shows the commands below and asks
+once. After you agree, your browser opens for the company sign-in, once for Claude
+Code and once for Codex. Restart open sessions and ask as usual.
+
+| Client | Commands |
+| --- | --- |
+| Claude Code | `claude mcp add --scope user --transport http --client-id ID fyrr-team URL`, then `claude mcp login fyrr-team` |
+| Codex | `codex mcp add fyrr-team --url URL --oauth-client-id=ID`, then `codex mcp login fyrr-team` |
+
+The entry `fyrr-team` applies to **every folder** you open with the client. In any
+project, your agent can then send its questions to that server. You see the same
+documents there as [with any other client](identity.md). In a Git repository the
+command also sets up the private findings, as `fyrr init` does.
+
+Each client signs in by itself and keeps its own token. fyrr receives and stores
+none. It only notes in its state directory which entry it added.
+
+Run the same line again if you stopped a sign-in. It asks only for what is missing
+and changes nothing if both clients are connected. If the server has a new address
+or client ID, it replaces the entry that fyrr added. Any other entry named
+`fyrr-team` stays as it is. Without a terminal, `--yes` adds the entries and prints
+the commands that sign in.
+
+fyrr stops before it changes anything if the address is wrong, the server does not
+answer or its certificate is not trusted. It uses `SSL_CERT_FILE` and
+`HTTPS_PROXY`. It follows no redirect. The administrator of the server needs
+v0.3.0, [company sign-in](http-users.md) and
+[`oauth_client_id`](reader-writer.md#readerhttp).
+
+The exit code is 0 if a client has the entry or you answered no, 1 if the server
+cannot be used or no client has the entry, and 2 if the question needs `--yes`.
+
+#### Disconnect from your team's server
+
+```sh
+fyrr init --remove --server https://fyrr.example.com
+```
+
+It works in any folder and asks once for each client. Each client then signs out
+and removes its entry `fyrr-team`, for **every folder**. Your private findings and
+the entry `fyrr` stay. fyrr removes only an entry that it added and that still has
+this address. `fyrr init --remove` without `--server` never disconnects the server.
+
+Codex cannot delete a sign-in from a system keyring that it cannot open. The output
+then says what to delete there. To disconnect by hand, run `mcp logout fyrr-team`
+before `mcp remove fyrr-team`. Otherwise Codex keeps the sign-in.
 
 ### Remove fyrr
 
