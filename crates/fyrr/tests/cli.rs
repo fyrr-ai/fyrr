@@ -419,61 +419,41 @@ fn context_validates_queries_and_the_trusted_reader_separately() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_definition_uses_one_complete_file() {
-    use fyrr_core::limits::{Json, digest, digest_json, record_revision};
+    use fyrr_core::limits::digest;
     use serde_json::{Value, json};
     let sandbox = common::Sandbox::new("context-definition");
     let commit = "b".repeat(40);
     let uri_of = |path: &str| format!("https://github.com/team/project/blob/{commit}/{path}");
-    let file = |uri: &str, path: &str, language, blob, parts: &[(u32, String)]| {
+    let file = |uri: &str, path: &str, blob, parts: &[String]| {
         let root = format!(
             "github:repo:1:file:{}:{}",
             &digest(b"main")[7..39],
             &digest(path.as_bytes())[7..]
         );
-        let mut records = Vec::new();
-        let mut spans = Vec::new();
-        let mut start = 0;
-        for &(line, ref text) in parts {
-            let end = start + text.len();
-            let loc = fyrr_core::connector::Location {
-                kind: "code".into(),
-                index: Some(line),
-                label: Some(format!("bytes {start}-{end}")),
-            };
-            let id = format!("{}:0", digest_json(&(&root, loc), Json::Compact));
-            records.push(
-                json!({"record_id":id,"revision":record_revision("team",&root,&id,text),"text":text}),
-            );
-            spans.push(
-                json!({"source_span":{"start_byte":start,"end_byte":end,"start_line":line,
-                "end_line":line as usize+text.lines().count()-1}}),
-            );
-            start = end;
-        }
+        let records: Vec<_> = parts
+            .iter()
+            .enumerate()
+            .map(|(n, text)| json!({"record_id":format!("id{n}"),"revision":"r","text":text}))
+            .collect();
         json!({
             "metadata":{"schema_version":fyrr_core::mcp::MCP_CONTRACT_VERSION,"publication_id":"p",
                 "committed_at":"2026-01-01T00:00:00Z","stale_version":false,"degraded":[],
                 "omitted_bytes":0,"telemetry":fyrr_core::mcp::Telemetry::default()},
             "document_changed":false,"documents":[{"source_id":"team","root_id":root,"source_uri":uri,
                 "source_type":"github-file","project":"team/project","labels":[],"records":records,
-                "connector_map":{"repository_id":1,"repo":1,"branch":"main","ref":"main","path":path,
-                    "revision":commit,"commit_sha":commit,"blob_sha":blob,
-                    "language":language,"sections":spans}}]})
+                "connector_map":{"repository_id":1,"branch":"main","path":path,
+                    "commit_sha":commit,"blob_sha":blob}}]})
     };
     let uri = uri_of("%C4%8D.rs");
     let mut response = file(
         &uri,
         "č.rs",
-        "rust",
         "5337be774bc26a48aacee450f0f121828d87b79b",
         &[
-            (1, format!("//{}\n", "x".repeat(4093))),
-            (
-                2,
-                format!(
-                    "struct Cup;\nimpl Cup {{ fn café() {{}} }}\nstruct Mug;\nimpl Mug {{ fn café() {{}} }}\n{}",
-                    "fn duplicate() {}\n".repeat(80)
-                ),
+            format!("//{}\n", "x".repeat(4093)),
+            format!(
+                "struct Cup;\nimpl Cup {{ fn café() {{}} }}\nstruct Mug;\nimpl Mug {{ fn café() {{}} }}\n{}",
+                "fn duplicate() {}\n".repeat(80)
             ),
         ],
     );
@@ -581,13 +561,7 @@ async fn context_definition_uses_one_complete_file() {
     let source = "class A { .5() {} 1.5() {} [Symbol.iterator]() {} }\nclass B { 5() {} }\n\
         function* gen() {}\nconst arrow = () => {};\n";
     let blob = "cf2d7ac7e151368913dc28e225a4a91a59a0b20e";
-    let reply = file(
-        &dotted,
-        "dots.ts",
-        "typescript",
-        blob,
-        &[(1, source.into())],
-    );
+    let reply = file(&dotted, "dots.ts", blob, &[source.into()]);
     for (name, expected) in [
         ("5", "B.5"),
         ("1.5", "A.1.5"),
@@ -613,7 +587,7 @@ async fn context_definition_uses_one_complete_file() {
         ("cup.jsx", "jsx"),
     ] {
         let uri = uri_of(path);
-        let reply = file(&uri, path, language, blob, &[(1, source.into())]);
+        let reply = file(&uri, path, blob, &[source.into()]);
         let find = |name| read(json!({"file_uri":uri,"definition":name}), &reply).1;
         assert_eq!(
             find("pour"),
@@ -632,6 +606,18 @@ async fn context_definition_uses_one_complete_file() {
             ])
         );
         assert_eq!(find("cup"), json!({"status":"not_found_in_file"}));
+        // The other line breaks are gone from the indexed text.
+        let text = source.lines().collect::<Vec<_>>().join("\n");
+        let reply = file(&uri, path, blob, &[format!("{path}\n\n{text}")]);
+        let (_, item) = read(json!({"file_uri":uri,"definition":"pour"}), &reply);
+        assert_eq!(item, json!({"status":"incomplete"}), "{path}");
+    }
+    // No request can help where fyrr has no parser.
+    for path in ["Cup.java", "Dockerfile"] {
+        let out = ask(json!({"file_uri":uri_of(path),"definition":"Cup","read_all":true}));
+        let item = r#"{"items":[{"status":"unsupported_language"}]}"#;
+        assert_eq!(text(&out), (format!("{item}\n"), String::new()), "{path}");
+        assert!(requests.try_recv().is_err());
     }
     let source = "// č\r\npackage tea\r\ntype Čaj[T any] struct{}\r\ntype (\r\n\tPot interface{ Brew(č T) error }\r\n\
         \tMug = Čaj[int]\r\n)\r\nfunc (c (*(Čaj[T]))) Brew() { type Leaf int }\r\nfunc (m Mug) pour() {}\r\nfunc Brew() {}\r\n\
@@ -640,7 +626,7 @@ async fn context_definition_uses_one_complete_file() {
         type Jar ( /* č */ (interface{ Drip(č T) }))\r\n";
     let tea = uri_of("cup.go");
     let blob = "ef5a5e432d5359c457a3ee6f20866e7cb87fea1f";
-    let reply = file(&tea, "cup.go", "go", blob, &[(1, source.into())]);
+    let reply = file(&tea, "cup.go", blob, &[source.into()]);
     let go = |name| read(json!({"file_uri":tea,"definition":name}), &reply).1;
     for (name, kind, parent, signature, line) in [
         ("Čaj", "struct", None, "type Čaj[T any] struct", 3),
@@ -731,7 +717,7 @@ async fn context_definition_uses_one_complete_file() {
         ),
     ] {
         let source = format!("package tea\nfunc Brew() {{}}\n{last}");
-        let broken = file(&tea, "cup.go", "go", blob, &[(1, source)]);
+        let broken = file(&tea, "cup.go", blob, &[source]);
         let (_, item) = read(json!({"file_uri":tea,"definition":"Brew"}), &broken);
         assert_eq!(item, json!({"status":"incomplete"}), "{last}");
     }
@@ -748,88 +734,57 @@ async fn context_definition_uses_one_complete_file() {
     ] {
         let source = format!("package tea\nfunc Brew() {{}}\n{last}");
         let end = source.len();
-        let whole = file(&tea, "cup.go", "go", blob, &[(1, source)]);
+        let whole = file(&tea, "cup.go", blob, &[source]);
         let (_, item) = read(json!({"file_uri":tea,"definition":"T"}), &whole);
         assert_eq!(item["status"], "ok", "{last}");
         assert_eq!(item["source_span"]["end_byte"], end, "{last}");
     }
-    // A full connector map lists only the first records. The reply still has them all.
-    let prefix = |mut reply: Value| {
-        let map = &mut reply["documents"][0]["connector_map"];
-        map["sections"].as_array_mut().unwrap().pop();
-        map["extraction_status"] = json!("partial");
-        map["reason"] = json!("metadata_limit");
-        reply
-    };
     response["next_cursor"] = Value::Null;
-    let marked = prefix(response.clone());
-    assert_eq!(find("Cup.café", &marked), hit);
-    let id = marked["documents"][0]["records"][0]["record_id"].clone();
+    assert_eq!(find("Cup.café", &response), hit);
+    // The default code files have their path on top and lost the last line break.
+    let mut plain = response.clone();
+    let rows = plain["documents"][0]["records"].as_array_mut().unwrap();
+    let body = |row: &Value| row["text"].as_str().unwrap().to_owned();
+    rows[0]["text"] = json!(format!("č.rs\n\n{}", body(&rows[0])));
+    rows[1]["text"] = json!(body(&rows[1]).strip_suffix('\n').unwrap());
+    assert_eq!(find("Cup.café", &plain), hit);
+    let mut swapped = response["documents"][0]["records"].clone();
+    swapped.as_array_mut().unwrap().reverse();
     for (field, value) in [
         ("/next_cursor", json!("more")),
         ("/metadata/omitted_bytes", json!(1)),
         ("/documents/0/records/1/text", json!("struct Cup;")),
-        ("/documents/0/records/1/revision", json!("r")),
-        ("/documents/0/records/1/record_id", id),
+        ("/documents/0/records", swapped),
         ("/documents/0/records", json!([])),
+        ("/documents/0/connector_map", Value::Null),
+        ("/documents/0/connector_map/path", json!("c.rs")),
+        (
+            "/documents/0/connector_map/commit_sha",
+            json!("0".repeat(40)),
+        ),
         ("/documents/0/connector_map/blob_sha", json!("0".repeat(40))),
-        ("/documents/0/connector_map/extraction_status", Value::Null),
-        (
-            "/documents/0/connector_map/extraction_status",
-            json!("text_fallback"),
-        ),
-        ("/documents/0/connector_map/reason", Value::Null),
-        (
-            "/documents/0/connector_map/reason",
-            json!("incomplete_parse"),
-        ),
-        ("/documents/0/connector_map/sections", Value::Null),
-        ("/documents/0/connector_map/sections", json!([])),
-        ("/documents/0/connector_map/sections/0", json!({})),
-        (
-            "/documents/0/connector_map/sections/0/source_span/end_line",
-            json!(2),
-        ),
     ] {
-        let mut reply = marked.clone();
+        let mut reply = response.clone();
         *reply.pointer_mut(field).unwrap() = value.clone();
         let item = find("Cup.café", &reply);
         assert_eq!(item, json!({"status":"incomplete"}), "{field} {value}");
     }
-    // Beyond the map only the record ID fixes a position. 32 records are the limit.
-    let complete = "0123be4d2028d76f24f39bb3bb942d5d09c697a3";
-    let over = "428f5af5ab83271321fe80b68ab83a3c8c61151e";
-    for (count, shift, blob, status) in [
-        (32, 0, complete, "ok"),
-        (32, 1, complete, "incomplete"),
-        (33, 0, over, "incomplete"),
-    ] {
-        let mut parts: Vec<_> = (0..count)
-            .map(|n| (n + 1, format!("fn f{n}() {{}}\n")))
-            .collect();
-        parts.last_mut().unwrap().0 += shift;
-        let reply = prefix(file(&uri, "č.rs", "rust", blob, &parts));
-        assert_eq!(find("f31", &reply)["status"], status, "{count} {shift}");
-    }
+    let indexed = response.clone();
     response["documents"] = json!([]);
     assert_eq!(find("Cup", &response), json!({"status":"unavailable"}));
 
     // Only read_all follows the reader's cursor, and it answers only from the whole file.
     let parts: Vec<_> = (0..33)
-        .map(|n| {
-            let text = match n {
-                0 => "fn twin() { /* ž */ }\n".into(),
-                1..=17 => format!("//{}x\n", "č".repeat(2046)),
-                18..=31 => format!("fn f{n}() {{}}\n"),
-                _ => "fn poslední() {}\nfn twin() {}\n".into(),
-            };
-            (n + 1, text)
+        .map(|n| match n {
+            0 => "fn twin() { /* ž */ }\n".into(),
+            1..=17 => format!("//{}x\n", "č".repeat(2046)),
+            18..=31 => format!("fn f{n}() {{}}\n"),
+            _ => "fn poslední() {}\nfn twin() {}\n".into(),
         })
         .collect();
     let full = file(
         &uri,
         "č.rs",
-        "rust",
         "aee3cdd92cc1a1aae6dd5d846c5ff49dda050cbe",
         &parts,
     );
@@ -843,7 +798,7 @@ async fn context_definition_uses_one_complete_file() {
         reply
     };
     // The first page ends inside record 16, the second after record 31.
-    let (head, tail) = parts[16].1.split_at(2000);
+    let (head, tail) = parts[16].split_at(2000);
     let (mut first, mut second) = (rows[..17].to_vec(), rows[16..32].to_vec());
     first[16]["text"] = json!(head);
     second[0]["text"] = json!(tail);
@@ -886,7 +841,7 @@ async fn context_definition_uses_one_complete_file() {
     assert_eq!(item["candidates"][1]["source_span"], span(69841, 69853, 34));
     let absent = json!({"status":"not_found_in_file"});
     assert_eq!(follow("pos", &pages), (3, absent));
-    assert_eq!(follow("Cup.café", &[marked]), (1, hit));
+    assert_eq!(follow("Cup.café", &[indexed]), (1, hit));
     let window = json!({"record_id":"r","start":0,"end":1});
     for (n, field, value, count, status) in [
         (0, "/next_cursor", Value::Null, 1, "incomplete"),
@@ -908,7 +863,7 @@ async fn context_definition_uses_one_complete_file() {
         (1, "/documents/0/source_id", json!("q"), 2, "incomplete"),
         (
             1,
-            "/documents/0/connector_map/repo",
+            "/documents/0/connector_map/repository_id",
             json!(2),
             2,
             "incomplete",
@@ -917,7 +872,7 @@ async fn context_definition_uses_one_complete_file() {
         (
             1,
             "/documents/0/records/0/revision",
-            json!("r"),
+            json!("other"),
             2,
             "incomplete",
         ),
@@ -959,36 +914,25 @@ async fn context_definition_uses_one_complete_file() {
         assert_eq!(follow("poslední", &pages), refused, "{n} {field}");
     }
     // Real pages of a file around the parser's 256 KiB limit, cut inside characters.
-    // The map lists every record or only the first one. Then page four ends with a
-    // whole record below the limit, and only page five shows that the file is longer.
+    // Page four ends below the limit, and only page five shows that the file is longer.
     let exact = "6544ce16e98b30be0ca83755cc6c4221a2df29f0";
     let over = "70cd25b789f323ff043e48815e350ff75c31e006";
     let long = "b12dcadad6f3c55bf89a9888b3d8b75ade275ace";
-    for (size, whole_map, blob, count, status) in [
-        (262_144, true, exact, 5, "ok"),
-        (262_144, false, exact, 5, "ok"),
-        (262_145, true, over, 1, "incomplete"),
-        (262_145, false, over, 5, "incomplete"),
-        (326_028, true, long, 1, "incomplete"),
-        (326_028, false, long, 5, "incomplete"),
+    for (size, blob, status) in [
+        (262_144, exact, "ok"),
+        (262_145, over, "incomplete"),
+        (326_028, long, "incomplete"),
     ] {
         let end = "\nimpl Cup { fn brew() {} }";
         let fill = size - 2 - end.len();
         let source = format!("//{}{}{end}", "🍵".repeat(fill / 4), "x".repeat(fill % 4));
-        let (mut parts, mut rest, mut line) = (Vec::new(), source.as_str(), 1);
+        let (mut parts, mut rest) = (Vec::new(), source.as_str());
         while !rest.is_empty() {
             let (part, after) = rest.split_at(rest.floor_char_boundary(4096));
-            parts.push((line, part.to_owned()));
-            line += u32::from(part.contains('\n'));
+            parts.push(part.to_owned());
             rest = after;
         }
-        let mut full = file(&uri, "č.rs", "rust", blob, &parts);
-        if !whole_map {
-            let map = &mut full["documents"][0]["connector_map"];
-            map["sections"].as_array_mut().unwrap().truncate(1);
-            map["extraction_status"] = json!("partial");
-            map["reason"] = json!("metadata_limit");
-        }
+        let mut full = file(&uri, "č.rs", blob, &parts);
         let (mut pages, mut records, mut room) = (Vec::new(), Vec::new(), 64 * 1024);
         for row in full["documents"][0]["records"].as_array().unwrap() {
             let mut rest = row["text"].as_str().unwrap();
@@ -1015,8 +959,7 @@ async fn context_definition_uses_one_complete_file() {
         full["documents"][0]["records"] = json!(records);
         pages.push(full);
         let (posts, item) = follow("Cup.brew", &pages);
-        let expected = (count, &json!(status));
-        assert_eq!((posts, &item["status"]), expected, "{size} {whole_map}");
+        assert_eq!((posts, &item["status"]), (5, &json!(status)), "{size}");
     }
     // An endless file stops at 64 requests.
     let mut endless = vec![page(&rows[..1], 0, Some("more")); 65];
