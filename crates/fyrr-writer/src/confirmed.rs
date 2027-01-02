@@ -111,6 +111,9 @@ fn failed(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rusqli
 }
 
 fn open(project: &Project) -> rusqlite::Result<Connection> {
+    if !project.shared.exists() {
+        return Err(failed("this setup was removed. Run the command again"));
+    }
     let path = project.shared.join(STORE);
     memory::create(&path).map_err(failed)?;
     if !memory::is_private(&path) {
@@ -448,7 +451,7 @@ fn approve(project: &Project, args: &ApproveArgs) -> rusqlite::Result<ExitCode> 
         eprint!("Approve? [y/N] ");
         let mut answer = String::new();
         if io::stdin().read_line(&mut answer).is_err()
-            || !matches!(answer.trim(), "y" | "Y" | "yes")
+            || !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
         {
             return Ok(fail(exit::FAILURE, "not approved"));
         }

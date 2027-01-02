@@ -168,12 +168,12 @@ questions, and the default answer to each is no.
 | --- | --- | --- |
 | Disconnect Claude Code? | `--yes` | Runs `claude mcp remove --scope local fyrr` for this repository and its linked worktrees. |
 | Disconnect Codex? | `--yes` | Runs `codex mcp remove fyrr`. Codex then starts without fyrr in **all repositories**. |
-| Delete the private data? | `--delete-data` | Deletes the findings, approved commands and check results of this repository. **fyrr cannot restore them.** |
+| Delete the private data? | `--delete-data` | Deletes the findings, approved commands, check results and notes of unfinished work of this repository. **fyrr cannot restore them.** |
 
 Before the last question you see how much there is and every worktree that Git
 lists, also one that is not reachable now. If any of this changes before you
 answer, nothing is deleted. The same applies if the directory holds a file that
-fyrr did not create. The output names it.
+fyrr did not create, for example your own copy of a store. The output names it.
 
 `--yes` does not answer that question, because `fyrr init` can connect a client
 again but cannot bring a finding back. Use both flags to remove everything in a

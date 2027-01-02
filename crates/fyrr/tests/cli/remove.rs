@@ -72,6 +72,8 @@ fn remove_deletes_the_data_of_one_repository_after_its_own_question() {
     lab.git(&["worktree", "add", "-q", "--detach", "../other"]);
     lab.ok(&other, &["init"]);
     lab.approve("waits", &["sh", "-c", "echo up; read -r x; exit 3"]);
+    let mut session = Mcp::spawn(&mut lab.fyrr(repo, &["mcp"]), None);
+    session.call("note_work", json!({"goal":"Sečti refundace"}));
 
     // Nobody can answer, and `--yes` is only about the clients.
     for args in [&["init", "--remove"][..], &["init", "--remove", "--yes"]] {
@@ -79,6 +81,7 @@ fn remove_deletes_the_data_of_one_repository_after_its_own_question() {
         assert_eq!(code, Some(2), "{shown}");
         for part in [
             "findings: 1\n",
+            "notes of unfinished work: 1\n",
             "approved commands: 1\n",
             "/cwd\"",
             "/other\"",
@@ -95,7 +98,6 @@ fn remove_deletes_the_data_of_one_repository_after_its_own_question() {
     lab.ok(&clone, &["init"]);
     lab.save(&clone);
     // A session and a check that run meanwhile fail and bring nothing back.
-    let mut session = Mcp::spawn(&mut lab.fyrr(repo, &["mcp"]), None);
     let mut check = lab.fyrr(repo, &["check", "waits"]);
     check
         .stdin(Stdio::piped())
@@ -112,8 +114,13 @@ fn remove_deletes_the_data_of_one_repository_after_its_own_question() {
     assert_eq!(code, Some(0), "{shown}");
     let gone = |args: &[&str]| assert_eq!(lab.run(repo, args).0, Some(EXIT_CONFIG));
     gone(&["check"]);
-    let reply = session.call("list_findings", json!({}));
-    assert_eq!(reply["structuredContent"]["code"], "configuration_invalid");
+    for (tool, arguments) in [
+        ("list_findings", json!({})),
+        ("note_work", json!({"goal":"late"})),
+    ] {
+        let reply = session.call(tool, arguments);
+        assert_eq!(reply["structuredContent"]["code"], "configuration_invalid");
+    }
     check.stdin.take().unwrap().write_all(b"\n").unwrap();
     let ended = check.wait_with_output().unwrap();
     assert_eq!(ended.status.code(), Some(3));
@@ -153,20 +160,34 @@ fn an_old_setup_cannot_reach_a_new_one() {
         fs::copy(old.join(file), backup.join(file)).unwrap();
     }
 
-    // It deletes only what fyrr created.
-    let own = old.join("personal.txt");
-    fs::write(&own, "mine").unwrap();
-    let (code, shown) = lab.run(repo, &REMOVE);
-    assert_eq!(code, Some(EXIT_CONFIG));
-    assert!(shown.contains("personal.txt") && own.exists(), "{shown}");
-    fs::remove_file(own).unwrap();
+    // It deletes only what fyrr and SQLite created, and names anything else.
+    let slot = old.ancestors().nth(2).unwrap();
+    let names = |own: &Path, command: &[&str]| {
+        let (code, shown) = lab.run(repo, command);
+        assert_eq!(code, Some(EXIT_CONFIG), "{own:?}: {shown}");
+        assert!(
+            shown.contains(&format!("{own:?}")) && own.exists(),
+            "{shown}"
+        );
+        fs::remove_file(own).unwrap();
+    };
+    for own in [
+        old.join("personal.txt"),
+        old.join("memory.sqlite.bak"),
+        old.join("checks.sqlite-mjnotes"),
+        slot.join("notes.txt"),
+    ] {
+        fs::write(&own, "mine").unwrap();
+        names(&own, &REMOVE);
+    }
+    fs::write(old.join("memory.sqlite-mj0A1B2C9D3"), "").unwrap();
 
     // All of these wait for the person while the setup is replaced.
     let mut session = Mcp::spawn(&mut lab.fyrr(repo, &["mcp"]), None);
     let mut note = lab.fyrr(repo, &["remember"]);
     note.stdin(Stdio::piped()).stderr(Stdio::piped());
     let mut note = note.spawn().unwrap();
-    let approval = lab.asking(repo, &["check", "late", "--approve", "--", "true"]);
+    let approval = lab.asking(repo, &["approve", "late", "--", "true"]);
     let removal = lab.asking(repo, &REMOVE[..2]);
 
     // A worktree that is away for the moment shares the data too.
@@ -183,7 +204,7 @@ fn an_old_setup_cannot_reach_a_new_one() {
     }
     let new = lab.save(repo);
 
-    assert_eq!(Lab::reply(removal, b"y\n"), Some(1));
+    assert_eq!(Lab::reply(removal, b"Yes\n"), Some(1));
     assert_eq!(Lab::reply(approval, b"y\n"), Some(1));
     let text = json!({"text":"late","reason":"test","evidence_refs":["čaj/a b.txt"]});
     let mut stdin = note.stdin.take().unwrap();
@@ -206,18 +227,22 @@ fn an_old_setup_cannot_reach_a_new_one() {
     for file in stores {
         fs::copy(backup.join(file), data.join(file)).unwrap();
     }
-    assert!(!lab.run(repo, &["remember", "--list"]).1.contains("\"id\""));
+    assert_eq!(lab.findings(repo), 0);
     assert_eq!(lab.run(repo, &["check", "old"]).0, Some(1));
 
     // The next setup completes a removal that was interrupted after its one
     // step, and starts empty.
-    let slot = data.ancestors().nth(2).unwrap();
     let removed = slot.with_extension("removed");
     fs::rename(slot, &removed).unwrap();
+    let own = removed.join("personal.txt");
+    for command in [&["init"][..], &REMOVE] {
+        fs::write(&own, "mine").unwrap();
+        names(&own, command);
+    }
     lab.ok(repo, &["init"]);
     assert!(!removed.exists() && lab.data() != data);
     assert_eq!(lab.findings(repo), 0);
-    fs::create_dir(&removed).unwrap();
+    fyrr_storage::private_directory(&removed).unwrap();
     lab.ok(repo, &REMOVE);
     assert!(!lab.repositories().exists());
 }

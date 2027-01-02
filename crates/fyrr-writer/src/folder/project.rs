@@ -296,7 +296,7 @@ fn current(active: &Path, id: &str) -> io::Result<Option<PathBuf>> {
     setups.retain(|path| !path.ends_with(PENDING));
     if setups.len() > 1 || setups.iter().any(|path| directory(path, false).is_err()) {
         return Err(io::Error::other(
-            "the private state is damaged or from an earlier build. Run `fyrr init --remove`, then `fyrr init`",
+            "the private state is damaged or from an earlier build. Run `fyrr init --remove`, which deletes its findings, then `fyrr init`",
         ));
     }
     Ok(setups.pop())
@@ -446,7 +446,7 @@ fn ask(question: &str, yes: bool) -> Option<bool> {
     if matches!(io::stdin().read_line(&mut answer), Ok(0)) {
         println!();
     }
-    Some(matches!(answer.trim(), "y" | "Y" | "yes"))
+    Some(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
 #[allow(clippy::print_stderr)]

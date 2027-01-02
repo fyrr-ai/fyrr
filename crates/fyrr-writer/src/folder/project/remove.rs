@@ -12,11 +12,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const COUNTS: [(&str, &str, &str); 3] = [
+const COUNTS: [(&str, &str, &str); 4] = [
     (
         "findings",
         "memory.guard",
         "SELECT count(*) FROM heads WHERE checksum IS NOT NULL AND expires > ?",
+    ),
+    (
+        "notes of unfinished work",
+        "checks.sqlite",
+        "SELECT count(*) FROM notes WHERE noted > ? - 86400",
     ),
     (
         "check results",
@@ -37,13 +42,32 @@ fn removed(active: &Path) -> PathBuf {
 
 /// Under the setup lock, complete a removal that was interrupted.
 pub(super) fn finish(active: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(removed(active)) {
+    let removed = removed(active);
+    contents(&removed)?;
+    match fs::remove_dir_all(removed) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         result => result,
     }
 }
 
-/// Every file and directory below `path`. Fails at anything that fyrr did not create.
+/// Whether fyrr or SQLite gives a file this name. A backup beside it has another.
+fn is_store(name: &str) -> bool {
+    let stores = ["memory.sqlite", "memory.guard", "checks.sqlite"];
+    stores.iter().any(|store| {
+        name.strip_prefix(store).is_some_and(|suffix| {
+            // One commit to two stores also has a super-journal.
+            let id = suffix.strip_prefix("-mj").unwrap_or_default();
+            matches!(suffix, "" | "-journal") || (id.len() == 9 && is_hex(id))
+        })
+    })
+}
+
+fn is_hex(name: &str) -> bool {
+    name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Every file and directory below `path`. Fails at anything that fyrr did not
+/// create, by its name. The mode of a file does not matter.
 fn contents(path: &Path) -> io::Result<Vec<PathBuf>> {
     let mut all = Vec::new();
     for path in children(path)? {
@@ -53,13 +77,10 @@ fn contents(path: &Path) -> io::Result<Vec<PathBuf>> {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             meta => meta?,
         };
-        // SQLite adds a suffix for its journals.
-        let store = ["memory.sqlite", "memory.guard", "checks.sqlite"];
-        if meta.is_dir()
-            && (name == super::PENDING || name.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        {
+        let directory = name == super::PENDING || (matches!(name.len(), 32 | 64) && is_hex(&name));
+        if meta.is_dir() && directory {
             all.extend(contents(&path)?);
-        } else if !meta.is_file() || !store.iter().any(|store| name.starts_with(store)) {
+        } else if !meta.is_file() || !is_store(&name) {
             return Err(io::Error::other(format!(
                 "fyrr did not create {path:?}. Move it away first"
             )));
@@ -93,6 +114,7 @@ fn stored(
     base: &Path,
 ) -> io::Result<Option<(Vec<PathBuf>, String)>> {
     let (active, id) = place(common, base);
+    let mut contents = contents(&active)?;
     // Another repository was at this path when it was set up.
     if children(&active)?.iter().any(|path| !path.ends_with(id)) {
         return Err(changed());
@@ -100,7 +122,6 @@ fn stored(
     if !active.try_exists()? {
         return Ok(None);
     }
-    let mut contents = contents(&active)?;
     let mut text = String::new();
     for (name, file, query) in COUNTS {
         let count = count(&contents, file, query);

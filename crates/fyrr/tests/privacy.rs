@@ -492,6 +492,15 @@ fn init_connects_clients_with_their_own_commands() {
         (&broken, &codex, path, &all, 1, &REMOVE[1..], "cannot tell"),
         (
             &claude,
+            &format!("{CODEX}enabled = false"),
+            path,
+            &all,
+            0,
+            &REMOVE,
+            "Codex: not connected by fyrr. It has fyrr disabled",
+        ),
+        (
+            &claude,
             &codex,
             bare.to_str().unwrap(),
             &all,

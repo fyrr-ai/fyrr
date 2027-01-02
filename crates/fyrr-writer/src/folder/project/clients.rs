@@ -238,18 +238,19 @@ impl Client {
                 println!("    Delete the entry in {}", file.display());
                 return exit::FAILURE;
             };
-            println!("  {name}: connected. This command disconnects it.\n");
+            self.report(self.state(home, folders).as_ref(), self.remove);
+            println!("    This command removes its entry.\n");
             println!("  {program} {}", self.remove);
             println!("    Changes {}", file.display());
             println!("    Applies to {}\n", self.scope);
             match ask(&format!("Disconnect {name}?"), yes) {
                 Some(true) => {}
                 Some(false) => {
-                    println!("  {name}: still connected");
+                    println!("  {name}: its entry stays.");
                     return 0;
                 }
                 None => {
-                    println!("  {name}: still connected. To run this command, add `--yes`.");
+                    println!("  {name}: its entry stays. To run this command, add `--yes`.");
                     return exit::USAGE;
                 }
             }
