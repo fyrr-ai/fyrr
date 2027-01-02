@@ -721,7 +721,8 @@ pub struct HttpConfig {
     /// Serve public MCP setup instructions at GET /.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub connect_page: bool,
-    /// Public OAuth client ID for the connect page. Never a client secret.
+    /// Public OAuth client ID that the connect page and the OIDC resource
+    /// metadata show. Never a client secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = URL_MAX_BYTES))]
     pub oauth_client_id: Option<String>,
