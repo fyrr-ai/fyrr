@@ -1,0 +1,245 @@
+# A definition in a team's GitHub file whose name does not show the language.
+# The real CLI reads it through a running reader. Each reader below lives for one
+# question, so its `stop` counts exactly the storage reads which that one caused.
+# The first one only finds the names of the files, by searches that share their
+# first index lookups by chance, so its reads are not counted.
+storage = ["local"]
+snapshot = false
+
+[fixture]
+sources = false
+embedding = false
+reader = "version_check_interval = '10m'\n"
+config = { worker = "# fyrr-test-head-check = held\n" }
+env = { FYRR_READER = "http://127.0.0.1:{port}", FYRR_NAMESPACE = "diff-fixture", FYRR_API_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_API_KEY" }
+readers = ["grp:allow"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[fixture.fake]
+request_log = true
+script = "github/fake_github.py"
+env = { FYRR_TEST_GITHUB_KEY = "private_key" }
+source = """
+[[sources]]
+id = "github"
+type = "github"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+app_id = 10
+installation_id = 20
+account_id = 30
+private_key = { env = "FYRR_TEST_GITHUB_KEY" }
+api_endpoint = "{endpoint}"
+[[sources.scope.repositories]]
+id = 1
+branch = "main"
+code = true
+code_paths = ["*"]
+"""
+
+[[step]]
+name = "create"
+run = ["writer", "namespace", "create"]
+want = 0
+
+[[step]]
+name = "sync"
+fake = [
+  { op = "branch", args = { repo_id = 1, files = { "scripts/čaj" = "#!/usr/bin/env python3\n# 🍵\nclass Čaj:\n    def brew(self, č=1):\n        pass\n", "scripts/pour.sh" = "# 🍵\npour() {\n  echo čaj\n}\n", "LICENSE" = "Permission to pour is granted.\n" } } },
+]
+run = ["writer", "sync", "github", "--kind", "content"]
+want = 0
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+snapshot = true
+
+[[step]]
+name = "keys"
+host = "commit"
+run = ["writer", "keys"]
+want = 0
+
+[[step]]
+name = "start for the names"
+background = "names"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+
+[[step]]
+name = "find the script"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_API_KEY" }, body = { query = "brew", output = "metadata" }, save = { SCRIPT = "hits.0.source_uri" } }
+
+[[step]]
+name = "find the license"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_API_KEY" }, body = { query = "permission", output = "metadata" }, save = { LICENSE = "hits.0.source_uri" } }
+
+[[step]]
+name = "find the shell script"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_API_KEY" }, body = { query = "echo", output = "metadata" }, save = { SHELL_SCRIPT = "hits.0.source_uri" } }
+
+[[step]]
+name = "stop after the names"
+stop = "names"
+
+[[step]]
+name = "start for the default"
+background = "default"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+
+[[step]]
+name = "definition by default"
+run = ["context", "read"]
+stdin = { file_uri = "$SCRIPT", definition = "Čaj.brew" }
+want = 2
+
+# A `.sh` name shows the language, but a team's file still costs a request.
+[[step]]
+name = "shell definition by default"
+run = ["context", "read"]
+stdin = { file_uri = "$SHELL_SCRIPT", definition = "pour" }
+want = 2
+
+[[step]]
+name = "stop after the default"
+stop = "default"
+requests = true
+
+[[step]]
+name = "start for a plain CLI read"
+background = "file"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+
+[[step]]
+name = "plain CLI read"
+run = ["context", "read"]
+stdin = { file_uri = "$SCRIPT" }
+want = 0
+
+[[step]]
+name = "stop after the plain CLI read"
+stop = "file"
+requests = true
+
+[[step]]
+name = "start for read_all"
+background = "all"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+
+[[step]]
+name = "definition with read_all"
+run = ["context", "read"]
+stdin = { file_uri = "$SCRIPT", definition = "Čaj.brew", read_all = true }
+want = { base = 2, head = 0 }
+
+[[step]]
+name = "stop after read_all"
+stop = "all"
+requests = true
+
+[[step]]
+name = "start for the shell script"
+background = "shell"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+
+[[step]]
+name = "shell definition with read_all"
+run = ["context", "read"]
+stdin = { file_uri = "$SHELL_SCRIPT", definition = "pour", read_all = true }
+want = { base = 2, head = 0 }
+
+[[step]]
+name = "stop after the shell script"
+stop = "shell"
+requests = true
+
+[[step]]
+name = "start for the license"
+background = "license"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+
+[[step]]
+name = "license with read_all"
+run = ["context", "read"]
+stdin = { file_uri = "$LICENSE", definition = "Čaj.brew", read_all = true }
+want = { base = 2, head = 0 }
+
+[[step]]
+name = "stop after the license"
+stop = "license"
+requests = true
+
+# Only these six steps may differ, each in exactly this way. Once main has the
+# lookup, drop all of this and make each `want` a plain 0.
+[[expect]]
+match = '^(definition|shell definition|license) with read_all \| (exit: 2 -> 0|messages: - -> \[\]|messages\[0\]: "\{\\"error\\":\\"invalid_input\\"\}" -> -|report: \[\] -> -)$'
+why = "the caller asks for the file to learn its language"
+
+[[expect]]
+match = '^definition with read_all \| report\[0\]: - -> \{"items": \[\{"enclosing_symbol": "\\u010caj", "evidence": "syntax", "kind": "method", "language": "python", "qualified_name": "\\u010caj\.brew", "revision": "\{hex\}", "signature": "def brew\(self, \\u010d=1\):", "source_span": \{"end_byte": 80, "end_line": 5, "start_byte": 46, "start_line": 4\}, "status": "ok"\}\]\}$'
+why = "the declaration in bytes of the file"
+required = true
+
+[[expect]]
+match = '^shell definition with read_all \| report\[0\]: - -> \{"items": \[\{"enclosing_symbol": null, "evidence": "syntax", "kind": "function", "language": "shell", "qualified_name": "pour", "revision": "\{hex\}", "signature": "pour\(\)", "source_span": \{"end_byte": 29, "end_line": 4, "start_byte": 7, "start_line": 2\}, "status": "ok"\}\]\}$'
+why = "the shell function in bytes of the file"
+required = true
+
+[[expect]]
+match = '^stop after the shell script \| request GET not_modified head\.json: 2 -> 3$'
+why = "one fetch, which costs what the plain read costs"
+required = true
+
+[[expect]]
+match = '^stop after the shell script \| request GET not_modified api-keys\.json: 0 -> 1$'
+why = "one fetch, which costs what the plain read costs"
+required = true
+
+[[expect]]
+match = '^license with read_all \| report\[0\]: - -> \{"items": \[\{"status": "incomplete"\}\]\}$'
+why = "a file that is no script gives no answer"
+required = true
+
+[[expect]]
+match = '^stop after read_all \| request GET not_modified head\.json: 2 -> 3$'
+why = "one fetch, which costs what the plain read costs"
+required = true
+
+[[expect]]
+match = '^stop after read_all \| request GET not_modified api-keys\.json: 0 -> 1$'
+why = "one fetch, which costs what the plain read costs"
+required = true
+
+[[expect]]
+match = '^stop after the license \| request GET not_modified head\.json: 2 -> 3$'
+why = "one fetch, which costs what the plain read costs"
+required = true
+
+[[expect]]
+match = '^stop after the license \| request GET not_modified api-keys\.json: 0 -> 1$'
+why = "one fetch, which costs what the plain read costs"
+required = true
+
+[[expect]]
+match = '^stop after (read_all|the shell script|the license) \| requests by kind GET (head\.json: 3 -> 4|api-keys\.json: 1 -> 2)$'
+why = "the same two reads by kind"
+
+[[expect]]
+match = '^stop after (read_all|the shell script|the license) \| messages\[[01]\]: (-|"reader_refresh status=ready content_sequence=1") -> "(authorization_cache subjects=1 [^"]*|reader_refresh status=ready content_sequence=1)"$'
+why = "the reader authorized one caller"

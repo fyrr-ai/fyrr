@@ -123,7 +123,7 @@ append = "\n[reader.http]\nlisten = '127.0.0.1:{port2}'\n"          # appended t
                               # {port} = {port1}, {port2}, {port3}: free local ports
                               # {reranker} scores later candidates higher on the fixture server
                               # {unusable_jwks} serves an RSA key with an undecodable modulus
-env = { FYRR_TEST_KEY = "..." }        # more environment for every process
+env = { FYRR_TEST_KEY = "..." }        # more environment for every process, with `{port}` as in `append`
 keycloak = { users = 40, groups = 5, delay_ms = 20 }  # a fake Keycloak realm and [identity.directory] on every host
                               # `uncounted = 2`: the last 2 users are listed but not counted
 fake = { script = "jira/fake_jira.py", source = "[[sources]] … api_endpoint = '{endpoint}' …" }

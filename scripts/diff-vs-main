@@ -1026,7 +1026,9 @@ class Run:
             PYTHONDONTWRITEBYTECODE="1",
         )
         self.environment.pop("PYTHONHOME", None)
-        self.environment.update(fixture.get("env", {}))
+        self.environment.update(
+            {name: self.ported(value) for name, value in fixture.get("env", {}).items()}
+        )
         if self.fake:
             self.environment.update(self.fake.env)
         if self.keycloak:

@@ -28,7 +28,7 @@ branch = "main"
 name = "read until the failure"
 fake = [
   { op = "branch", args = { repo_id = 1, files = { "first.md" = "Přehled.", "second.md" = "Later." } } },
-  { op = "fail", args = { path = "/repos/synthetic/repo-1/git/blobs/53ee1be213b8134c2c9699055ab97fac35f405ba", status = 403 } },
+  { op = "fail", args = { path = "/repos/synthetic/repo-1/git/blobs/0e6f03541db9711797f02feece69a6e2f472bec5", status = 403 } },
 ]
 run = ["writer", "sync", "github", "--kind", "content"]
 want = 1
