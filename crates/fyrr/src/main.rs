@@ -187,9 +187,6 @@ fn main() -> ExitCode {
         eprintln!("{{\"error\":\"configuration_invalid\"}}");
         return ExitCode::from(exit::CONFIG);
     }
-    #[cfg(feature = "writer")]
-    let default_config =
-        matches.value_source("config") == Some(clap::parser::ValueSource::DefaultValue);
     let cli = match Cli::from_arg_matches_mut(&mut matches) {
         Ok(cli) => cli,
         Err(error) => return usage_error(&error),
@@ -206,16 +203,6 @@ fn main() -> ExitCode {
         #[cfg(not(feature = "writer"))]
         Command::Handoff(command) => command.run(),
         Command::Search(args) => {
-            #[cfg(feature = "writer")]
-            if default_config
-                && matches!(cli.config.try_exists(), Ok(false))
-                && fyrr_writer::project::open().is_ok()
-            {
-                eprintln!(
-                    "error: `fyrr search` needs a configured reader. Search local code with `rg`."
-                );
-                return ExitCode::from(exit::CONFIG);
-            }
             apply_reader_environment();
             fyrr_reader::cli::run(&ReaderCommand::Search(args.clone()), &cli.config)
         }

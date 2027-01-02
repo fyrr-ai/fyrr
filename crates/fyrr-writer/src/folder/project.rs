@@ -478,32 +478,11 @@ pub fn open() -> io::Result<Project> {
     resolve(false)
 }
 
-/// Delete the text index that earlier development builds kept here. They hold this
-/// directory's lock while they use it. Private findings are in `shared`.
-fn remove_index(project: &Project) -> io::Result<()> {
-    let _lock = lock_directory(&project.state)?;
-    let scratch = format!("fyrr-writer-{}", rustix::process::geteuid().as_raw());
-    for name in ["index", "mirror", &scratch, "snapshot.json", "key"] {
-        let path = project.state.join(name);
-        // Both remove a link itself, never its target.
-        let removed = if path.is_dir() {
-            fs::remove_dir_all(path)
-        } else {
-            fs::remove_file(path)
-        };
-        match removed {
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            result => result?,
-        }
-    }
-    Ok(())
-}
-
 /// Prepare local state without starting a writer or changing client settings.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 pub fn init() -> ExitCode {
-    match resolve(true).and_then(|project| remove_index(&project)) {
-        Ok(()) => {
+    match resolve(true) {
+        Ok(_) => {
             println!(
                 "Private state is ready. Use `fyrr remember` and `fyrr recall` to share findings\n\
                  between the worktrees of this repository. Each finding lasts 24 hours.\n\

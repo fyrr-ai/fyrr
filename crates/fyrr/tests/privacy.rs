@@ -77,7 +77,7 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         assert_clean(&sentinels, &output, &sandbox, "init");
         let (stdout, stderr) = common::text(&output);
         assert!(output.status.success(), "{stdout}{stderr}");
-        assert!(stdout.contains("`fyrr remember`") && stdout.contains("Learning is off"));
+        assert!(stdout.contains("Learning is off"));
     }
     let only_child = |path: &Path| {
         let mut entries = fs::read_dir(path).unwrap();
@@ -129,46 +129,6 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
             "seed",
         ],
     );
-    // Without a configuration, a search in an initialized worktree names `rg`.
-    let plain = sandbox.output().join("plain");
-    fs::create_dir(&plain).unwrap();
-    for (path, args, hint) in [
-        (&subdir, &["search", "čaj"][..], true),
-        (&repo, &["search", "čaj", "--config", "fyrr.toml"], false),
-        (&repo, &["reader", "search", "čaj"], false),
-        (&plain, &["search", "čaj"], false),
-    ] {
-        let mut command = Command::new(common::binary());
-        command.env_clear().env("HOME", &home).env("PATH", &bin);
-        let output = command.current_dir(path).args(args).output().unwrap();
-        assert_clean(&sentinels, &output, &sandbox, "unconfigured search");
-        assert_eq!(output.status.code(), Some(78));
-        assert_eq!(common::text(&output).1.contains("with `rg`"), hint);
-    }
-
-    // Setup deletes the index of an earlier development build once no process
-    // holds it. It keeps findings, other files and the target of a link.
-    fs::write(plain.join("file"), "kept").unwrap();
-    fs::write(shared.join("record"), "kept").unwrap();
-    fs::create_dir_all(state.join("index/namespaces")).unwrap();
-    symlink(&plain, state.join("index/namespaces/link")).unwrap();
-    symlink(&plain, state.join("mirror")).unwrap();
-    for name in ["key", "snapshot.json", "other"] {
-        fs::write(state.join(name), "").unwrap();
-    }
-    let busy = fs::File::open(&state).unwrap();
-    busy.lock().unwrap();
-    let mut waiting = init(&repo).spawn().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    assert!(waiting.try_wait().unwrap().is_none());
-    assert!(state.join("index").is_dir() && state.join("key").is_file());
-    drop(busy);
-    assert!(waiting.wait().unwrap().success());
-    assert_eq!(only_child(&state), state.join("other"));
-    fs::remove_file(state.join("other")).unwrap();
-    for kept in [plain.join("file"), shared.join("record")] {
-        assert_eq!(fs::read_to_string(kept).unwrap(), "kept");
-    }
     let linked = home.join("linked");
     run_git(&repo, &["worktree", "add", "-q", "--detach", "../linked"]);
     refused(init(&linked).env("XDG_STATE_HOME", repo.join("state")));

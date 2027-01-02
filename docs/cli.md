@@ -110,11 +110,8 @@ repository at runtime or keep it on a persistent volume before running
 `fyrr init`.
 
 This command does not index files, start a service or change client settings.
-Search local code with `rg`. To search a folder of notes from an agent, see
-[`fyrr mcp`](#fyrr-mcp).
-
-If a development build indexed a worktree, run `fyrr init` there once more.
-It waits for processes that use that index, then deletes it and keeps your findings.
+Search local code with `rg`, because `fyrr search` needs a configured reader.
+For local folder search, see [`fyrr mcp`](#fyrr-mcp).
 
 ## `fyrr mcp`
 
@@ -573,9 +570,6 @@ contacts a runner and exits with code 78 if either handoff variable is set.
 | `search [QUERY] [--limit N] [--output metadata\|excerpt\|content] [--json]` | Runs one [search](#search-from-the-command-line) (needs v0.3.0). Without a query, [searches as you type](#search-as-you-type). `--limit` (default `50`) bounds the documents, at most 75, `--output` (default `excerpt`) selects the text of each hit. |
 
 `fyrr s` is short for `fyrr search`. Before v0.3.0, use `fyrr reader search QUERY`.
-
-The command needs a configured reader, also in a worktree set up with
-[`fyrr init`](#fyrr-init). Search local code with `rg`.
 
 ### Search from the command line
 
