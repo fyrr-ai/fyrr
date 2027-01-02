@@ -704,10 +704,6 @@ async fn context_definition_uses_one_complete_file() {
             "3ab64c52f2fb3c40a1e06d7e8e1ec2fb67bf2371",
         ),
         (
-            format!("type /*{}*/ T int", "x".repeat(754)),
-            "ffeb9d4fa8e126159037f057e93bc82c7df7847b",
-        ),
-        (
             "if true { type Brew int }\ntype T int".to_owned(),
             "ec101c6a5926ce81d7151f12645aebdc44104e6f",
         ),
@@ -721,15 +717,22 @@ async fn context_definition_uses_one_complete_file() {
         let (_, item) = read(json!({"file_uri":tea,"definition":"Brew"}), &broken);
         assert_eq!(item, json!({"status":"incomplete"}), "{last}");
     }
-    // The end of the file ends a type. The signature of 768 bytes just fits.
-    for (last, blob) in [
+    // The end of the file ends a type. A signature over 768 bytes is left out.
+    for (last, signature, blob) in [
         (
             "type T struct {}".to_owned(),
+            Some(13),
             "3a7aca21b15c58bf98c524044f9ef6658b2d76c4",
         ),
         (
             format!("type /*{}*/ T int", "x".repeat(753)),
+            Some(768),
             "6e2cbbbfe1e5305853db96a2eb83341626422f0e",
+        ),
+        (
+            format!("type /*{}*/ T int", "x".repeat(754)),
+            None,
+            "ffeb9d4fa8e126159037f057e93bc82c7df7847b",
         ),
     ] {
         let source = format!("package tea\nfunc Brew() {{}}\n{last}");
@@ -738,6 +741,10 @@ async fn context_definition_uses_one_complete_file() {
         let (_, item) = read(json!({"file_uri":tea,"definition":"T"}), &whole);
         assert_eq!(item["status"], "ok", "{last}");
         assert_eq!(item["source_span"]["end_byte"], end, "{last}");
+        let signature = signature.map(|bytes| &last[..bytes]);
+        assert_eq!(item["signature"], json!(signature), "{last}");
+        let (_, item) = read(json!({"file_uri":tea,"definition":"Brew"}), &whole);
+        assert_eq!(item["signature"], "func Brew()", "{last}");
     }
     response["next_cursor"] = Value::Null;
     assert_eq!(find("Cup.café", &response), hit);

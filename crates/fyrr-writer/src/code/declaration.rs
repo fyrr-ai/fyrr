@@ -74,7 +74,6 @@ pub(crate) fn declaration(path: &str, data: &[u8], name: &str) -> Result<String,
 fn declarations(data: &[u8], language: &str, grammar: &Language) -> Declarations {
     let source = str::from_utf8(data).ok()?;
     let mut all = None;
-    // A long signature is an error only for a reply that shows it.
     _ = syntax::definitions(source, grammar, language, |root, names| {
         all = Some(contents(source, language, root, names));
     });
