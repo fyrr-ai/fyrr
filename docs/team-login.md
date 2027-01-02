@@ -19,8 +19,8 @@ certificates for both. The writer and reader reach Keycloak through Caddy
 at the same HTTPS name as users. Plain HTTP between containers fails
 fyrr's [URL check](identity.md#identitydirectory).
 
-From a checkout, copy the example and its sample files. Check that the
-Compose project name `fyrr-login` is unused.
+From a [checkout](https://github.com/fyrr-ai/fyrr) of fyrr, copy the example
+and its sample files. Check that the Compose project name `fyrr-login` is unused.
 
 ```bash
 mkdir -m 700 "$HOME/fyrr-login" &&
@@ -164,8 +164,10 @@ memberships. This example grants access to the sample handbook only.
 For other sources, copy the appropriate group ID from their `readers`.
 
 Keep API keys in a private `.env.keys` file and back it up with `.env`.
-The writer reads every variable in `.env.keys`, so keep Keycloak and
-provider credentials in `.env`. Run this once in the server directory.
+The writer reads every variable in `.env.keys`, so keep the credentials
+of Keycloak and your sign-in provider in `.env`. Credentials of
+[connectors](team-server.md#add-a-source) belong in `.env.keys`. Run this
+once in the server directory.
 
 ```bash
 (umask 077; echo "NIGHTLY_KEY=fyrr_key_$(openssl rand -hex 32)" >> .env.keys)

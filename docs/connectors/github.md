@@ -23,6 +23,11 @@ It can read the entire source. Neither command writes to the index.
    read-only access to **Metadata**, **Contents**, **Issues** and **Pull requests**. It
    needs no access to the organization's members or administration, also not for `sync`.
 2. Install it on the account that owns the repositories, and select the repositories.
+   This applies to public repositories too. To index the code of one that you do not own,
+   fork it. In the block below, set `issues` and `pull_requests` to `false`: they do not come
+   along, and a fork starts with Issues switched off, which ends in `github_http_410`. The
+   fork gets new commits only when you
+   [sync it](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/syncing-a-fork).
 3. Create a private key for the App. GitHub gives you a file. Put its whole text into the
    writer's environment: `export FYRR_GITHUB_APP_KEY="$(cat fyrr.private-key.pem)"`.
 4. Collect the first three numbers. For the setup below, also look up the repository ID.
@@ -59,14 +64,15 @@ branch = "main"
 issues = true
 pull_requests = true
 prose = true
-code = false
+code = true
 ```
 
 - **`branch`** selects the branch for files and commits. In 0.2 you must name it.
 - **`prose`** reads `.md`, `.markdown`, `.rst`, `.txt` and `.text` files, and files named
   such as `README`, `LICENSE` or `CHANGELOG`.
 - **`code`** also reads [source files](#source-files), such as `.py`, `.rs`, `.ts`, `.go`,
-  `.java`, `.sql` and `.yaml`.
+  `.java`, `.sql` and `.yaml`. This makes the first sync larger and can need more embedding
+  requests. `false` leaves the source files out.
 - **Without a line of its own**, each of `issues`, `pull_requests` and `prose` is on, and
   `code` is off. Enable at least one of these or [commit history](#commit-history-needs-v030).
 
@@ -177,7 +183,7 @@ With `code = true` the connector reads files by their extension:
   and `.astro`
 
 The path does not matter: files under `vendor/` or `node_modules/` are read too. You
-cannot leave out single files or directories. Keep `code = false` for a repository where
+cannot leave out single files or directories. Set `code = false` for a repository where
 that is a problem.
 
 **With v0.3.0** fyrr stores the exact text of a source file and cuts it into pieces of

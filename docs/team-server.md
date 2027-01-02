@@ -70,6 +70,46 @@ edit and uncomment the [MediaWiki](connectors/mediawiki.md) block in
 [fyrr.toml](../examples/team-server/fyrr.toml). The connector is
 [checked daily](connectors/README.md).
 
+## Add a source
+
+Follow the page of the [connector](connectors/README.md#all-connectors) for its credential
+and its `[[sources]]` block, with these differences:
+
+- Put the credential into `.env`. With [company sign-in](team-login.md), use `.env.keys`,
+  because the writer does not get `.env` there.
+- Choose who can read the source. With `permissions = "fixed"`, **everybody in `readers` can
+  read every document of the source**. Use a group from `fyrr.toml`: `grp:team`, or with
+  company sign-in the long `grp:keycloak:…` ID of the `handbook` source. Leave out
+  `intervals.permissions` and `intervals.members`.
+- With `permissions = "sync"`, which is also the default, leave `readers` out.
+  [Set up synchronized access](connectors/access.md#set-it-up) first.
+- To index another folder, also mount it under `writer` → `volumes` in `compose.yaml`, like
+  `handbook`. The source needs the path inside the container. Its results have
+  [no link that other people can open](connectors/local-files.md#documents).
+
+**To search source code on GitHub, keep `code = true`** from the connector's block. Without
+that line, fyrr leaves the source files out.
+
+A GitHub App key has several lines. Single quotes keep them together. With company sign-in,
+write to `.env.keys` here too.
+
+```bash
+(umask 077; printf "FYRR_GITHUB_APP_KEY='%s'\n" "$(cat fyrr.private-key.pem)" >> .env)
+```
+
+Recreate the writer, then try the source by its `id`. The dry run writes nothing, but it can
+read the entire source.
+
+```bash
+docker compose up --wait --force-recreate --no-deps writer
+docker compose exec writer fyrr writer sync github --dry-run
+docker compose logs writer
+```
+
+For Slack, GitHub, Notion, Linear and SharePoint with `sites`,
+[`fyrr writer check github`](cli.md#check-a-source) is a quicker test of the credential
+(needs v0.3.0).
+
 ## Test your own questions
 
 Before opening search to the team, check that one person can find a page

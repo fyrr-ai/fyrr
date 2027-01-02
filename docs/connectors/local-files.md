@@ -86,6 +86,12 @@ to make the new revisions visible.
 | `title` | With `metadata`: the `title` from the front matter of a Markdown file, else its first `#` heading, else the file's name without its ending |
 | `updated_at` | With `metadata`: when the file last changed |
 
+- **A result has no link that other people can open.** It carries the `file://` path on the
+  writer's host or in its container, and no setting changes that. With `metadata`, an answer
+  can at least name the title, and the path shows where the file is in the folder. If people
+  need a link, index the same text from where it has a web address: a repository with the
+  [GitHub connector](github.md), or [JSON Lines](jsonl.md) with a `url` for each document
+  (needs v0.3.0).
 - **Several `paths`:** the ID starts with the number of the directory, such as
   `0/ops/backup.md`.
 - **Going from one path to several, or back,** gives every file a new ID. The next sync

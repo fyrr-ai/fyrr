@@ -245,9 +245,11 @@ address.
    If your administrator gave you an OAuth client ID, such as `fyrr-mcp`, add
    `--client-id ID` before the name `fyrr`.
 
-2. Start Claude Code, run `/mcp`, select fyrr and choose Authenticate. You do this once.
+2. Run `claude mcp login fyrr` and sign in in the browser. Inside Claude Code, use `/mcp`,
+   select fyrr and choose Authenticate.
 
-**To check it,** run `/mcp` again: fyrr is shown as connected.
+**To check it,** run `claude mcp list`: fyrr is shown as connected. After your very first
+sign-in it can [fail for a while](#if-an-http-reader-does-not-work).
 
 ### Codex with company sign-in
 
@@ -267,7 +269,7 @@ If your administrator gave you an OAuth client ID, add `--oauth-client-id=ID`.
 | What you see | What to do |
 | --- | --- |
 | `401 unauthorized` | Sign in again. If it stays, your administrator [checks the token](http-users.md#6-troubleshooting). |
-| `503 authorization_unavailable` | Usually you are signed in, but fyrr does not know your account yet. Ask your administrator to check the user directory. |
+| `503 authorization_unavailable` | fyrr cannot decide what you may read. After your first sign-in, it may not know your account yet: wait, then reconnect in `/mcp` or restart the client. This takes about a minute with the [team server example](team-login.md) and up to about 17 minutes with the default settings. Your administrator can shorten it with [`sync_interval`](identity.md#identitydirectory). If it stays, your administrator [finds the cause](http-users.md#6-troubleshooting), such as an unknown account or too many groups. |
 | `403 host_mismatch` | The proxy in front of the reader does not pass the public `Host`. Your administrator [fixes the proxy](http-users.md#6-troubleshooting). |
 | Connected, but every search is empty | Your account may read none of the documents. Ask who may read the source. |
 
