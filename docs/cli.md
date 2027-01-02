@@ -177,7 +177,9 @@ check has no result.
 
 fyrr stores the name, a digest of the command, the result, both times, the worktree
 path, the branch or detached state, the commit and whether files differed from it.
-The last three are saved when the command ends, so a killed check lacks them.
+The last three are saved when the command ends, so a killed check lacks them. They
+are also missing if the commit, branch or files changed while fyrr read them or
+while the command ran. A change that is undone between two reads stays unseen.
 It never stores output or environment variables. The command itself is kept only
 with its approval. The first check or list after 24 hours deletes old results.
 

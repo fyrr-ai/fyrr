@@ -215,7 +215,7 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     let file = repo.join("čaj/a b.txt");
     let same = "  Git reports the same commit and changes in this worktree.";
     let different = "  Git reports another commit or other changes in this worktree.";
-    let unknown = "  The commit or files changed during the check or cannot be compared.";
+    let unknown = "  The commit, branch or files changed during the check or cannot be compared.";
     // Git reports nothing for a sparse checkout, so the list claims nothing about files.
     lab.git(&[
         "-C",
@@ -273,6 +273,46 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     assert_eq!(latest[2], same);
     let list = waiting(&["check"], &|| fs::write(&file, "seven").unwrap());
     assert_eq!(list.lines().nth(2), Some(different), "edited in the wait");
+
+    // This `git` runs a prepared script once, right after the first status.
+    let path = std::env::var("PATH").unwrap();
+    let bin = lab.sandbox.output().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let script = bin.join("script");
+    let shim = format!(
+        "#!/bin/sh\nPATH='{path}'\ngit \"$@\" || exit\ncase \" $* \" in *' status '*)\n\
+         mv '{0}' '{0}.ran' 2>/dev/null && . '{0}.ran' >/dev/null 2>&1 ;;\nesac\nexit 0\n",
+        script.display()
+    );
+    fs::write(bin.join("git"), shim).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let after_status = |name: &str, run: &str| {
+        fs::write(&script, run).unwrap();
+        let mut check = lab.fyrr(repo, &["check", name]);
+        check.env("PATH", format!("{}:{path}", bin.display()));
+        assert!(check.status().unwrap().success());
+        assert!(!script.exists(), "the script ran");
+        lab.latest(repo)
+    };
+    // A commit and branch count only if nothing changed around the command.
+    let nowhere = format!("  {repo:?}");
+    lab.approve("switch", &["git", "switch", "-qc", "třetí"]);
+    lab.approve("back", &["git", "switch", "-q", "třetí"]);
+    for (name, run) in [
+        ("head", "git switch -q jiná~1 --detach"),
+        ("head", "git switch -qc druhá"),
+        ("switch", ""),
+        ("back", "git switch -q druhá"),
+    ] {
+        let latest = after_status(name, run);
+        assert!(latest[0].starts_with(&format!("{name}: passed. ")));
+        assert_eq!(latest[1..], [&nowhere, unknown], "{run:?}");
+    }
+    // The first line is the latest start, not the latest wait.
+    lab.approve("quick", &["true"]);
+    let quick = format!("'{}' check quick; sleep 1", common::binary().display());
+    let latest = after_status("head", &quick);
+    assert!(latest[0].starts_with("head: passed. "), "{latest:?}");
 
     let clone = lab.sandbox.output().join("clone");
     lab.ok(&clone, &["init"]);

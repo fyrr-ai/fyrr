@@ -82,14 +82,14 @@ pub struct Confirmed {
     pub started: i64,
     pub ended: Option<i64>,
     pub worktree: String,
-    /// What Git reported when the command started is known once it has ended.
     /// Full symbolic ref, or None for a detached HEAD.
     pub branch: Option<String>,
     pub revision: Option<String>,
-    /// Whether files differed from the commit, if Git could tell.
+    /// Whether files differed from the commit. None, as then are the branch and
+    /// the commit, unless Git reported the same before and after the command.
     pub dirty: Option<bool>,
     /// Whether Git reports the same commit and changes in the reading worktree.
-    /// None if they changed during the check or either side is unknown. Files
+    /// None if either side is unknown. Files
     /// can still differ where Git reports nothing, as in a sparse checkout.
     pub same_state: Option<bool>,
 }
@@ -165,7 +165,7 @@ pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
         .prepare(
             "SELECT name, command, argv, started, ended, code, signal, worktree, branch,
                     revision, dirty, state
-             FROM results LEFT JOIN approved USING (name) ORDER BY results.rowid DESC",
+             FROM results LEFT JOIN approved USING (name) ORDER BY started DESC, results.rowid DESC",
         )?
         .query_map([], |row| {
             let command: String = row.get("command")?;
@@ -187,7 +187,7 @@ pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
         })?
         .collect::<rusqlite::Result<Vec<(Confirmed, Option<String>)>>>()?;
     // Git may report something else after a wait for the store.
-    let current = look(project).unwrap_or_default().state;
+    let current = look(project).ok().map(|look| look.state);
     Ok(results
         .into_iter()
         .map(|(result, state)| Confirmed {
@@ -197,45 +197,53 @@ pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
         .collect())
 }
 
-/// What Git reports about a worktree at one moment.
-#[derive(Default)]
+/// What Git reports about a worktree.
+#[derive(PartialEq)]
 struct Look {
     branch: Option<String>,
     revision: Option<String>,
-    dirty: Option<bool>,
+    dirty: bool,
     /// A digest of the commit, the changes and the contents of changed files.
-    state: Option<String>,
+    state: String,
 }
 
+/// Fails if Git reports something else once the changed files are read.
 fn look(project: &Project) -> io::Result<Look> {
-    let status = git(
-        &env::home_dir().unwrap_or_default(),
-        &project.root,
-        &[
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--no-ahead-behind",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-            "--ignore-submodules=none",
-        ],
-    )?;
+    let report = || {
+        git(
+            &env::home_dir().unwrap_or_default(),
+            &project.root,
+            &[
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--no-ahead-behind",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+                "--ignore-submodules=none",
+            ],
+        )
+    };
+    let status = report()?;
     let entries = || status.split(|b| *b == 0).filter(|entry| !entry.is_empty());
     let header = |key: &str| {
         let value = entries().find_map(|entry| entry.strip_prefix(key.as_bytes()))?;
         String::from_utf8(value.to_vec()).ok()
     };
+    let state = state(project, entries())?;
+    if report()? != status {
+        return Err(ErrorKind::InvalidData.into());
+    }
     Ok(Look {
         branch: header("# branch.head ")
             .filter(|branch| branch != "(detached)")
             .map(|branch| format!("refs/heads/{branch}")),
         revision: header("# branch.oid ").filter(|id| id != "(initial)"),
-        dirty: Some(entries().any(|entry| entry[0] != b'#')),
-        state: state(project, entries()).ok(),
+        dirty: entries().any(|entry| entry[0] != b'#'),
+        state,
     })
 }
 
@@ -346,7 +354,8 @@ fn list(project: &Project) -> rusqlite::Result<ExitCode> {
             match result.same_state {
                 Some(true) => "Git reports the same commit and changes in this worktree.",
                 Some(false) => "Git reports another commit or other changes in this worktree.",
-                None => "The commit or files changed during the check or cannot be compared.",
+                None =>
+                    "The commit, branch or files changed during the check or cannot be compared.",
             },
         );
         if !result.approved {
@@ -437,7 +446,7 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
     drop(db);
     let argv: Vec<String> = serde_json::from_str(&argv).unwrap_or_default();
     // No wait may come between this look and the start.
-    let before = look(project).unwrap_or_default();
+    let before = look(project).ok();
     let started = now().timestamp();
     let status = match start(project, &argv).and_then(wait) {
         Ok(status) => status,
@@ -459,7 +468,8 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
     // A later interrupt only ends the wait for the store.
     let interrupted = INTERRUPTED.swap(false, Ordering::Relaxed);
     let code = status.code().filter(|_| !interrupted);
-    let after = look(project).unwrap_or_default().state;
+    // The commit and branch count only if nothing changed around the command.
+    let ran_on = before.filter(|before| look(project).is_ok_and(|after| after == *before));
     let saved = open(project).and_then(|db| {
         db.execute(
             "UPDATE results SET started = ?, ended = ?, code = ?, signal = ?,
@@ -469,10 +479,10 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
                 ended,
                 code,
                 status.signal(),
-                before.branch,
-                before.revision,
-                before.dirty,
-                before.state.filter(|state| after.as_ref() == Some(state)),
+                ran_on.as_ref().and_then(|look| look.branch.as_ref()),
+                ran_on.as_ref().and_then(|look| look.revision.as_ref()),
+                ran_on.as_ref().map(|look| look.dirty),
+                ran_on.as_ref().map(|look| &look.state),
                 id
             ],
         )
