@@ -37,6 +37,7 @@ import argparse
 import base64
 import collections
 import concurrent.futures
+import contextlib
 import datetime
 import fcntl
 import hashlib
@@ -44,6 +45,7 @@ import hmac
 import http.client
 import http.server
 import inspect
+import io
 import json
 import math
 import os
@@ -77,6 +79,14 @@ NESTED_WARNING = 60
 def die(message):
     print(f"diff-vs-main: {message}", file=sys.stderr)
     sys.exit(2)
+
+
+def saved_fields(owner):
+    """The `save` table of a step or request, checked before anything runs."""
+    saved = owner.get("save", {})
+    if not isinstance(saved, dict) or not all(isinstance(v, str) for v in saved.values()):
+        die("save must map variable names to JSON field paths")
+    return saved
 
 
 def log(message):
@@ -1341,6 +1351,9 @@ fixture = "{self.root / "input.json"}"
 
     def one_step(self, step, prefix):
         name = prefix + step.get("name", " ".join(step.get("run", ["storage"])))
+        if ("stdin" in step or "save" in step) and ("run" not in step or "background" in step):
+            die(f"{name}: stdin and save need a `run` step that ends")
+        saved = saved_fields(step)
         # A step's own `env`: for its process, and for `$VAR` in its requests.
         self.step_env = step.get("env", {})
         self.step_name = name
@@ -1349,8 +1362,6 @@ fixture = "{self.root / "input.json"}"
             self.act(change, None, None, name)
         for call in step.get("fake", []):
             self.fake.call(call["op"], call.get("args", {}))
-        if ("stdin" in step or "save" in step) and ("run" not in step or "background" in step):
-            die(f"{name}: stdin and save need a `run` step that ends")
         result = {"step": name}
         if step.get("embeddings") == "hold":
             self.embeddings.released.clear()
@@ -1429,7 +1440,7 @@ fixture = "{self.root / "input.json"}"
                 proxy.server_close()
             if "save" in step:
                 try:
-                    self.save(step["save"], json.loads(stdout))
+                    self.save(saved, json.loads(stdout))
                 except ValueError:
                     die("save needs one JSON document on stdout")
             result.update(
@@ -1628,9 +1639,7 @@ fixture = "{self.root / "input.json"}"
         `response_headers` (none: not recorded). `raw` sends those bytes, holds
         the connection for `hold` seconds and drops it unanswered."""
         timeout = request.get("timeout", 120)
-        saved = request.get("save", {})
-        if not isinstance(saved, dict) or not all(isinstance(v, str) for v in saved.values()):
-            die("save must map variable names to JSON field paths")
+        saved = saved_fields(request)
         if "raw" in request:
             if "save" in request:
                 die("save needs a JSON response")
@@ -2473,6 +2482,21 @@ def self_test():
         failures.append(f"`want` judged {probe.unexpected}")
     if "self.check_exit(step, result)" not in inspect.getsource(Run.run_step):
         failures.append("run_step does not judge `want`")
+    # A malformed `save` stops a CLI step and an HTTP request before they run.
+    for save in ({"URI": 42}, ["hits"], "hits", None):
+        for refused in (
+            lambda save=save: Run.one_step(probe, {"run": ["search"], "save": save}, ""),
+            lambda save=save: Run.send(probe, {"path": "/", "save": save}, 0),
+        ):
+            try:
+                with contextlib.redirect_stderr(io.StringIO()) as message:
+                    refused()
+            except SystemExit:
+                if "save must map" in message.getvalue():
+                    continue
+            except Exception:  # The runner went on with it.
+                pass
+            failures.append(f"`save = {save}` runs")
     # Status exposes the per-run S3 prefix. The copy and namespace must stay distinct.
     base = "s3://bucket/diff-20261219T142911-12-write-api-reads-base"
     head = "s3://bucket/diff-20261219T142924-34-write-api-reads-head"

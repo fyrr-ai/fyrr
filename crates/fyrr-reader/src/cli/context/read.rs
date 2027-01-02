@@ -35,7 +35,7 @@ pub(super) struct DefinitionInput {
 }
 
 /// This reply, or only its status if it is too long to print with a newline.
-pub fn bounded(reply: Value) -> Value {
+pub(super) fn bounded(reply: Value) -> Value {
     if json_len(&reply, Json::Compact) < MAX_REPLY {
         return reply;
     }

@@ -609,6 +609,26 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     assert_eq!(stored(), outdated);
     fs::write(&cursor, &confirmed).unwrap();
     assert!(!receipt.exists());
+    // A lookup never replaces a missing index or key, and trusts no link.
+    let (index, moved) = (state.join("index"), home.join("moved"));
+    let damaged = || read(command(&repo).args(plain), input.clone());
+    let intact = stored();
+    fs::rename(&index, &moved).unwrap();
+    assert_eq!(lookup(go, "Sip")["status"], "unavailable");
+    assert!(index.symlink_metadata().is_err());
+    for target in [&moved, &home.join("absent")] {
+        symlink(target, &index).unwrap();
+        assert_eq!(damaged().status.code(), Some(78));
+        fs::remove_file(&index).unwrap();
+    }
+    assert!(!home.join("absent").exists());
+    fs::rename(&moved, &index).unwrap();
+    fs::rename(state.join("key"), &moved).unwrap();
+    let output = damaged();
+    assert_eq!(output.status.code(), Some(78));
+    assert!(output.stdout.is_empty() && !state.join("key").exists());
+    fs::rename(&moved, state.join("key")).unwrap();
+    assert!(stored() == intact);
 
     for (term, hits) in [("orangenectarine", 1), ("orange", 0), ("nectarine", 0)] {
         let output = command(&repo)

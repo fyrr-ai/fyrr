@@ -82,8 +82,11 @@ pub fn run_with_definitions(args: &ContextArgs, definition: Definition) -> ExitC
     dispatch(args, Some(definition))
 }
 
+/// A local lookup's reply under the same limit as one from a reader.
 #[cfg(feature = "writer-support")]
-pub use read::bounded;
+pub fn bounded(reply: serde_json::Value) -> serde_json::Value {
+    read::bounded(reply)
+}
 
 #[cfg(feature = "writer-support")]
 impl ContextArgs {

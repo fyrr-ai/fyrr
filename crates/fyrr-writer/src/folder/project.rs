@@ -1,8 +1,8 @@
 //! Private state for a Git repository and each of its linked worktrees.
-use super::{Root, state_base};
+use super::{Root, directory, state_base};
 use fyrr_core::exit;
 use fyrr_core::limits::{Json, digest_json, mcp::MAX_SEARCH_LIMIT};
-use fyrr_storage::{is_private_directory, private_directory};
+use fyrr_storage::is_private_directory;
 use rustix::fs::{Access, access};
 use std::env;
 use std::ffi::OsStr;
@@ -282,16 +282,6 @@ fn check_base(base: &Path, worktrees: &[u8]) -> io::Result<()> {
         break;
     }
     Ok(())
-}
-
-fn directory(path: &Path, create: bool) -> io::Result<()> {
-    if create {
-        private_directory(path)
-    } else if is_private_directory(&path.symlink_metadata()?) {
-        Ok(())
-    } else {
-        Err(ErrorKind::InvalidInput.into())
-    }
 }
 
 fn slot(parent: &Path, path: &Path) -> PathBuf {
@@ -575,20 +565,14 @@ pub fn search(args: &fyrr_reader::cli::SearchArgs) -> ExitCode {
 
 /// Only the full binary's unconfigured `context read` reaches this path.
 /// None outside an initialized worktree, before reading stdin.
-#[allow(clippy::print_stdout)]
 pub fn definition() -> Option<ExitCode> {
-    let project = open().ok()?;
+    open().ok()?;
     // Do not hold the index lock on input.
     let input = fyrr_reader::cli::context::local_definition(crate::code::is_name);
-    Some(match input {
-        Err(code) => code,
-        // Opening an index would create a missing one.
-        Ok((_, name)) if !project.state.join("index").is_dir() => {
-            println!("{}", crate::code::lookup(None, "", &name));
-            ExitCode::SUCCESS
-        }
-        Ok((uri, name)) => run(Task::Definition(&uri, &name)),
-    })
+    Some(input.map_or_else(
+        |code| code,
+        |(uri, name)| run(Task::Definition(&uri, &name)),
+    ))
 }
 
 enum Task<'a> {
@@ -603,6 +587,7 @@ enum Task<'a> {
 
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 fn run(task: Task<'_>) -> ExitCode {
+    // A lookup also opens only an index that is already there.
     let json = matches!(task, Task::Definition(..));
     let fail = |code: u8, error: &str| {
         if json {
@@ -612,8 +597,12 @@ fn run(task: Task<'_>) -> ExitCode {
         }
         ExitCode::from(code)
     };
-    let index = match Index::open() {
+    let index = match Index::open(!json) {
         Ok(index) => index,
+        Err(crate::WriterError::PublicationUnavailable) if json => {
+            println!("{}", crate::code::lookup(None, "", ""));
+            return ExitCode::SUCCESS;
+        }
         Err(error) => return fail(exit::CONFIG, error.as_str()),
     };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
