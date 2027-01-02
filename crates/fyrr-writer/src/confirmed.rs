@@ -4,7 +4,7 @@ use crate::project::{Project, git};
 use fyrr_core::clock::now;
 use fyrr_core::exit;
 use fyrr_core::limits::digest;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
@@ -25,7 +25,7 @@ const STORE: &str = "checks.sqlite";
 /// Changed files beyond this are too slow to read twice around every check.
 const MAX_CHANGED_BYTES: u64 = 256 << 20;
 /// Paths and contents of the files of one failed attempt.
-const MAX_ATTEMPT_BYTES: usize = 1 << 20;
+const MAX_ATTEMPT_BYTES: u64 = 1 << 20;
 
 #[derive(Debug, clap::Args)]
 pub struct CheckArgs {
@@ -128,17 +128,18 @@ fn open(project: &Project) -> rusqlite::Result<Connection> {
         thread::sleep(Duration::from_millis(25));
         tries < 1200 && !INTERRUPTED.load(Ordering::Relaxed)
     }))?;
-    // Without this, deleted contents stay in free pages.
+    prepare(&db)?;
     db.execute_batch(
-        "PRAGMA secure_delete=ON;
-         CREATE TABLE IF NOT EXISTS repository (owner TEXT NOT NULL) STRICT;
+        "CREATE TABLE IF NOT EXISTS repository (owner TEXT NOT NULL) STRICT;
          CREATE TABLE IF NOT EXISTS approved (name TEXT PRIMARY KEY, argv TEXT NOT NULL) STRICT;
          CREATE TABLE IF NOT EXISTS results (
              id TEXT PRIMARY KEY, name TEXT NOT NULL, command TEXT NOT NULL,
              started INTEGER NOT NULL, ended INTEGER, code INTEGER, signal INTEGER,
              worktree TEXT NOT NULL, branch TEXT, revision TEXT, dirty INTEGER, state TEXT
          ) STRICT;
-         CREATE TABLE IF NOT EXISTS learning (enabled INTEGER NOT NULL) STRICT;
+         CREATE TABLE IF NOT EXISTS learning (
+             id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL, switches INTEGER NOT NULL
+         ) STRICT;
          CREATE TABLE IF NOT EXISTS attempts (
              result TEXT NOT NULL REFERENCES results ON DELETE CASCADE,
              path TEXT NOT NULL, content BLOB, PRIMARY KEY (result, path)
@@ -163,30 +164,56 @@ fn open(project: &Project) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-/// Deletes results after 24 hours, together with the files of a failed attempt.
-fn expire(db: &Connection) -> rusqlite::Result<()> {
-    let old = "FROM results WHERE coalesce(ended, started) <= ?";
-    let limit = [now().timestamp() - LIFETIME];
-    if db.query_row(&format!("SELECT EXISTS (SELECT 1 {old})"), limit, |row| {
-        row.get(0)
-    })? {
-        db.execute(&format!("DELETE {old}"), limit)?;
+/// Makes a deletion remove the contents from the file too. Otherwise they stay
+/// in free pages, or in the main file while a reader holds up the WAL.
+fn prepare(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch("PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON")?;
+    let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+    if mode != "delete" {
+        return Err(failed("another program uses it in WAL mode"));
     }
     Ok(())
 }
 
-/// Expires results with every command that opens the project, as nobody may
-/// run another check. It creates nothing and does not wait for the store.
-/// A failure must not stop the command, and the next one tries again.
-pub(crate) fn expire_unasked(project: &Project) -> rusqlite::Result<()> {
-    let path = project.shared.join("checks.sqlite");
+/// Deletes results after 24 hours, together with the files of a failed attempt.
+/// Also deletes what an interrupted `--learn off` left.
+fn expire(db: &Connection) -> rusqlite::Result<()> {
+    let limit = now().timestamp() - LIFETIME;
+    for old in [
+        &format!("results WHERE coalesce(ended, started) <= {limit}"),
+        "attempts WHERE NOT EXISTS (SELECT 1 FROM learning WHERE enabled)",
+    ] {
+        let found = format!("SELECT EXISTS (SELECT 1 FROM {old})");
+        if db.query_row(&found, [], |row| row.get(0))? {
+            db.execute(&format!("DELETE FROM {old}"), [])?;
+        }
+    }
+    Ok(())
+}
+
+/// Opens the store without creating it. Does not wait if another check uses it.
+fn existing(project: &Project) -> rusqlite::Result<Option<Connection>> {
+    let path = project.shared.join(STORE);
+    if !path.try_exists().map_err(failed)? {
+        return Ok(None);
+    }
     if !memory::is_private(&path) {
-        return Ok(());
+        return Err(rusqlite::Error::InvalidQuery);
     }
     let db = memory::connect(&path)?;
     db.busy_timeout(Duration::ZERO)?;
-    db.execute_batch("PRAGMA secure_delete=ON")?;
-    expire(&db)
+    prepare(&db)?;
+    Ok(Some(db))
+}
+
+/// Runs with every command that opens the project, as nobody may run another
+/// check. A failure must not stop the command, and the next one tries again.
+pub(crate) fn expire_unasked(project: &Project) -> rusqlite::Result<()> {
+    existing(project)?.map_or(Ok(()), |db| expire(&db))
+}
+
+pub(crate) fn is_learning(project: &Project) -> rusqlite::Result<bool> {
+    existing(project)?.map_or(Ok(false), |db| Ok(consent(&db)?.is_some()))
 }
 
 /// Also deletes failed attempts here with a file that Git no longer tracks or
@@ -209,29 +236,48 @@ fn prune(project: &Project, db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn learning(db: &Connection) -> rusqlite::Result<bool> {
-    let enabled = db.query_row("SELECT enabled FROM learning", [], |row| row.get(0));
-    Ok(enabled.optional()?.unwrap_or(false))
+/// The number of the switch that turned learning on, or None while it is off.
+fn consent(db: &Connection) -> rusqlite::Result<Option<i64>> {
+    db.query_row("SELECT switches FROM learning WHERE enabled", [], |row| {
+        row.get(0)
+    })
+    .optional()
 }
 
-/// Keeps what a failed check ran on. The commit has every other file.
+/// Keeps what a failed check ran on, if learning stayed on since it started.
+/// The commit has every other file.
 fn keep(
     project: &Project,
-    db: &Connection,
+    db: &mut Connection,
+    started_with: i64,
     result: &str,
-    changed: &[(String, Option<Vec<u8>>)],
+    changed: &Changed,
 ) -> rusqlite::Result<()> {
     let present = changed.iter().filter(|(_, content)| content.is_some());
     if !tracked(project, &present.map(|(path, _)| path).collect::<Vec<_>>()) {
         return Ok(());
     }
+    db.busy_timeout(Duration::from_secs(1))?;
+    let attempt = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if consent(&attempt)? != Some(started_with) {
+        return Ok(());
+    }
     for (path, content) in changed {
-        db.execute(
+        attempt.execute(
             "INSERT INTO attempts VALUES (?, ?, ?)",
             params![result, path, content],
         )?;
     }
-    Ok(())
+    attempt.commit()
+}
+
+/// Deletes the files of the last failed attempt of this check here.
+fn forget(project: &Project, db: &Connection, name: &str) -> rusqlite::Result<usize> {
+    db.execute(
+        "DELETE FROM attempts WHERE result IN
+             (SELECT id FROM results WHERE name = ? AND worktree = ?)",
+        params![name, project.root.to_str()],
+    )
 }
 
 /// Whether Git tracks all these files and ignores none of them.
@@ -293,7 +339,7 @@ pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
         })?
         .collect::<rusqlite::Result<Vec<(Confirmed, Option<String>)>>>()?;
     // Git may report something else after a wait for the store.
-    let current = look(project).ok().map(|look| look.state);
+    let current = look(project, false).ok().map(|look| look.state);
     Ok(results
         .into_iter()
         .map(|(result, state)| Confirmed {
@@ -304,8 +350,8 @@ pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
 }
 
 /// Each changed file that Git does not call untracked, with its contents unless
-/// it is gone. None if fyrr must not keep one of them.
-type Changed = Option<Vec<(String, Option<Vec<u8>>)>>;
+/// it is gone.
+type Changed = Vec<(String, Option<Vec<u8>>)>;
 
 /// What Git reports about a worktree.
 #[derive(PartialEq)]
@@ -315,11 +361,12 @@ struct Look {
     dirty: bool,
     /// A digest of the commit, the changes and the contents of changed files.
     state: String,
-    changed: Changed,
+    changed: Option<Changed>,
 }
 
-/// Fails if Git reports something else once the changed files are read.
-fn look(project: &Project) -> io::Result<Look> {
+/// Fails if Git reports something else once the changed files are read. Their
+/// contents are part of the result only with `learning`.
+fn look(project: &Project, learning: bool) -> io::Result<Look> {
     let report = || {
         git(
             &env::home_dir().unwrap_or_default(),
@@ -344,7 +391,8 @@ fn look(project: &Project) -> io::Result<Look> {
         let value = entries().find_map(|entry| entry.strip_prefix(key.as_bytes()))?;
         String::from_utf8(value.to_vec()).ok()
     };
-    let (state, changed) = state(project, entries())?;
+    let state = state(project, entries())?;
+    let changed = learning.then(|| changed(project, entries())).flatten();
     if report()? != status {
         return Err(ErrorKind::InvalidData.into());
     }
@@ -359,13 +407,9 @@ fn look(project: &Project) -> io::Result<Look> {
     })
 }
 
-fn state<'a>(
-    project: &Project,
-    entries: impl Iterator<Item = &'a [u8]>,
-) -> io::Result<(String, Changed)> {
+fn state<'a>(project: &Project, entries: impl Iterator<Item = &'a [u8]>) -> io::Result<String> {
     let bad = ErrorKind::InvalidData;
     let (mut state, mut left) = (Vec::new(), MAX_CHANGED_BYTES);
-    let (mut changed, mut room, mut keep) = (Vec::new(), MAX_ATTEMPT_BYTES, true);
     for entry in entries {
         // The path is the last field and can contain spaces.
         let fields = match entry[0] {
@@ -384,15 +428,8 @@ fn state<'a>(
         let path = entry.splitn(fields, |b| *b == b' ').last().ok_or(bad)?;
         let file = project.root.join(OsStr::from_bytes(path));
         // Git reports a deleted file, a submodule or a nested repository without contents.
-        let meta = file.symlink_metadata();
-        let gone = meta
-            .as_ref()
-            .is_err_and(|e| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory));
-        let regular = meta.as_ref().is_ok_and(fs::Metadata::is_file);
-        let data = match meta {
-            Ok(meta) if meta.is_symlink() => {
-                Some(fs::read_link(&file)?.into_os_string().into_vec())
-            }
+        let data = match file.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => fs::read_link(&file)?.into_os_string().into_vec(),
             Ok(meta) if meta.is_file() => {
                 // It may be a link or a pipe by now.
                 let file = File::options()
@@ -406,28 +443,49 @@ fn state<'a>(
                 left = left.checked_sub(meta.len()).ok_or(bad)?;
                 let mut data = Vec::new();
                 file.take(meta.len()).read_to_end(&mut data)?;
-                Some(data)
+                data
             }
-            _ => None,
+            _ => continue,
         };
-        if let Some(data) = &data {
-            state.extend_from_slice(digest(data).as_bytes());
-        }
-        if entry[0] != b'?' {
-            let path = str::from_utf8(path)
-                .ok()
-                .filter(|path| (gone || regular) && !path.split('/').any(memory::excluded));
-            let size = path.map_or(0, str::len) + data.as_ref().map_or(0, Vec::len);
-            match (path, room.checked_sub(size)) {
-                (Some(path), Some(left)) => {
-                    room = left;
-                    changed.push((path.to_owned(), data));
-                }
-                _ => keep = false,
-            }
-        }
+        state.extend_from_slice(digest(&data).as_bytes());
     }
-    Ok((digest(&state), keep.then_some(changed)))
+    Ok(digest(&state))
+}
+
+/// The changed files as a failed check needs them. None if fyrr must not keep
+/// one of them. Git decides what a file is, and no link is followed.
+fn changed<'a>(project: &Project, entries: impl Iterator<Item = &'a [u8]>) -> Option<Changed> {
+    let root = memory::directory(&project.root)?;
+    let (mut changed, mut room) = (Vec::new(), MAX_ATTEMPT_BYTES);
+    for entry in entries {
+        // The modes in the commit, in the index and last in the worktree.
+        let (fields, modes) = match entry[0] {
+            b'1' => (9, 3..6),
+            b'u' => (11, 3..7),
+            _ => continue,
+        };
+        let entry = str::from_utf8(entry).ok()?;
+        let fields: Vec<&str> = entry.splitn(fields, ' ').collect();
+        let (path, modes) = (*fields.last()?, fields.get(modes)?);
+        if !modes
+            .iter()
+            .all(|mode| ["000000", "100644", "100755"].contains(mode))
+        {
+            return None;
+        }
+        room = room.checked_sub(path.len() as u64)?;
+        let content = if *modes.last()? == "000000" {
+            // Something is there after all, perhaps behind a link.
+            if project.root.join(path).symlink_metadata().is_ok() {
+                return None;
+            }
+            None
+        } else {
+            Some(memory::read(&root, path, &mut room)?)
+        };
+        changed.push((path.to_owned(), content));
+    }
+    Some(changed)
 }
 
 #[allow(clippy::print_stderr)]
@@ -576,24 +634,34 @@ fn learn(project: &Project, on: bool) -> rusqlite::Result<ExitCode> {
              which Ubuntu 24.04 does not have",
         ));
     }
-    let mut db = open(project)?;
-    let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    change.execute("REPLACE INTO learning (rowid, enabled) VALUES (1, ?)", [on])?;
-    if !on {
-        change.execute("DELETE FROM attempts", [])?;
+    let db = open(project)?;
+    let vacuum: i64 = db.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+    if on && vacuum == 0 {
+        // SQLite does not journal a free page it writes to, so storing that fails or is
+        // interrupted would leave contents there. This way there are no free pages.
+        db.execute_batch("PRAGMA auto_vacuum=FULL; VACUUM")?;
     }
-    change.commit()?;
+    db.execute(
+        "INSERT INTO learning VALUES (1, ?, 1)
+         ON CONFLICT DO UPDATE SET enabled = excluded.enabled, switches = switches + 1",
+        [on],
+    )?;
+    if !on {
+        // On its own, so that learning is off even if this is interrupted.
+        db.execute("DELETE FROM attempts", [])?;
+    }
     eprintln!(
         "{}",
         if on {
             "Learning is on in every worktree of this repository.\n\
              When an approved check fails, fyrr now keeps the full contents of your changed files\n\
-             that Git tracks, up to 1 MiB, in its private state on this computer. The next result\n\
-             of that check deletes them, and so does `fyrr check --learn off`. After 24 hours the\n\
-             next `fyrr init`, `check`, `mcp`, `remember` or `recall` in this repository does.\n\
-             Until somebody runs one of these, the contents stay on the disk. Deleting overwrites\n\
-             them in the database, but not in its short-lived journal file, nor in snapshots or\n\
-             backups of the disk. fyrr does not create lessons from them yet."
+             that Git tracks, up to 1 MiB, in its private state on this computer. That includes a\n\
+             password or key inside them. The next result of that check deletes the contents, and\n\
+             so does `fyrr check --learn off`. After 24 hours the next `fyrr init`, `check`, `mcp`,\n\
+             `remember` or `recall` in this repository does. Until somebody runs one of these, they\n\
+             stay on the disk. Deleting overwrites them in the database, but not in its short-lived\n\
+             journal file, nor in snapshots or backups of the disk. fyrr does not create lessons\n\
+             from them yet."
         } else {
             "Learning is off. Everything it kept is deleted."
         }
@@ -622,6 +690,7 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
     };
     let id = crate::random_hex_16().map_err(failed)?;
     prune(project, &db)?;
+    let consent = consent(&db)?;
     // Nobody may be left to report a kill. Only a later end makes this a result.
     db.execute(
         "INSERT INTO results (id, name, command, started, worktree) VALUES (?, ?, ?, ?, ?)",
@@ -636,7 +705,7 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
     drop(db);
     let argv: Vec<String> = serde_json::from_str(&argv).unwrap_or_default();
     // No wait may come between this look and the start.
-    let before = look(project).ok();
+    let before = look(project, consent.is_some()).ok();
     let started = now().timestamp();
     let status = match start(project, &argv).and_then(wait) {
         Ok(status) => status,
@@ -659,10 +728,23 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
     let interrupted = INTERRUPTED.swap(false, Ordering::Relaxed);
     let code = status.code().filter(|_| !interrupted);
     // The commit and branch count only if nothing changed around the command.
-    let ran_on = before.filter(|before| look(project).is_ok_and(|after| after == *before));
+    let ran_on = before
+        .filter(|before| look(project, consent.is_some()).is_ok_and(|after| after == *before));
+    let outcome = outcome(Some(ended), code, status.signal());
     let saved = open(project).and_then(|mut db| {
-        let result = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let saved = result.execute(
+        // No trouble with the files of an attempt may cost the result.
+        if outcome != Outcome::NoResult
+            && let Err(e) = forget(project, &db, name)
+        {
+            if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) {
+                return Err(e);
+            }
+            let _ = fail(
+                exit::FAILURE,
+                format_args!("the files kept from the last failure were not deleted: {e}"),
+            );
+        }
+        let saved = db.execute(
             "UPDATE results SET started = ?, ended = ?, code = ?, signal = ?,
                  branch = ?, revision = ?, dirty = ?, state = ? WHERE id = ?",
             params![
@@ -677,21 +759,12 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
                 id
             ],
         )?;
-        let outcome = outcome(Some(ended), code, status.signal());
-        if outcome != Outcome::NoResult {
-            result.execute(
-                "DELETE FROM attempts WHERE result IN
-                     (SELECT id FROM results WHERE name = ? AND worktree = ?)",
-                params![name, project.root.to_str()],
-            )?;
-        }
         if matches!(outcome, Outcome::Failed(_))
             && let Some(changed) = ran_on.and_then(|look| look.changed)
-            && learning(&result)?
+            && let Some(consent) = consent
         {
-            keep(project, &result, &id, &changed)?;
+            let _ = keep(project, &mut db, consent, &id, &changed);
         }
-        result.commit()?;
         Ok(saved)
     });
     if saved != Ok(1) {

@@ -501,10 +501,17 @@ pub fn open() -> io::Result<Project> {
 pub fn init(yes: bool) -> ExitCode {
     match resolve(true) {
         Ok(project) => {
+            let learning = match crate::confirmed::is_learning(&project) {
+                Ok(true) => "Learning is on. `fyrr check --learn off` turns it off.",
+                Ok(false) => "Learning is off.",
+                Err(_) => {
+                    "fyrr cannot tell whether learning is on, as its check store is in use or damaged."
+                }
+            };
             println!(
                 "Private state is ready. Use `fyrr remember` and `fyrr recall` to share findings\n\
                  between the worktrees of this repository. Each finding lasts 24 hours.\n\
-                 Learning is off. Setup does not index files."
+                 {learning} Setup does not index files."
             );
             clients::connect(yes, &project.root);
             ExitCode::SUCCESS
