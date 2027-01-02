@@ -78,6 +78,7 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         let (stdout, stderr) = common::text(&output);
         assert!(output.status.success(), "{stdout}{stderr}");
         assert!(stdout.contains("Learning is off"));
+        assert!(stdout.contains("Codex: not found on PATH"));
     }
     let only_child = |path: &Path| {
         let mut entries = fs::read_dir(path).unwrap();
@@ -261,6 +262,229 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     run_git(&home, &["init", "-q"]);
     refused(&mut init(&home));
     refused(&mut init(&home.join(".git")));
+}
+
+/// The clients are scripts that log each call and write the settings of the real ones.
+#[cfg(feature = "writer")]
+#[test]
+fn init_connects_clients_with_their_own_commands() {
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    const CODEX: &str = "[mcp_servers.fyrr]\ncommand = \"fyrr\"\nargs = [\"mcp\"]\n";
+    const ADD: [&str; 2] = [
+        "claude mcp add --scope local fyrr -- fyrr mcp",
+        "codex mcp add fyrr -- fyrr mcp",
+    ];
+    let sandbox = Sandbox::new("init-clients");
+    let mut sentinels = Sentinels::new();
+    let secret = sentinels.mark("client-setting");
+    let home = sandbox.output().join("home");
+    let (bin, repo, linked) = (home.join("bin"), home.join("repo"), home.join("linked"));
+    fs::create_dir_all(repo.join("bin")).unwrap();
+    fs::create_dir(&bin).unwrap();
+    for dir in [".claude", ".codex", "repo/sub/leaf"] {
+        fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|path| path.is_file())
+        .unwrap();
+    symlink(git, bin.join("git")).unwrap();
+    let fyrr = fs::canonicalize(common::binary()).unwrap();
+    symlink(&fyrr, bin.join("fyrr")).unwrap();
+    let script = |path: &Path, text: &str| {
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let entry = r#"{"mcpServers": {"fyrr": {"command": "fyrr", "args": ["mcp"]}}}"#;
+    let project = |text: &str| format!(r#"{{"projects": {{"{}": {text}}}}}"#, repo.display());
+    for (name, file, good) in [
+        ("claude", ".claude.json", project(entry)),
+        ("codex", ".codex/config.toml", CODEX.into()),
+    ] {
+        fs::write(home.join(name).with_extension("good"), good).unwrap();
+        // It fails after it wrote the entry, and its message quotes a setting.
+        let text = format!(
+            "#!/bin/sh\necho \"{name} $*\" >> \"$HOME/calls\"; echo {secret} | /usr/bin/tee /dev/stderr\n\
+             [ -e \"$HOME/{name}.none\" ] || /bin/cp \"$HOME/{name}.good\" \"$HOME/{file}\"; exit 1\n"
+        );
+        script(&bin.join(name), &text);
+    }
+    let command = |program: &Path, cwd: &Path, path: &str| {
+        let mut command = Command::new(program);
+        command.env_clear().env("HOME", &home).env("PATH", path);
+        command.current_dir(cwd).stdin(Stdio::null());
+        command
+    };
+    let path = bin.to_str().unwrap();
+    let run_git = |args: &[&str]| {
+        let identity = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+        let output = command(&bin.join("git"), &repo, path)
+            .args(identity)
+            .args(args)
+            .output();
+        assert!(output.unwrap().status.success());
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["commit", "-q", "--allow-empty", "-m", "1"]);
+    run_git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+    // The output and every call of a client.
+    let init = |path: &str, args: &[&str]| {
+        let _ = fs::remove_file(home.join("calls"));
+        let output = command(&fyrr, &repo.join("sub/leaf"), path)
+            .arg("init")
+            .args(args)
+            .output();
+        let output = output.unwrap();
+        let (stdout, stderr) = common::text(&output);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        assert!(sentinels.found_in(&(stdout.clone() + &stderr)).is_empty());
+        let calls = fs::read_to_string(home.join("calls")).unwrap_or_default();
+        (stdout, calls.lines().map(str::to_owned).collect::<Vec<_>>())
+    };
+    let reset = || {
+        for file in [
+            ".claude.json",
+            ".codex/config.toml",
+            "claude.none",
+            "linked/.mcp.json",
+            "repo/sub/.mcp.json",
+        ] {
+            let _ = fs::remove_file(home.join(file));
+        }
+    };
+
+    let (shown, calls) = init(path, &[]);
+    assert!(calls.is_empty());
+    for text in [
+        ADD[0],
+        ADD[1],
+        ".claude.json",
+        ".codex/config.toml",
+        "ALL repo",
+        "--yes",
+    ] {
+        assert!(shown.contains(text), "{text}: {shown}");
+    }
+    let (shown, calls) = init(path, &["--yes"]);
+    assert_eq!(calls, ADD);
+    assert_eq!(shown.matches(": connected\n").count(), 2, "{shown}");
+    assert!(shown.contains("Restart open sessions"));
+    let (shown, calls) = init(path, &["--yes"]);
+    assert!(
+        calls.is_empty() && shown.matches(": connected\n").count() == 2,
+        "{shown}"
+    );
+    assert!(!shown.contains("Restart open sessions"));
+
+    // One client cannot be connected. Its entry and settings stay, the other one connects.
+    let [other, codex_other] = [entry, CODEX].map(|text| text.replace("mcp\"]", "other\"]"));
+    let broken = format!("token = {secret}");
+    for (file, text, why) in [
+        (".claude.json", project(&other), "another entry"),
+        (".claude.json", other.clone(), "another entry"),
+        (
+            ".claude.json",
+            project(r#"{"disabledMcpServers": ["fyrr"]}"#),
+            "disabled",
+        ),
+        (".claude.json", broken.clone(), "cannot tell"),
+        (".claude.json", r#"{"projects": []}"#.into(), "cannot tell"),
+        ("claude.none", String::new(), "added no entry"),
+        ("linked/.mcp.json", entry.into(), "linked/.mcp.json"),
+        ("linked/.mcp.json", broken.clone(), "cannot tell"),
+        ("repo/sub/.mcp.json", entry.into(), "sub/.mcp.json"),
+        (".codex/config.toml", codex_other.clone(), "another entry"),
+        (
+            ".codex/config.toml",
+            format!("{CODEX}enabled = false"),
+            "disabled",
+        ),
+        (".codex/config.toml", broken.clone(), "cannot tell"),
+        (
+            ".codex/config.toml",
+            "mcp_servers = 12".into(),
+            "cannot tell",
+        ),
+    ] {
+        reset();
+        fs::write(home.join(file), &text).unwrap();
+        let (shown, _) = init(path, &["--yes"]);
+        assert!(shown.contains(why), "{why}: {shown}");
+        assert_eq!(shown.matches(": connected\n").count(), 1, "{shown}");
+        assert_eq!(fs::read_to_string(home.join(file)).unwrap(), text);
+    }
+
+    // The entry holds the bare name, so it must keep meaning this program.
+    let [environment, tool, other] =
+        ["environment", "tool", "other"].map(|name| home.join(name).join("bin"));
+    for dir in [&environment, &tool, &other] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(environment.with_file_name("pyvenv.cfg"), "").unwrap();
+    for dir in [&environment, &repo.join("bin")] {
+        symlink(&fyrr, dir.join("fyrr")).unwrap();
+    }
+    for dir in [&tool, &other] {
+        script(&dir.join("fyrr"), "the script of the wheel");
+    }
+    symlink(fyrr.parent().unwrap(), tool.with_file_name("lib")).unwrap();
+    for (first, connects) in [
+        (repo.join("bin"), false),
+        (environment, false),
+        (other, false),
+        (tool, true),
+    ] {
+        reset();
+        let path = format!("{}:{path}", first.display());
+        let (shown, calls) = init(&path, &["--yes"]);
+        assert_eq!(calls.len(), if connects { 2 } else { 0 }, "{path}: {shown}");
+        assert_eq!(shown.contains("uv tool install fyrr"), !connects, "{shown}");
+    }
+    // A client from the repository or behind a relative folder never runs.
+    symlink(bin.join("claude"), repo.join("bin/claude")).unwrap();
+    for first in [repo.join("bin").to_str().unwrap(), "."] {
+        let (shown, calls) = init(&format!("{first}:{path}"), &["--yes"]);
+        assert!(shown.contains("Claude Code: not found on PATH"), "{shown}");
+        assert!(!calls.concat().contains("claude"));
+    }
+
+    // On a terminal one answer decides. An entry or another file can appear while it waits.
+    for (reply, appears, expected) in [
+        ("\x04", ".claude/other", &ADD[..0]),
+        ("y\n", ".claude/other", &ADD[..1]),
+        ("y\n", ".claude/.config.json", &ADD[..0]),
+    ] {
+        reset();
+        let _ = fs::remove_file(home.join("calls"));
+        let (mut master, slave) = crate::cli::check::pty();
+        let mut child = command(&fyrr, &repo, path)
+            .arg("init")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave)
+            .spawn()
+            .unwrap();
+        let (mut seen, mut byte) = (Vec::new(), [0]);
+        while !seen.ends_with(b"[y/N] ") {
+            master.read_exact(&mut byte).unwrap();
+            seen.push(byte[0]);
+        }
+        assert!(!home.join("calls").exists());
+        fs::write(home.join(".codex/config.toml"), &codex_other).unwrap();
+        fs::write(home.join(appears), "{}").unwrap();
+        master.write_all(reply.as_bytes()).unwrap();
+        // Linux reports EIO once the other side is closed.
+        let _ = master.read_to_end(&mut seen);
+        let declined = String::from_utf8_lossy(&seen).contains("\nNothing was connected.");
+        assert_eq!(declined, reply != "y\n");
+        assert!(child.wait().unwrap().success());
+        let calls = fs::read_to_string(home.join("calls")).unwrap_or_default();
+        assert_eq!(calls.lines().collect::<Vec<_>>(), expected);
+    }
 }
 
 #[test]

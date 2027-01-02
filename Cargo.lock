@@ -2701,6 +2701,7 @@ dependencies = [
  "syn 3.0.10",
  "tokio",
  "tokio-util",
+ "toml",
  "tree-sitter",
  "tree-sitter-go",
  "tree-sitter-javascript",

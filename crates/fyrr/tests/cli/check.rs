@@ -521,7 +521,7 @@ fn an_interrupted_check_has_no_result() {
 }
 
 #[allow(unsafe_code)]
-fn pty() -> (fs::File, OwnedFd) {
+pub(crate) fn pty() -> (fs::File, OwnedFd) {
     let (mut master, mut side) = (-1, -1);
     let null = std::ptr::null_mut();
     // SAFETY: both descriptors are valid for writes, and the other arguments may be null.
