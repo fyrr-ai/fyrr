@@ -21,10 +21,13 @@ pub(super) fn run(path: &Path, explain: bool, issues: fn(&LoadedConfig) -> Vec<I
         return ExitCode::FAILURE;
     };
     let path = path.to_owned();
-    let service =
-        fyrr_reader::serve_diagnostics(fyrr_core::mcp::writer_tools(explain), move |name, args| {
-            call(&path, explain, issues, &name, &args)
-        });
+    let service = fyrr_reader::serve_tools(
+        "fyrr-writer",
+        None,
+        false,
+        fyrr_core::mcp::writer_tools(explain),
+        move |name, args| call(&path, explain, issues, &name, &args),
+    );
     if runtime.block_on(service).is_ok() {
         ExitCode::SUCCESS
     } else {

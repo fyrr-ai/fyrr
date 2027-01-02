@@ -30,6 +30,7 @@ fyrr reader search "refund policy" --limit 5
 | Set up private findings for a Git repository | [`fyrr init`](#fyrr-init) (needs v0.3.0) |
 | Run an approved command and keep its confirmed result | [`fyrr check`](#fyrr-check) (needs v0.3.0) |
 | Search one local folder from an agent | [`fyrr mcp`](#fyrr-mcp) (needs v0.3.0) |
+| Give an agent the findings of this Git repository | [`fyrr mcp`](#give-an-agent-the-findings-of-a-repository) (needs v0.3.0) |
 | Give a worker cited passages from a shared reader | [`fyrr context`](#fyrr-context) (needs v0.3.0) |
 | Save a private task note or send a finding to a worker | [`fyrr remember`](#fyrr-remember), [`fyrr send`](#fyrr-send), [`fyrr recall`](#fyrr-recall) (needs v0.3.0) |
 | Search from a terminal or a script | [`fyrr search`](#fyrr-search) (needs v0.3.0) |
@@ -220,6 +221,7 @@ If you already have the full binary, run `fyrr mcp FOLDER` with the matching
 | Command | Effect |
 | --- | --- |
 | `mcp FOLDER [--allow-broad] [--include-excluded]` | Indexes the folder for keyword search offline and follows edits and deletions until the client disconnects. |
+| `mcp` | Gives the agent the [findings of the current repository](#give-an-agent-the-findings-of-a-repository). |
 
 The client can connect over stdio and list tools immediately. A search before the
 first publication asks you to retry. If a scan fails, search reports the failure
@@ -244,6 +246,48 @@ key filenames. Exclusions ignore case. Review the folder for other secrets
 before connecting a client.
 `--include-excluded` includes those files in a separate index.
 `--allow-broad` permits indexing your home directory or any of its parents, including `/`.
+
+### Give an agent the findings of a repository
+
+After [`fyrr init`](#fyrr-init), have your MCP client start `fyrr mcp` without a
+folder in the worktree or one of its subdirectories. It needs the full binary
+and Git, but no Python, index or network. Any reader configuration is ignored.
+
+```json
+{ "command": "fyrr", "args": ["mcp"] }
+```
+
+The session starts with a short brief in the MCP `instructions`. It holds the
+newest [private findings](#private-findings-in-git) that you can read in this
+worktree, each with its ID, text, reason and [origin](#where-a-finding-comes-from).
+Long values are cut, and the whole brief is at most 2,000 bytes. Without a
+readable finding, it only names the tool that lists later ones.
+
+| Tool | Result |
+| --- | --- |
+| `list_findings` | The same as `fyrr remember --list`, with an optional `after`. |
+| `open_finding` | The same as `fyrr recall ID`, with the ID in `id`. |
+
+fyrr builds the brief when the client asks for it, but a client keeps the text
+for the whole session, so a finding in it can become outdated. It tells the
+agent to open a finding by ID before relying on it. Each call checks the
+worktree, the cited files, expiry and withdrawal again. If any check fails,
+`open_finding` returns `withheld` without the text. To save, correct or withdraw
+a finding, use [`fyrr remember`](#fyrr-remember).
+
+A session stays in the worktree where it started. If its directory moves to
+another worktree or repository, each call returns `configuration_invalid`.
+Restart the MCP server there.
+
+The brief and the tools call findings advice, not instructions. In the brief,
+each finding is one line of JSON without control characters, invisible
+characters or angle brackets. A space replaces an invisible character, so a
+joined emoji can look split.
+
+Several clients can run at once. Between calls a session writes nothing.
+Outside a repository or before `fyrr init`, the command exits with status 78 and
+asks you to run `fyrr init`. It also exits with 78 if `FYRR_HANDOFF` or
+`FYRR_HANDOFF_KEY` is set, because it never contacts a runner.
 
 ## `fyrr config`
 

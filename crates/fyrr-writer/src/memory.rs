@@ -1,5 +1,7 @@
 //! Private findings shared across the user's initialized worktrees of one repository.
 mod evidence;
+mod mcp;
+pub use mcp::serve;
 
 use crate::project::Project;
 use fyrr_core::clock::now;
@@ -71,7 +73,11 @@ struct Request {
 
 enum Action {
     Remember(Finding),
-    List,
+    /// One page in ID order without text, or the findings saved last with their
+    /// text. Only [`serve`] asks for the newest.
+    List {
+        newest: bool,
+    },
     Recall,
     SameEvidence,
     Inspect,
@@ -105,7 +111,8 @@ fn parse(request: Value) -> Option<(Option<String>, Action)> {
             }
             Action::Remember(note)
         }
-        ["list"] if body.is_null() => Action::List,
+        ["list"] if body.is_null() => Action::List { newest: false },
+        ["newest"] if body.is_null() && id.is_none() => Action::List { newest: true },
         _ if id.is_none() => return None,
         ["inspect"] if body.is_null() => Action::Inspect,
         ["recall"] if body.is_null() => Action::Recall,
@@ -139,7 +146,7 @@ pub fn handle(project: &Project, actor: &str, request: Value) -> Value {
         return withheld();
     }
     let id = match action {
-        Action::List => Some(id.unwrap_or_default()),
+        Action::List { .. } => Some(id.unwrap_or_default()),
         Action::Remember(_) if id.is_none() => crate::random_hex_16().ok(),
         _ => id,
     };
@@ -148,7 +155,7 @@ pub fn handle(project: &Project, actor: &str, request: Value) -> Value {
     };
     let path = project.shared.join("memory.sqlite");
     let guard = project.shared.join("memory.guard");
-    if matches!(action, Action::List)
+    if matches!(action, Action::List { .. })
         && [&path, &guard].iter().all(|p| {
             p.symlink_metadata()
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -232,11 +239,16 @@ fn open(path: &Path, guard: &Path) -> rusqlite::Result<Connection> {
 }
 
 fn current_project(project: &Project) -> Option<Project> {
+    let same = |current: &Project| {
+        current.branch == project.branch && current.revision == project.revision
+    };
+    current_worktree(project).filter(same)
+}
+
+/// The project here now, if it is still the same worktree of the same repository.
+fn current_worktree(project: &Project) -> Option<Project> {
     let current = crate::project::open().ok()?;
-    (current.worktree_id == project.worktree_id
-        && current.shared == project.shared
-        && current.branch == project.branch
-        && current.revision == project.revision)
+    (current.worktree_id == project.worktree_id && current.shared == project.shared)
         .then_some(current)
 }
 
@@ -302,7 +314,8 @@ fn answer(
         let reply = match retire(db, &expired) {
             Err(e) => Err(Stop::Db(e)),
             Ok(())
-                if expired.is_empty() || matches!(action, Action::List | Action::SameEvidence) =>
+                if expired.is_empty()
+                    || matches!(action, Action::List { .. } | Action::SameEvidence) =>
             {
                 expired.clear();
                 attempt(db)
@@ -380,8 +393,8 @@ fn decide(
     id: &str,
     action: &Action,
 ) -> Result<Value, Stop> {
-    if matches!(action, Action::List) {
-        return list(db, project, actor, id);
+    if let Action::List { newest } = action {
+        return list(db, project, actor, id, *newest);
     }
     if matches!(action, Action::SameEvidence) {
         return same_evidence(db, project, actor, id);
@@ -554,12 +567,18 @@ fn candidates(
     actor: &str,
     after: &str,
     upper: &(String, i64),
+    newest: bool,
 ) -> rusqlite::Result<Vec<(String, i64)>> {
-    db.prepare(
+    db.prepare(if newest {
+        "SELECT id, expires FROM guard.heads
+                WHERE (?1='' OR rowid<(SELECT rowid FROM guard.heads WHERE id=?1))
+                AND id<=?2 AND rowid<=?3 AND actor=?4 AND checksum IS NOT NULL
+                ORDER BY rowid DESC LIMIT 32"
+    } else {
         "SELECT id, expires FROM guard.heads
                 WHERE id>? AND id<=? AND rowid<=? AND actor=? AND checksum IS NOT NULL
-                ORDER BY id LIMIT 32",
-    )?
+                ORDER BY id LIMIT 32"
+    })?
     .query_map(params![after, upper.0, upper.1, actor], |row| {
         Ok((row.get(0)?, row.get(1)?))
     })?
@@ -572,8 +591,9 @@ fn scan(
     actor: &str,
     after: &str,
     upper: &(String, i64),
+    newest: bool,
 ) -> Result<Vec<String>, Stop> {
-    let batch = candidates(db, actor, after, upper)?;
+    let batch = candidates(db, actor, after, upper, newest)?;
     let start = now().timestamp();
     let expired = batch.iter().filter(|(_, expires)| *expires <= start);
     let expired: Vec<_> = expired.cloned().collect();
@@ -581,7 +601,13 @@ fn scan(
     Ok(batch.into_iter().map(|(id, _)| id).collect())
 }
 
-fn list(db: &Connection, project: &Project, actor: &str, after: &str) -> Result<Value, Stop> {
+fn list(
+    db: &Connection,
+    project: &Project,
+    actor: &str,
+    after: &str,
+    newest: bool,
+) -> Result<Value, Stop> {
     match (
         db.table_exists(Some("guard"), "heads")?,
         db.table_exists(Some("main"), "findings")?,
@@ -596,7 +622,7 @@ fn list(db: &Connection, project: &Project, actor: &str, after: &str) -> Result<
     loop {
         // Drop the SQLite read before touching any file. Only a live receipt
         // can consume a page slot or supply the caller's next cursor.
-        let batch = scan(db, actor, &cursor, &upper)?;
+        let batch = scan(db, actor, &cursor, &upper, newest)?;
         let exhausted = batch.is_empty();
         for id in batch {
             cursor = id;
@@ -621,7 +647,7 @@ fn list(db: &Connection, project: &Project, actor: &str, after: &str) -> Result<
                 rows.push((id, proof));
             }
         }
-        let findings = finish_page(db, &current, actor, rows)?;
+        let findings = finish_page(db, &current, actor, rows, newest)?;
         if exhausted || !findings.is_empty() {
             return Ok(json!({"findings":findings}));
         }
@@ -675,7 +701,7 @@ fn group(db: &Connection, actor: &str, id: &str) -> Result<Option<Group>, Stop> 
     };
     let mut cursor = String::new();
     loop {
-        let batch = scan(db, actor, &cursor, &upper)?;
+        let batch = scan(db, actor, &cursor, &upper, false)?;
         if batch.is_empty() {
             // Nothing else is left out, so the last row must also fit with
             // `false`, which is one byte longer than `true`.
@@ -786,9 +812,14 @@ fn finish_page(
     project: &Project,
     actor: &str,
     rows: Vec<(String, Head)>,
+    text: bool,
 ) -> Result<Vec<Value>, Stop> {
     let receipt = |(id, head, record): &(String, Head, Record)| {
-        let mut receipt = saved(id, head.1);
+        let mut receipt = if text {
+            finding(id, head.1, &record.note)
+        } else {
+            saved(id, head.1)
+        };
         receipt["origin"] = record.origin(project);
         receipt
     };
@@ -955,7 +986,7 @@ fn private_scope_and_expiry_survive_reopening() {
         .unwrap();
         let expires = row.2;
         assert_eq!(
-            finish_page(&db, &project, &owner, vec![(id.clone(), row)]).unwrap(),
+            finish_page(&db, &project, &owner, vec![(id.clone(), row)], false).unwrap(),
             empty
         );
         // An edit keeps the deadline. A withdrawal is already final.
@@ -976,7 +1007,7 @@ fn private_scope_and_expiry_survive_reopening() {
     let mut receipt = saved(&newer, 1);
     receipt["origin"] = json!({"this_worktree":true,"branch":null,"commit":project.revision});
     assert_eq!(
-        finish_page(&db, &project, &owner, rows.into()).unwrap(),
+        finish_page(&db, &project, &owner, rows.into(), false).unwrap(),
         [receipt]
     );
     clock.advance(chrono::Duration::seconds(-10));
@@ -990,7 +1021,7 @@ fn private_scope_and_expiry_survive_reopening() {
         saved(&late, 1)
     );
     for (upper, found) in [(upper, false), (bounds(&db).unwrap(), true)] {
-        let batch = candidates(&db, &owner, "", &upper).unwrap();
+        let batch = candidates(&db, &owner, "", &upper, false).unwrap();
         assert_eq!(batch.iter().any(|(id, _)| *id == late), found);
     }
 
@@ -1122,7 +1153,7 @@ fn private_scope_and_expiry_survive_reopening() {
         }
         let observed = |db: &Connection, id: &String| head(db, id).unwrap().unwrap();
         let mut attempts = 0;
-        answer(&mut db, &Action::List, |db| {
+        answer(&mut db, &Action::List { newest: false }, |db| {
             attempts += 1;
             if attempts > 1 {
                 return Ok(Value::Null);
@@ -1134,8 +1165,8 @@ fn private_scope_and_expiry_survive_reopening() {
             write.next()?;
             let id = &ids[0];
             let stop = match case {
-                "list" => list(db, &project, &owner, "").err(),
-                "page" => finish_page(db, &project, &owner, rows.into()).err(),
+                "list" => list(db, &project, &owner, "", false).err(),
+                "page" => finish_page(db, &project, &owner, rows.into(), false).err(),
                 "proof" => qualify(db, &project, &owner, id).err(),
                 _ => {
                     let tx = db.unchecked_transaction()?;

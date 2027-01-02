@@ -49,7 +49,7 @@ pub use http::V1_ROUTES;
 pub use http::fuzz as fuzzing;
 pub use provider::{BodyError, bounded_body};
 #[cfg(feature = "writer-support")]
-pub use serve::{serve_diagnostics, serve_folder};
+pub use serve::{serve_folder, serve_tools};
 
 /// The repository root, read at run time: a path compiled into the test
 /// executable would tie it to one checkout.
