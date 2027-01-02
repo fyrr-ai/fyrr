@@ -6,6 +6,7 @@ use super::{
 use crate::memory;
 use fyrr_core::clock::now;
 use fyrr_core::exit;
+use std::env;
 use std::fmt::Write;
 use std::fs;
 use std::io;
@@ -217,9 +218,17 @@ fn delete(sure: bool, home: &Path, cwd: &Path, common: &Identity) -> io::Result<
 }
 
 /// Undo `init`. `yes` answers the questions about the clients, which `init` can
-/// connect again. Only `delete_data` answers the one about the data.
+/// connect again. Only `delete_data` answers the one about the data. With the
+/// address of a team server, disconnect that one and touch nothing else.
 #[allow(clippy::print_stderr)]
-pub fn remove(yes: bool, delete_data: bool) -> ExitCode {
+pub fn remove(yes: bool, delete_data: bool, server: Option<&str>) -> ExitCode {
+    if let Some(url) = server {
+        let home = env::home_dir().and_then(|home| home.canonicalize().ok());
+        let home = home.unwrap_or_default();
+        let code = clients::leave(yes, &home, url);
+        tidy(&state_base(&home));
+        return ExitCode::from(code);
+    }
     let (home, cwd, root, common) = match here() {
         Ok(here) => here,
         Err(error) => return refused(&error),

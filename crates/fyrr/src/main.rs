@@ -94,17 +94,20 @@ enum Command {
     /// On a terminal, leave out the query to search as you type.
     #[command(visible_alias = "s")]
     Search(fyrr_reader::cli::SearchArgs),
-    /// Set up private findings for the worktrees of this Git repository and connect Claude Code and Codex. Does not index files.
+    /// Set up private findings for the worktrees of this Git repository and connect Claude Code and Codex. Does not index files. With `--server`, connect them to the server of your team too.
     #[cfg(feature = "writer")]
     Init {
         /// Connect or disconnect the clients without asking. The Codex entry applies to all repositories.
         #[arg(long)]
         yes: bool,
+        /// Address of your team's server, such as https://fyrr.example.com. Works in any folder and applies to all folders. Each client signs in with your browser. With `--remove`, disconnects only this server.
+        #[arg(long, value_name = "URL", value_parser = fyrr_writer::project::server_address)]
+        server: Option<String>,
         /// Disconnect the clients, then delete the private data of this repository. Asks before each step.
         #[arg(long)]
         remove: bool,
         /// Delete the private data without asking. It cannot be restored.
-        #[arg(long, requires = "remove")]
+        #[arg(long, requires = "remove", conflicts_with = "server")]
         delete_data: bool,
     },
     /// Run a command that you approved once by name, and keep its result for 24 hours.
@@ -230,9 +233,10 @@ fn main() -> ExitCode {
             yes,
             remove: true,
             delete_data,
-        } => fyrr_writer::project::remove(*yes, *delete_data),
+            server,
+        } => fyrr_writer::project::remove(*yes, *delete_data, server.as_deref()),
         #[cfg(feature = "writer")]
-        Command::Init { yes, .. } => fyrr_writer::project::init(*yes),
+        Command::Init { yes, server, .. } => fyrr_writer::project::init(*yes, server.as_deref()),
         #[cfg(feature = "writer")]
         Command::Check(args) => fyrr_writer::confirmed::run(args),
         #[cfg(feature = "writer")]

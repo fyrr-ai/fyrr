@@ -29,6 +29,17 @@ Merge JSON entries into existing files, keeping your other servers. Restart the 
 after editing. If an install link is blocked, copy the JSON instead. Review the
 command or URL before trusting a server.
 
+## One command for Claude Code and Codex
+
+If your team has a server with company sign-in, run this in any folder. It connects
+both clients for every folder and opens your browser to sign in (needs v0.3.0).
+
+```sh
+fyrr init --server https://fyrr.example.com
+```
+
+See [what it changes](cli.md#connect-to-your-teams-server).
+
 ## The team setup page
 
 Open your reader’s address without `/mcp`, for example `https://fyrr.example.com/`.

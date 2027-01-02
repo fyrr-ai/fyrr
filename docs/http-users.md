@@ -298,7 +298,16 @@ publishes the source on schedule. To do it at once, run
 
 ### 5. Connect an MCP client
 
-Each user adds the reader with the client `fyrr-mcp` from step 1, then signs in:
+Set `oauth_client_id = "fyrr-mcp"` in [`[reader.http]`](reader-writer.md#readerhttp).
+Then each user runs one line, which also signs them in to Claude Code and Codex
+(needs v0.3.0):
+
+```sh
+fyrr init --server https://fyrr.example.com
+```
+
+Without the fyrr binary, or with an older server, each user adds the reader with the
+client `fyrr-mcp` from step 1, then signs in:
 
 ```sh
 claude mcp add --scope user --transport http --client-id fyrr-mcp fyrr https://fyrr.example.com/mcp

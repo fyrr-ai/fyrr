@@ -15,7 +15,9 @@ use std::process::{Command, ExitCode};
 
 mod clients;
 mod remove;
+mod server;
 pub use remove::remove;
+pub use server::server_address;
 
 /// The current worktree and the private state of its repository.
 #[derive(Debug)]
@@ -462,9 +464,18 @@ fn refused(error: &io::Error) -> ExitCode {
 }
 
 /// Prepare local state without starting a writer, then offer to connect the
-/// installed clients. `yes` connects them without asking.
-#[allow(clippy::print_stdout)]
-pub fn init(yes: bool) -> ExitCode {
+/// installed clients. `yes` connects them without asking. With the address of a
+/// team server it also works outside a repository, and connects them to it.
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+pub fn init(yes: bool, server: Option<&str>) -> ExitCode {
+    // Nothing changes before the server has answered.
+    let server = match server.map(server::check).transpose() {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(exit::FAILURE);
+        }
+    };
     match resolve(true) {
         Ok(project) => {
             println!(
@@ -472,8 +483,21 @@ pub fn init(yes: bool) -> ExitCode {
                  between the worktrees of this repository. Each finding lasts 24 hours.\n\
                  Setup does not index files."
             );
-            clients::connect(yes, &project.root);
-            ExitCode::SUCCESS
+            ExitCode::from(clients::connect(yes, Some(&project.root), server.as_ref()))
+        }
+        // The team server needs no repository.
+        Err(error) if server.is_some() => {
+            let code = if here().is_err() {
+                println!(
+                    "This folder is not a Git worktree that fyrr can use, so there are no private\n\
+                     findings here. To get them, run `fyrr init` in a repository."
+                );
+                0
+            } else {
+                let _ = refused(&error);
+                exit::CONFIG
+            };
+            ExitCode::from(clients::connect(yes, None, server.as_ref()).max(code))
         }
         Err(error) => refused(&error),
     }
