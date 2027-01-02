@@ -81,7 +81,7 @@ times. Setup skips siblings with non-UTF-8 paths.
 
 | Command | Effect |
 | --- | --- |
-| `init` | Creates or checks the private directories that [`fyrr remember`](#private-findings-in-git) and `fyrr recall` need. Learning stays off. |
+| `init` | Creates or checks the private directories that [`fyrr remember`](#private-findings-in-git) and `fyrr recall` need. [Learning](#fyrr-check) stays as it is, off at first. |
 | `init --yes` | Also [connects Claude Code and Codex](#connect-claude-code-and-codex) without a question. |
 
 Run `fyrr init` once for a new repository. This also reserves private
@@ -239,7 +239,29 @@ are also missing if the commit, branch or files changed while fyrr read them or
 while the command ran. This includes a report that the command writes, such as
 `junit.xml`, unless you add it to `.gitignore` or `.git/info/exclude`.
 It never stores output or environment variables. The command itself is kept only
-with its approval. The first check or list after 24 hours deletes old results.
+with its approval. After 24 hours, the next `fyrr init`, `check`, `mcp`, `remember` or
+`recall` in the repository deletes old results.
+
+**Learning.** This is off at first, and fyrr does not create lessons yet.
+`fyrr check --learn on` and `fyrr check --learn off` set it for all worktrees of the
+repository. It needs Linux with a working `bwrap` 0.11 or newer, which Ubuntu 24.04
+does not have.
+
+While it is on, a failed check keeps the full contents of the changed files that Git
+tracks, up to 1 MiB with their paths, in `checks.sqlite`. fyrr does not look for secrets
+in them. A password in a tracked file is kept too. fyrr keeps nothing if one of the
+changed files has a private name such as `.env` or `*.pem`, is ignored, is a link or a
+submodule, has a second hard link or lies behind a link. It also keeps nothing if
+somebody set learning while the check ran.
+
+The next result of that check in the worktree deletes these contents, and so does
+`fyrr check --learn off`. If that is interrupted, run it again. After 24 hours, the next
+`fyrr init`, `check`, `mcp`, `remember` or `recall` in the repository deletes them. Other
+commands do not, such as `fyrr search`, `fyrr context`, `fyrr mcp FOLDER`, or
+`remember` and `recall` with `FYRR_HANDOFF` set. The contents stay on the disk until
+somebody runs one of the five, and longer if the clock is set back. Deleting overwrites
+them in the database, but not in its short-lived journal file, nor in snapshots or
+backups of the disk.
 
 The last line compares what Git reports in the current worktree with what it
 reported when the check ran: the commit, each changed or untracked file and its

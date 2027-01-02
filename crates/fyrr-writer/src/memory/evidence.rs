@@ -32,7 +32,7 @@ pub(super) fn revisions(root: &Path, refs: &[String]) -> Option<Vec<Result<Strin
     if refs.is_empty() || refs.len() > 16 {
         return None;
     }
-    let root = open(root, READ | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    let root = directory(root)?;
     let mut remaining = 8 * 1024 * 1024u64;
     refs.iter()
         .map(|cited| match cited.split_once(':') {
@@ -46,7 +46,13 @@ pub(super) fn revisions(root: &Path, refs: &[String]) -> Option<Vec<Result<Strin
         .collect()
 }
 
-fn read(root: &OwnedFd, path: &str, remaining: &mut u64) -> Option<Vec<u8>> {
+pub(crate) fn directory(path: &Path) -> Option<OwnedFd> {
+    open(path, READ | OFlags::DIRECTORY, Mode::empty()).ok()
+}
+
+/// The content of a regular file, which counts towards `remaining`. None if the
+/// path leads through a link, has another hard link or a private name.
+pub(crate) fn read(root: &OwnedFd, path: &str, remaining: &mut u64) -> Option<Vec<u8>> {
     if path.contains('\\') || path.chars().any(char::is_control) {
         return None;
     }

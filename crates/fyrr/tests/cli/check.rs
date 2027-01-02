@@ -103,14 +103,19 @@ fn only(dir: &Path) -> PathBuf {
     fs::read_dir(dir).unwrap().next().unwrap().unwrap().path()
 }
 
-/// Holds SQLite's exclusive lock on a database until the file is dropped.
+/// Holds SQLite's exclusive lock on a database, or with `F_RDLCK` the lock of a
+/// reader, until the file is dropped.
 #[allow(unsafe_code)]
-fn lock(store: &Path) -> fs::File {
-    let file = fs::File::options().write(true).open(store).unwrap();
+fn lock(store: &Path, kind: libc::c_short) -> fs::File {
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(store)
+        .unwrap();
     // SAFETY: an all-zero `flock` is valid, and `fcntl` only reads it.
     let locked = unsafe {
         let mut range = std::mem::zeroed::<libc::flock>();
-        range.l_type = libc::F_WRLCK as _;
+        range.l_type = kind;
         range.l_whence = libc::SEEK_SET as _;
         (range.l_start, range.l_len) = (0x4000_0000, 512);
         libc::fcntl(file.as_raw_fd(), libc::F_SETLKW, &raw const range)
@@ -256,7 +261,7 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     // What Git reports counts only after a wait for the store.
     lab.approve("head", &["git", "rev-parse", "HEAD"]);
     let waiting = |args: &[&str], change: &dyn Fn()| {
-        let locked = lock(&store);
+        let locked = lock(&store, libc::F_WRLCK as _);
         let child = lab.fyrr(repo, args).stdout(Stdio::piped()).spawn().unwrap();
         reach_the_wait();
         change();
@@ -398,6 +403,286 @@ fn read_only_state_is_named() {
     mode(&state, 0o700);
 }
 
+/// Whether any file below holds these bytes, be it a database page that is
+/// free now or a journal.
+#[cfg(target_os = "linux")]
+fn holds(dir: &Path, bytes: &[u8]) -> bool {
+    fs::read_dir(dir).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            return holds(&path, bytes);
+        }
+        let data = fs::read(path).unwrap();
+        data.windows(bytes.len()).any(|window| window == bytes)
+    })
+}
+
+/// Runs fyrr while no file may grow beyond this size, like on a full disk.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn limited(command: &mut Command, size: u64) -> Output {
+    // SAFETY: between fork and exec the closure only calls the
+    // async-signal-safe `signal` and `setrlimit`, and it owns what it reads.
+    unsafe {
+        command.pre_exec(move || {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let limit = libc::rlimit {
+                rlim_cur: size,
+                rlim_max: size,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.output().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn learning_keeps_changed_files_only_from_a_failure_to_the_next_result() {
+    let lab = Lab::new("check-learning");
+    let repo = &lab.repo;
+    let state = lab.sandbox.output().join("home/.local/state");
+    let exclude = repo.join(".git/info/exclude");
+    let file = repo.join("čaj/a b.txt");
+    for other in [".env", "other", "link"] {
+        fs::write(repo.join(other), "one").unwrap();
+    }
+    fs::write(&exclude, "run.ignored\n").unwrap();
+    lab.commit();
+    // Each of these looks for old contents first.
+    let others = [
+        &["init"][..],
+        &["mcp"],
+        &["remember", "--list"],
+        &["recall", "0123456789abcdef0123456789abcdef"],
+    ];
+    let clock = lab.sandbox.input("clock", "86400000");
+    let later = |args: &[&str]| {
+        let mut command = lab.fyrr(repo, args);
+        command.env("FYRR_TEST_CLOCK_FILE", &clock);
+        let out = command.stdin(Stdio::null()).output().unwrap();
+        // The ID is unknown, and `mcp` needs a client.
+        let fails = ["recall", "mcp"].contains(&args[0]);
+        assert_eq!(out.status.success(), !fails, "{out:?}");
+    };
+    others.iter().for_each(|args| later(args));
+    let store = lab.store();
+    assert!(!store.exists(), "only a check creates its store");
+    lab.approve("test", &["sh", "./run.ignored"]);
+    lab.approve("lint", &["true"]);
+    let bin = lab.sandbox.output().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    // Hosted runners have no `bwrap`. This one only answers whether it would work.
+    let learn = |bwrap: &str, switch: &str| {
+        fs::write(bin.join("bwrap"), format!("#!/bin/sh\n{bwrap}\n")).unwrap();
+        fs::set_permissions(bin.join("bwrap"), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut learn = lab.fyrr(repo, &["check", "--learn", switch]);
+        learn.env("PATH", &path).status().unwrap().code()
+    };
+    let run = |script: &str| {
+        fs::write(repo.join("run.ignored"), script).unwrap();
+        lab.check("test").status
+    };
+    // Long enough to fill pages of its own, as most source files do.
+    let secret = "tajný žluťásek ";
+    let long = secret.repeat(2_000);
+    let kept = || holds(&state, secret.as_bytes());
+    let fails = |path: &Path, content: &str| {
+        fs::write(path, content).unwrap();
+        assert_eq!(run("exit 3").code(), Some(3));
+        kept()
+    };
+    let reset = || {
+        fs::write(&exclude, "run.ignored\n").unwrap();
+        lab.git(&["reset", "-q", "--hard"]);
+        lab.git(&["clean", "-qfd"]);
+        assert!(run("").success());
+        assert!(!kept());
+    };
+
+    assert!(!fails(&file, &long), "off by default");
+    assert_eq!(learn("exit 1", "on"), Some(69));
+    assert!(!fails(&file, &long), "refused without a sandbox");
+    assert_eq!(learn("", "on"), Some(0));
+
+    let list = || drop(lab.ok(repo, &["check"]));
+    let ends: [(&str, &dyn Fn()); 6] = [
+        ("passed", &|| assert!(run("").success())),
+        ("killed", &|| {
+            assert_eq!(run("kill -KILL $$").signal(), Some(libc::SIGKILL));
+        }),
+        ("failed again", &|| assert!(!fails(&file, "two"))),
+        ("ignored", &|| {
+            fs::write(&exclude, "a b.txt\nrun.ignored\n").unwrap();
+            list();
+        }),
+        ("untracked", &|| {
+            lab.git(&["rm", "-q", "--cached", "čaj/a b.txt"]);
+            list();
+        }),
+        ("switched off", &|| {
+            assert_eq!(learn("exit 1", "off"), Some(0));
+            assert!(!fails(&file, &long));
+            assert_eq!(learn("", "on"), Some(0));
+        }),
+    ];
+    for (end, forget) in ends {
+        assert!(fails(&file, &long), "{end}");
+        assert!(lab.check("lint").status.success());
+        list();
+        assert!(kept(), "{end}: only the next result of this check counts");
+        forget();
+        assert!(!kept(), "{end}");
+        reset();
+    }
+
+    for args in others.iter().chain([&&["check"][..]]) {
+        assert!(fails(&file, &long));
+        later(args);
+        assert!(!kept(), "expired, then {args:?}");
+    }
+    let now = lab.sandbox.input("now", "0");
+    let mut mcp = lab.fyrr(repo, &["mcp"]);
+    mcp.env("FYRR_TEST_CLOCK_FILE", &now);
+    let mut mcp = crate::dense_path::mcp::Mcp::connect(&mut mcp, None);
+    mcp.initialize("2025-03-26");
+    assert!(fails(&file, &long));
+    let written = || fs::metadata(&store).unwrap().modified().unwrap();
+    let before = written();
+    let mut call = || mcp.call("list_findings", serde_json::json!({}));
+    call();
+    assert_eq!(written(), before, "nothing to delete");
+    fs::write(&now, "86400000").unwrap();
+    call();
+    assert!(!kept(), "expired in a session");
+    // A store in use or without write access stops none of them.
+    assert!(fails(&file, &long));
+    let locked = lock(&store, libc::F_WRLCK as _);
+    others.iter().for_each(|args| later(args));
+    assert_eq!(
+        call()["structuredContent"]["findings"],
+        serde_json::json!([])
+    );
+    drop(locked);
+    assert!(kept());
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o400)).unwrap();
+    others.iter().for_each(|args| later(args));
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o600)).unwrap();
+    reset();
+
+    // One file that must not be kept rules out the whole attempt.
+    let outside = lab.sandbox.output().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let commit = lab.ok(repo, &["check"]);
+    let commit = commit.split_once(" at ").unwrap().1[..40].to_owned();
+    let switches = |on: &str| {
+        let fyrr = common::binary();
+        let run = format!(
+            "PATH='{path}'; {on}'{}' check --learn on; exit 3",
+            fyrr.display()
+        );
+        lab.approve("test", &["sh", "-c", &run]);
+    };
+    let never: [(&str, &dyn Fn()); 11] = [
+        ("a private name", &|| {
+            fs::write(repo.join(".env"), &long).unwrap()
+        }),
+        ("too large", &|| {
+            fs::write(repo.join("other"), vec![b'x'; 1 << 20]).unwrap();
+        }),
+        ("a link", &|| {
+            fs::remove_file(repo.join("link")).unwrap();
+            std::os::unix::fs::symlink(secret, repo.join("link")).unwrap();
+        }),
+        ("a file behind a link", &|| {
+            fs::remove_dir_all(repo.join("čaj")).unwrap();
+            std::os::unix::fs::symlink(&outside, repo.join("čaj")).unwrap();
+        }),
+        ("another hard link", &|| {
+            fs::write(outside.join("private"), "").unwrap();
+            fs::remove_file(&file).unwrap();
+            fs::hard_link(outside.join("private"), &file).unwrap();
+        }),
+        ("a file in place of a submodule", &|| {
+            let module = format!("160000,{commit},module");
+            lab.git(&["update-index", "--add", "--cacheinfo", &module]);
+            fs::write(repo.join("module"), &long).unwrap();
+        }),
+        ("switched on during the check", &|| {
+            assert_eq!(learn("", "off"), Some(0));
+            switches("");
+        }),
+        ("switched off and on during the check", &|| {
+            switches(&format!(
+                "'{}' check --learn off; ",
+                common::binary().display()
+            ));
+        }),
+        ("ignored", &|| {
+            fs::write(&exclude, "a b.txt\nrun.ignored\n").unwrap();
+        }),
+        ("untracked", &|| {
+            lab.git(&["rm", "-q", "--cached", "čaj/a b.txt"]);
+        }),
+        ("unknown state", &|| {
+            lab.approve("test", &["sh", "-c", "date +%s%N > stamp; exit 3"]);
+        }),
+    ];
+    for (reason, prepare) in never {
+        prepare();
+        assert!(!fails(&file, &long), "{reason}");
+        assert!(!holds(&state, "čaj/a b.txt".as_bytes()), "{reason}");
+        lab.approve("test", &["sh", "./run.ignored"]);
+        reset();
+    }
+    // Git does not know this file, but the other one counts.
+    fs::write(&file, "two").unwrap();
+    assert!(!fails(&repo.join("new"), &long));
+    assert!(holds(&state, "čaj/a b.txt".as_bytes()));
+    reset();
+
+    // No room for the files. The result counts all the same.
+    let room = fs::metadata(&store).unwrap().len() + (64 << 10);
+    let big = secret.repeat(50_000);
+    fs::write(&file, &big).unwrap();
+    fs::write(repo.join("run.ignored"), "exit 3").unwrap();
+    let full = limited(&mut lab.fyrr(repo, &["check", "test"]), room);
+    assert_eq!(
+        (full.status.code(), text(&full).1),
+        (Some(3), String::new())
+    );
+    let latest = lab.latest(repo);
+    assert!(latest[0].starts_with("test: failed with exit code 3. "));
+    assert!(!kept());
+
+    // Learning is off even if the deletion fails, and the next command repeats it.
+    assert!(fails(&file, &big));
+    let off = ["check", "--learn", "off"];
+    let full = limited(&mut lab.fyrr(repo, &off), room);
+    assert_eq!(full.status.code(), Some(1));
+    assert!(kept());
+    assert!(lab.ok(repo, &["init"]).contains("Learning is off."));
+    assert!(!kept());
+    assert_eq!(learn("", "on"), Some(0));
+    assert!(lab.ok(repo, &["init"]).contains("Learning is on."));
+
+    // A reader of a database in WAL mode keeps deleted contents in its files.
+    assert!(fails(&file, &long));
+    let mut database = fs::read(&store).unwrap();
+    database[18..20].fill(2);
+    fs::write(&store, database).unwrap();
+    let reader = lock(&store, libc::F_RDLCK as _);
+    let refused = lab.fyrr(repo, &off).status().unwrap();
+    drop(reader);
+    assert!(!refused.success() && kept());
+    lab.ok(repo, &off);
+    assert!(!kept());
+}
+
 fn wait_for_pid(file: &Path) -> i32 {
     common::wait_until(
         "the command starts",
@@ -515,7 +800,7 @@ fn an_interrupted_check_has_no_result() {
     let store = lab.store();
     let end = |input: &mut dyn Write| {
         let command = wait_for_pid(&pid(&lab.repo));
-        let locked = lock(&store);
+        let locked = lock(&store, libc::F_WRLCK as _);
         input.write_all(b"\n").unwrap();
         common::wait_until(
             "the command ends",

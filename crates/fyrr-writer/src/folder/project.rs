@@ -478,14 +478,16 @@ fn resolve(create: bool) -> io::Result<Project> {
         fs::rename(&pending, &active)?;
         lock.sync_all()?;
     }
-    Ok(Project {
+    let project = Project {
         root: root.path,
         state,
         shared: active.join(id),
         worktree_id,
         branch,
         revision,
-    })
+    };
+    let _ = crate::confirmed::expire_unasked(&project);
+    Ok(project)
 }
 
 /// Revalidate the binding without initializing a missing project.
@@ -499,10 +501,17 @@ pub fn open() -> io::Result<Project> {
 pub fn init(yes: bool) -> ExitCode {
     match resolve(true) {
         Ok(project) => {
+            let learning = match crate::confirmed::is_learning(&project) {
+                Ok(true) => "Learning is on. `fyrr check --learn off` turns it off.",
+                Ok(false) => "Learning is off.",
+                Err(_) => {
+                    "fyrr cannot tell whether learning is on, as its check store is in use or damaged."
+                }
+            };
             println!(
                 "Private state is ready. Use `fyrr remember` and `fyrr recall` to share findings\n\
                  between the worktrees of this repository. Each finding lasts 24 hours.\n\
-                 Learning is off. Setup does not index files."
+                 {learning} Setup does not index files."
             );
             clients::connect(yes, &project.root);
             ExitCode::SUCCESS

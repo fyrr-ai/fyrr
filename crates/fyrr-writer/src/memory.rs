@@ -1,6 +1,7 @@
 //! Private findings shared across the user's initialized worktrees of one repository.
 mod evidence;
 mod mcp;
+pub(crate) use evidence::{directory, read};
 pub use mcp::serve;
 
 use crate::code::{Lost, supported};
