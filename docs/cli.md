@@ -46,7 +46,7 @@ fyrr reader search "refund policy" --limit 5
 ## Global options and exit codes
 
 - **`--config FILE`**, or the variable `FYRR_CONFIG`, names the configuration file. The
-  default is `fyrr.toml`. The `init`, `check`, `mcp`, `context`, `remember`, `send` and `recall` commands ignore this file.
+  default is `fyrr.toml`. The `init`, `check`, `approve`, `mcp`, `context`, `remember`, `send` and `recall` commands ignore this file.
 - **`fyrr --version`** prints the version and the build: `full build` or
   `reader-only build`.
 - **`--help`** works on every command.
@@ -171,12 +171,12 @@ and records how it ended. A client hook cannot confirm that. Run
 
 | Command | Effect |
 | --- | --- |
-| `check NAME --approve [--yes] -- COMMAND…` | Shows the program and its arguments, asks, then approves them under this name. `--yes` skips the question and is required without a terminal. |
+| `approve NAME [--yes] -- COMMAND…` | Shows the program and its arguments, asks, then approves them under this name. `--yes` skips the question and is required without a terminal. |
 | `check NAME` | Runs the approved command. |
 | `check` | Lists the latest 20 results from the last 24 hours, from all worktrees of the repository. |
 
 ```sh
-fyrr check test --approve -- cargo test --workspace
+fyrr approve test -- cargo test --workspace
 fyrr check test
 fyrr check
 ```
@@ -203,7 +203,7 @@ fyrr passes the arguments on exactly as shown, without a shell. For pipes,
 variables or `&&`, approve the shell itself.
 
 ```sh
-fyrr check lint --approve -- sh -c 'npm run lint && npm run types'
+fyrr approve lint -- sh -c 'npm run lint && npm run types'
 ```
 
 **Running.** The command starts at the root of the current worktree, even from a
@@ -218,10 +218,13 @@ are not included. On macOS the command keeps running.
 **Sandboxes.** `fyrr check` has to write its result to the private state directory.
 The default sandbox of Codex does not allow that. The command then exits with `78`,
 names what it cannot write and runs nothing. Codex can ask you to run it outside the
-sandbox. Answer `Yes, proceed` each time. Do not pick the answer that stops asking
-for commands that start with `fyrr check`, because it also covers
-`fyrr check NAME --approve --yes` with any command. `codex exec` cannot ask, so it
-cannot run a check in its default sandbox.
+sandbox. `codex exec` cannot ask, so it cannot run a check in its default sandbox.
+
+If you let a client stop asking about commands that start with `fyrr check`, it can
+run every approved command outside its sandbox, with files that the agent has just
+edited. It still has to ask about `fyrr approve`, which needs the same access. Answer
+that question each time and read the command in it. Never allow all commands that
+start with `fyrr`.
 
 **Results.** A result is `passed`, `failed with exit code N`, `killed by signal N`
 or `no result`. A check has no result while it runs, if the program did not start,

@@ -104,6 +104,9 @@ enum Command {
     /// Run a command that you approved once by name, and keep its result for 24 hours.
     #[cfg(feature = "writer")]
     Check(fyrr_writer::confirmed::CheckArgs),
+    /// Show a command and approve it under a name for `fyrr check` in this repository.
+    #[cfg(feature = "writer")]
+    Approve(fyrr_writer::confirmed::ApproveArgs),
     /// Give an agent this repository's findings, or search a local folder, over MCP stdio.
     ///
     /// For yourself only. Do not serve a team this way.
@@ -220,6 +223,8 @@ fn main() -> ExitCode {
         Command::Init { yes } => fyrr_writer::project::init(*yes),
         #[cfg(feature = "writer")]
         Command::Check(args) => fyrr_writer::confirmed::run(args),
+        #[cfg(feature = "writer")]
+        Command::Approve(args) => fyrr_writer::confirmed::run_approve(args),
         #[cfg(feature = "writer")]
         Command::Mcp { folder: None, .. } => fyrr_writer::memory::serve(),
         #[cfg(feature = "writer")]
