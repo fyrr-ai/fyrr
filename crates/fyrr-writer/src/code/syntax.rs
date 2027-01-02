@@ -109,8 +109,8 @@ fn only_declarations(file: Node<'_>) -> bool {
         })
 }
 
-/// Every declaration, in source order. Also shows `declared` the root, and the
-/// qualified name and whole node of each, even if a signature is too long to return.
+/// Every declaration, in source order. A signature over 768 bytes is null. Also shows
+/// `declared` the root, and the qualified name and whole node of each.
 pub(super) fn definitions(
     source: &str,
     grammar: &Language,
@@ -204,7 +204,6 @@ pub(super) fn definitions(
 
     let mut symbols = Vec::with_capacity(declarations.len());
     let mut names = Vec::with_capacity(declarations.len());
-    let mut long = false;
     let mut scopes: Vec<(usize, String, &str)> = Vec::new();
     for (node, whole, mut kind) in declarations {
         if Instant::now() >= deadline {
@@ -249,7 +248,6 @@ pub(super) fn definitions(
         if local.len() > 256 || scopes.len() >= 16 {
             return Err(Reason::SymbolLimit);
         }
-        long |= signature.len() > 768;
         if kind == "function"
             && matches!(
                 scopes.last(),
@@ -266,7 +264,7 @@ pub(super) fn definitions(
             json!({
                 "qualified_name": qualified,
                 "kind": kind,
-                "signature": signature.trim_end(),
+                "signature": (signature.len() <= 768).then(|| signature.trim_end()),
                 "enclosing_symbol": parent,
                 "source_span": {
                     "start_byte": start, "end_byte": whole.end_byte(),
@@ -278,8 +276,5 @@ pub(super) fn definitions(
         scopes.push((whole.end_byte(), qualified, kind));
     }
     declared(root, &names);
-    if long {
-        return Err(Reason::SymbolLimit);
-    }
     Ok(symbols)
 }

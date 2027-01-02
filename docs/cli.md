@@ -544,8 +544,10 @@ of the file.
 An `ok` item gives `evidence` of `syntax` at the indexed commit (`revision`),
 `language`, `kind`, `qualified_name`, `enclosing_symbol`, `signature` and
 `source_span`. Lines are one-based and inclusive. UTF-8 byte offsets are
-zero-based with an exclusive end. This does not verify today's branch tip
-or resolve calls.
+zero-based with an exclusive end. A `signature` over 768 bytes is `null`, and
+the span still covers the declaration. In Python it runs to the first statement
+of the body, so a long comment there counts. This does not verify today's branch
+tip or resolve calls.
 
 For multiple matches, `ambiguous` includes all candidates in source order
 when they fit in 8192 bytes. Otherwise it gives just the status. Try a
