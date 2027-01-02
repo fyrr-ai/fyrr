@@ -29,7 +29,7 @@ name = "definition"
 host = "git"
 run = ["context", "read"]
 stdin = { file_uri = "$URI", definition = "PourCup" }
-want = { base = 78, head = 0 }
+want = 0
 
 # An empty reader setting is explicit, so both sides refuse the citation.
 [[step]]
@@ -47,32 +47,7 @@ host = "git"
 files = { "git/šálek.go" = "package tea\r\n\r\nfunc Refill() {\r\n\tPourCup()\r\n\tPourCup()\r\n}\r\n\r\n// PourCup fills 🫖.\r\nfunc PourCup() {}\r\n" }
 run = ["context", "read"]
 stdin = { file_uri = "$URI", definition = "PourCup" }
-want = { base = 78, head = 0 }
-
-# Only these two steps may differ. Everything about them is exact: the whole
-# answer, and every request with its count. No write is among them. Once main has
-# the lookup, drop them and make each `want` a plain 0.
-[[expect]]
-match = '^(definition|edited) \| (exit: 78 -> 0|messages: - -> \[\]|messages\[0\]: "\{\\"error\\":\\"configuration_invalid\\"\}" -> -|report: \[\] -> -)$'
-why = "a local citation no longer needs a reader"
-
-[[expect]]
-match = '^definition \| report\[0\]: - -> \{"items": \[\{"enclosing_symbol": null, "evidence": "syntax", "kind": "function", "language": "go", "qualified_name": "PourCup", "revision": "\{hex\}", "signature": "func PourCup\(\)", "source_span": \{"end_byte": 102, "end_line": 9, "start_byte": 85, "start_line": 9\}, "status": "ok"\}\]\}$'
-why = "the declaration behind the hit, in bytes of the file"
-required = true
-
-[[expect]]
-match = '^edited \| report\[0\]: - -> \{"items": \[\{"status": "unavailable"\}\]\}$'
-why = "an edited file is withheld"
-required = true
-
-[[expect]]
-match = '^(definition|edited) \| request (GET ok (cursors/folder-content\.json: 0 -> 1|head\.json: 0 -> 4|(identity|policy)/1-\{hex\}\.json: 0 -> 1|publications/pub-\{hex\}\.json: 0 -> 2|dataset\.lance/(_indices/\{uuid\}/bitmap_page_lookup\.lance: 0 -> 2|_versions/9\.manifest: 0 -> 1|data/\{hex\}\.lance: 0 -> 3))|HEAD (ok dataset\.lance/_versions/9\.manifest|not_found \{unresolved\}): 0 -> 1)$'
-why = "the checks that a search makes before it opens a reader"
-
-[[expect]]
-match = '^(definition|edited) \| requests by kind (GET (cursors: 0 -> 1|head\.json: 0 -> 4|(identity|policy): 0 -> 1|publications: 0 -> 2|dataset\.lance: 0 -> 6)|HEAD (dataset\.lance|\{unresolved\}): 0 -> 1)$'
-why = "the same 15 GETs and 2 HEADs by kind"
+want = 0
 
 # The reader shares small, byte-identical index files on its first lookup.
 [[expect]]
