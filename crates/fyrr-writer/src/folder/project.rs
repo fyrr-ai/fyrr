@@ -15,7 +15,9 @@ use std::process::{Command, ExitCode};
 
 mod clients;
 mod remove;
+mod server;
 pub use remove::remove;
+pub use server::server_address;
 
 /// The current worktree and the private state of its repository.
 #[derive(Debug)]
