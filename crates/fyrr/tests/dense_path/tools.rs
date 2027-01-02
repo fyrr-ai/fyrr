@@ -2110,19 +2110,53 @@ async fn tools_vectorless_publication_on_storage() {
 
     // Conversely, public reads cannot lose their pinned embedding profile.
     let (config, root, writer) = super::write_service::started("open = true").await;
-    let rows = json!({"upserts":[{"id":"a","text":"alpha","vector":vector(0, 1024)}]});
+    let row = |id: &str| json!({"id":id,"text":"alpha","vector":vector(0, 1024)});
+    let rows = json!({"upserts":[row("a"), row("b")]});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &rows).await.0, 200);
     drop(writer);
-    let public = Reader::start_appended(&config, &root, |address, base| {
+    // It names nobody and has no hashing key.
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = text.split_once("[[identity.api_keys]]").unwrap().0;
+    let nobody = text
+        .replace_exactly(
+            "stdio_user = \"fixture-subject\"\nstdio_readers = [\"grp:allow\"]\n",
+            "",
+            1,
+        )
+        .replace_exactly(
+            "hashing_key = { env = \"FYRR_TEST_SECRET\" }",
+            "hashing_key = { env = \"FYRR_TEST_ABSENT\" }",
+            1,
+        );
+    let variant = root.join("public.toml");
+    std::fs::write(&variant, nobody).unwrap();
+    let public = Reader::start_appended(&variant, &root, |address, base| {
         format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\npublic_read=true\n")
     })
     .await;
-    let query = || {
+    let ask = |body: Value| {
         public
             .client
             .post(format!("{}/v1/namespaces/dense-fixture/query", public.base))
-            .json(&json!({"query":"alpha","consistency":"strong"}))
+            .json(&body)
             .send()
+    };
+    // Nobody is signed in, and a name still has its second page.
+    for consistency in ["cached", "strong"] {
+        let mut body = json!({"query":"alpha","query_match":"identifier","retrieval":"lexical",
+                              "limit":1,"consistency":consistency});
+        for (root, last) in [("a", false), ("b", true)] {
+            let answer: Value = ask(body.clone()).await.unwrap().json().await.unwrap();
+            assert_eq!(answer["hits"][0]["root_id"], root, "{answer}");
+            assert_eq!(answer["identifier"]["complete"], last);
+            body["cursor"] = answer["identifier"]["next_cursor"].clone();
+        }
+        body["cursor"] = json!(format!("1.0.{}", "0".repeat(64)));
+        assert_eq!(ask(body).await.unwrap().status(), 409);
+    }
+    let query = || {
+        ask(json!({"query":"alpha","consistency":"strong",
+                   "filter":{"field":"root_id","op":"eq","value":"a"}}))
     };
     let hits = async || query().await.unwrap().json::<Value>().await.unwrap()["hits"].clone();
     assert_eq!(hits().await[0]["root_id"], "a");

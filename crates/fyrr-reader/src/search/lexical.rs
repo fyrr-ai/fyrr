@@ -1486,7 +1486,7 @@ impl PreparedReader {
     /// far, signs besides the caller and the incarnation. It fits only the same
     /// question on the same publication with the same rights to them, so a page
     /// cannot miss a record that moved behind it.
-    fn identifier_mac_input(
+    fn identifier_digest(
         &self,
         args: &QueryRequest,
         passed: &[Candidate],
@@ -1500,8 +1500,14 @@ impl PreparedReader {
             .map(|r| (&r.source, &r.root, r.row_id))
             .collect();
         let publication = &self.manifest.publication_id;
-        let bound = (self.principal()?, publication, args, &passed, left_out);
-        Ok(self.cursor_mac_input(&digest_json(&bound, Json::Compact)))
+        // Nobody is signed in to a public search, and no principal has this name.
+        let caller = if self.current.public {
+            "public".to_owned()
+        } else {
+            self.principal()?
+        };
+        let bound = (caller, publication, args, &passed, left_out);
+        Ok(digest_json(&bound, Json::Compact))
     }
 
     /// Check admitted records in rank order before grouping, after the cursor.
@@ -1526,8 +1532,15 @@ impl PreparedReader {
         let candidates = std::mem::take(rows);
         if args.search.cursor.is_some() {
             let passed = candidates.get(..offset).ok_or(StaleCursor)?;
-            let signed = self.identifier_mac_input(args, passed, left_out)?;
-            verify_hash(config, "cursor", &signed, &page.signature)?;
+            let digest = self.identifier_digest(args, passed, left_out)?;
+            if self.current.public {
+                if digest["sha256:".len()..] != hex::encode(&page.signature) {
+                    return Err(StaleCursor);
+                }
+            } else {
+                let signed = self.cursor_mac_input(&digest);
+                verify_hash(config, "cursor", &signed, &page.signature)?;
+            }
         }
         // A tie beyond the index's fetch bound cannot prove which keys come first.
         let mut count = candidates.len().min(offset + IDENTIFIER_ROWS);
@@ -1591,9 +1604,16 @@ impl PreparedReader {
             .is_some_and(|n| matches.len() > n as usize);
         skipped |= silent || (more && !goes_on);
         let cursor = if goes_on {
-            let signed = self.identifier_mac_input(args, &candidates[..next], skipped)?;
-            let mac = hash_principal(config, "cursor", &signed)?;
-            Some(format!("{next}.{}.{}", u8::from(skipped), &mac[7..]))
+            let digest = self.identifier_digest(args, &candidates[..next], skipped)?;
+            // A public reader may have no hashing key, and its digest covers only
+            // what everybody may read.
+            let signature = if self.current.public {
+                digest
+            } else {
+                hash_principal(config, "cursor", &self.cursor_mac_input(&digest))?
+            };
+            // Both prefixes, `sha256:` and `cursor:`, have seven characters.
+            Some(format!("{next}.{}.{}", u8::from(skipped), &signature[7..]))
         } else {
             None
         };
