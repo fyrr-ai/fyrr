@@ -46,9 +46,8 @@ The helper keeps the reader's excerpt and gives two ways to reopen it.
 
 Repeated text gives `partial` with the record citation and no file
 coordinates. An excerpt absent from the pinned blob gives `changed`.
-The query adapter passes through `scan_limit_exceeded` so the helper
-reports `partial`. A complete empty page gives `missing`. Other reader
-failures give `unavailable`.
+An answer that the reader marks `degraded` gives `partial`. A complete
+empty page gives `missing`. Reader failures give `unavailable`.
 
 The reader filters grants first. The replay assumes uniform file grants
 and one trusted tree per publication. It checks the Git blob ID before

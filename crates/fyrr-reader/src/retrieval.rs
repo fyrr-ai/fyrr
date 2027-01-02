@@ -534,11 +534,17 @@ pub(crate) fn reciprocal_rank_fusion(
 #[cfg(test)]
 mod tests;
 
+/// The text of a record that holds the name, its excerpt and its lines with the name.
+pub(crate) type CheckedText = (
+    String,
+    (fyrr_core::mcp::Excerpt, Vec<fyrr_core::mcp::IdentifierLine>),
+);
+
 /// A surviving hit carries the winning query's text policy through hydration.
 pub(crate) struct SelectedHit<'a> {
     pub candidate: Candidate,
     pub defer_root: bool,
-    pub identifier: Option<(String, fyrr_core::mcp::Excerpt)>,
+    pub identifier: Option<CheckedText>,
     pub query: &'a str,
     pub query_index: Option<u32>,
     pub output: OutputMode,

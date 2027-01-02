@@ -148,8 +148,6 @@ def lookup(
         )
     except (OSError, RuntimeError):
         return {"state": "unavailable"}
-    if identifier is not None and result.get("error") == "scan_limit_exceeded":
-        return {"state": "partial", "items": []}
     meta = result["metadata"]
     if meta["publication_id"] != pin.publication or meta["stale_version"]:
         return {"state": "changed"}

@@ -4,7 +4,7 @@
 use fyrr_core::attributes::analyzer::{Analyzer, Tokenizer};
 use fyrr_core::config::NamespaceConfig;
 use fyrr_core::limits::mcp::MAX_HIGHLIGHTS;
-use fyrr_core::mcp::{Excerpt, Snippet};
+use fyrr_core::mcp::{Excerpt, IdentifierLine, Snippet};
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 use std::sync::Arc;
@@ -605,12 +605,18 @@ fn can_tokenize_by_sentence(kind: Tokenizer, text: &str, spans: &[Span]) -> bool
             .all(|(start, end)| space(&text[end..start]))
 }
 
-/// A complete physical line, or a window around the literal if no line fits.
-/// Offsets count the original CRLF as two codepoints, outside the passage.
-pub(crate) fn identifier(text: &str, query: &str, cap: u32) -> Option<Excerpt> {
+/// Every physical line with the whole name, or a window of a line longer than
+/// `cap` from around its first occurrence. The excerpt is the first line that
+/// fits. Offsets count the original CRLF as two codepoints, outside the passage.
+pub(crate) fn identifier(
+    text: &str,
+    query: &str,
+    cap: u32,
+) -> Option<(Excerpt, Vec<IdentifierLine>)> {
     let name = |c: char| c == '_' || c.is_alphanumeric();
-    let mut at = 0;
+    let mut before = 0;
     let mut first = None;
+    let mut lines = Vec::new();
     for raw in text.split_inclusive('\n') {
         let line = raw
             .strip_suffix("\r\n")
@@ -619,34 +625,33 @@ pub(crate) fn identifier(text: &str, query: &str, cap: u32) -> Option<Excerpt> {
         if let Some((pos, _)) = line.match_indices(query).find(|&(i, _)| {
             !line[..i].ends_with(name) && !line[i + query.len()..].starts_with(name)
         }) {
-            let width = codepoints(line);
-            if width <= cap {
-                let start = text[..at].chars().count();
-                return Some(passage(
-                    text,
-                    at,
-                    at + line.len(),
-                    start,
-                    start + width as usize,
-                ));
+            let fits = codepoints(line) <= cap;
+            let room = cap.saturating_sub(codepoints(query)) as usize / 2;
+            let from = if fits {
+                0
+            } else {
+                let window = line[..pos].char_indices().rev().take(room);
+                window.last().map_or(pos, |(at, _)| at)
+            };
+            if fits {
+                first.get_or_insert(lines.len());
             }
-            first.get_or_insert(at + pos);
+            lines.push(IdentifierLine {
+                start: before + codepoints(&line[..from]),
+                text: line[from..].chars().take(cap as usize).collect(),
+            });
         }
-        at += raw.len();
+        before += codepoints(raw);
     }
-    let pos = first?;
-    let room = cap.saturating_sub(codepoints(query)) as usize / 2;
-    let start = text[..pos]
-        .char_indices()
-        .rev()
-        .take(room)
-        .last()
-        .map_or(pos, |(at, _)| at);
-    let mut excerpt = head(&text[start..], cap as usize);
-    excerpt.start = codepoints(&text[..start]);
-    excerpt.end += excerpt.start;
-    excerpt.head_only = false;
-    Some(excerpt)
+    let IdentifierLine { start, text } = lines.get(first.unwrap_or(0))?.clone();
+    let excerpt = Excerpt {
+        end: start + codepoints(&text),
+        start,
+        text,
+        head_only: false,
+        highlights: None,
+    };
+    Some((excerpt, lines))
 }
 
 /// No query term matched. Show the first `cap` codepoints of `text`.

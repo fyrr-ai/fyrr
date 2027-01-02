@@ -15,7 +15,53 @@ pub struct SearchOutput {
     /// Set when the response budget trimmed text or hits (narrow or lower `limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<Truncation>,
+    /// With `query_match` `identifier`: what the `lines` of the hits cover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<IdentifierMatches>,
     pub metadata: ResponseMetadata,
+}
+
+/// Whether the hits show every line with the name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdentifierMatches {
+    /// True when this answer and the pages before it have every indexed line that the caller may read.
+    pub complete: bool,
+    /// Send it as `cursor` with the same arguments to go on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub note: String,
+}
+
+impl IdentifierMatches {
+    /// `skipped` says that lines are left out which `next_cursor` does not reach.
+    pub fn new(skipped: bool, next_cursor: Option<String>) -> Self {
+        let mut note = "Matches by name, not confirmed by a compiler. Uses under another name, \
+                        for example after a renamed import, and code that is not indexed are not listed."
+            .to_owned();
+        if next_cursor.is_some() {
+            note.push_str(" More records can hold the name: send cursor = next_cursor.");
+        }
+        if skipped {
+            note.push_str(
+                " Some lines are left out: lower limit, narrow the filter or send no text_hits. \
+                 Over HTTP, also send group_documents false.",
+            );
+        }
+        Self {
+            complete: !skipped && next_cursor.is_none(),
+            next_cursor,
+            note,
+        }
+    }
+}
+
+/// A line of the record that holds the name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdentifierLine {
+    /// Unicode codepoints of the record before `text`.
+    pub start: u32,
+    /// The line, or a part of it around the name when it is longer than `excerpt_chars`.
+    pub text: String,
 }
 
 /// HTTP attributes are one JSON object. Keep a requested vector packed until
@@ -65,6 +111,9 @@ pub struct SearchHit {
     /// Orders hits only.
     pub score: f64,
     pub excerpt: Option<Excerpt>,
+    /// With `query_match` `identifier`: every line of the record that holds the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<IdentifierLine>>,
     /// A match in a returned field, with `fields.snippet` over HTTP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]

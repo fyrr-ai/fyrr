@@ -37,9 +37,24 @@ pub(super) fn tool_result(answer: Result<Value>) -> CallToolResult {
 impl ToolCall {
     /// The call of the MCP tool `name`, validated.
     pub(crate) fn parse(name: &str, args: Value) -> Result<Self, Refused> {
-        use fyrr_core::mcp::decode;
+        use fyrr_core::mcp::{RerankChoice, Retrieval, TermMatch, decode};
         let call = match name {
-            "search" => Self::Search(Box::new(QueryRequest::from(decode::<SearchInput>(args)?))),
+            "search" => {
+                let mut request = QueryRequest::from(decode::<SearchInput>(args)?);
+                // The tool has no arguments for what the lookup of a name needs.
+                if request.search.query_match == Some(TermMatch::Identifier)
+                    && request.search.queries.is_none()
+                {
+                    request.members.retrieval = Some(Retrieval::Lexical);
+                    request.members.group_documents = Some(false);
+                    request.members.rerank = Some(RerankChoice {
+                        enabled: Some(false),
+                        attribute: None,
+                        query: None,
+                    });
+                }
+                Self::Search(Box::new(request))
+            }
             "fetch" => Self::Fetch(decode(args)?),
             "list_filters" => Self::ListFilters(decode(args)?),
             "aggregate" => Self::Aggregate(Box::new(decode(args)?)),

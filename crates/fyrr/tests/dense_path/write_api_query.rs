@@ -3,7 +3,8 @@
 //! and multi-vector attributes.
 use super::mcp::{Mcp, body, error};
 use super::write_service::{
-    ADMIN_KEY, READ_KEY, RECALL_KEY, WRITE_KEY, Writer, configure, embed, secret, started, vector,
+    ADMIN_KEY, READ_KEY, RECALL_KEY, WRITE_KEY, Writer, configure, configured, embed, secret,
+    started, vector,
 };
 use super::write_service::{ask, invalid, paired};
 use super::*;
@@ -1482,7 +1483,14 @@ async fn identity_write_api_answers_sub_queries_with_their_own_filters_limits_an
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribute_on_storage() {
-    let (config, root, writer) = started("").await;
+    let (config, root, address) = configured("");
+    let keys = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "roles=['read','admin']\nreaders=['usr:x']",
+        "roles=['read','admin']\nreaders=['usr:x','usr:other']",
+        1,
+    );
+    std::fs::write(&config, keys).unwrap();
+    let writer = Writer::start(&config, &root, address).await;
     embed(&root, &["alpha", "bravo", "alpha beta"]);
     // `d` meets every condition below but the caller may not read it.
     let rows = [
@@ -1761,7 +1769,22 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
     let long = format!("whole whole {}", ".".repeat(600));
     let short = "πwhole whole_9 whole";
     let decoy = "GET target get_abc řget get2";
-    embed(&root, &["cache key", &long, short, decoy, "whole", "get"]);
+    let wide = format!("{} Render(3) {}", "č".repeat(599), ".".repeat(600));
+    let uses = format!("ř(Render)\r\nrender()\r\n  Render(1); Render(2)\nXRender\n{wide}");
+    let many = "Many\n".repeat(120);
+    embed(
+        &root,
+        &[
+            "cache key",
+            &long,
+            short,
+            decoy,
+            "whole",
+            "get",
+            &uses,
+            &many,
+        ],
+    );
     assert_eq!(
         writer
             .post(
@@ -1771,24 +1794,122 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
                     {"id": "allowed", "sections": sections, "readers": ["usr:x"]},
                     {"id": "earlier", "text": long, "readers": ["usr:x"]},
                     {"id": "later", "sections":[{"text":short},{"text":"whole","location":{"kind":"page","index":2}}],"readers":["usr:x"]},
-                    {"id": "decoy", "text": decoy, "readers": ["usr:x"]}
+                    {"id": "decoy", "text": decoy, "readers": ["usr:x"]},
+                    {"id": "uses", "text": uses, "readers": ["usr:x"]},
+                    {"id": "many-1", "text": many, "readers": ["usr:x"]},
+                    {"id": "many-2", "text": many, "readers": ["usr:x"]},
+                    {"id": "many-3", "text": many, "readers": ["usr:x"]}
                 ]})
             )
             .await
             .0,
         200
     );
-    // A readable 65th key means that absence has not been proved.
-    assert_eq!(
-        ask(&reader, request.clone()).await,
-        (400, json!({"error": "scan_limit_exceeded"}))
-    );
+    // Only the 64 records with another case were checked. The answer says so
+    // and where to go on, and the next page has the record.
+    let covers = |answer: &(u16, Value)| {
+        let found = &answer.1["identifier"];
+        let passed = found["next_cursor"]
+            .as_str()
+            .map(|c| c.split('.').next().unwrap());
+        (found["complete"].as_bool(), passed.map(str::to_owned))
+    };
+    let first = ask(&reader, request.clone()).await;
+    assert_eq!((first.0, roots(&first).len()), (200, 0));
+    assert_eq!(covers(&first), (Some(false), Some("64".into())));
+    assert_eq!(first.1["metadata"]["degraded"], json!(["lexical"]));
+    let after = |answer: &(u16, Value)| answer.1["identifier"]["next_cursor"].clone();
+    let mut second = request.clone();
+    second["cursor"] = after(&first);
+    let answer = ask(&reader, second.clone()).await;
+    assert_eq!(roots(&answer), ["allowed"]);
+    assert_eq!(covers(&answer), (Some(true), None));
+    // The cursor of another name, of a selection with fewer records, or of none.
+    let stale = (409, json!({"error": "stale_cursor"}));
+    for (field, value) in [
+        ("query", json!("cache_KEY")),
+        (
+            "filter",
+            json!({"field": "root_id", "op": "eq", "value": "short-1"}),
+        ),
+        (
+            "filter",
+            json!({"field": "root_id", "op": "eq", "value": "absent"}),
+        ),
+        ("cursor", json!("64")),
+    ] {
+        let mut other = second.clone();
+        other[field] = value;
+        assert_eq!(ask(&reader, other).await, stale, "{field}");
+    }
+    // More rights move records behind the cursor, in the same publication.
+    let wider = reader
+        .post(secret(RECALL_KEY), "dense-fixture/query", &second)
+        .await;
+    assert_eq!(wider, stale);
+    // A filter for a document the caller may not read answers like one for nothing.
+    for root in ["hidden", "absent"] {
+        let mut none = request.clone();
+        none["filter"] = json!({"field": "root_id", "op": "eq", "value": root});
+        let none = ask(&reader, none).await;
+        assert_eq!((roots(&none).len(), covers(&none)), (0, (Some(true), None)));
+    }
+    // Every line with the whole name; a part of the line that is too long.
+    let mut named = request.clone();
+    named["query"] = json!("Render");
+    let answer = ask(&reader, named).await;
+    let lines = answer.1["hits"][0]["lines"].as_array().unwrap();
+    let starts = [
+        0,
+        21,
+        uses.chars().count() - wide.chars().count() + 600 - 253,
+    ];
+    assert_eq!(lines.len(), 3);
+    for (line, start) in lines.iter().zip(starts) {
+        let text = line["text"].as_str().unwrap();
+        let span: String = uses
+            .chars()
+            .skip(start)
+            .take(text.chars().count())
+            .collect();
+        assert_eq!((&line["start"], text), (&json!(start), span.as_str()));
+    }
+    assert_eq!(lines[1]["text"], "  Render(1); Render(2)");
+    assert_eq!(lines[2]["text"].as_str().unwrap().chars().count(), 512);
+    assert_eq!(answer.1["hits"][0]["excerpt"]["text"], "ř(Render)");
+    // The MCP tool pages through the same lines. A page ends at 200 lines.
+    let mut arguments = json!({"query": "Many", "query_match": "identifier"});
+    for (want, next) in [
+        (&["many-1", "many-2"][..], Some("2".to_owned())),
+        (&["many-3"], None),
+    ] {
+        let answer = reader
+            .call(&secret(READ_KEY), 1, "search", arguments.clone())
+            .await;
+        let answer = (200, super::mcp::body(answer));
+        assert_eq!(roots(&answer), want);
+        assert_eq!(answer.1["hits"][0]["lines"].as_array().unwrap().len(), 120);
+        assert_eq!(covers(&answer), (Some(next.is_none()), next));
+        arguments["cursor"] = after(&answer);
+    }
+    let arguments = json!({"queries": ["a", "b"], "query_match": "identifier"});
+    let refused = reader.call(&secret(READ_KEY), 1, "search", arguments).await;
+    assert_eq!(refused["structuredContent"]["member"], "query_match");
+    // A page that left out lines makes no later page complete.
+    let mut page = request.clone();
+    page["query"] = json!("Many");
+    page["limit"] = json!(2);
+    page["cursor"] = after(&ask(&reader, page.clone()).await);
+    let last = ask(&reader, page).await;
+    assert_eq!(roots(&last), ["many-3"]);
+    assert_eq!(covers(&last), (Some(false), None));
     let mut page = request.clone();
     page["query"] = json!("cache_key");
     page["limit"] = json!(75);
     let partial = ask(&reader, page.clone()).await;
     assert_eq!(roots(&partial).len(), 63);
     assert_eq!(partial.1["metadata"]["degraded"], json!(["lexical"]));
+    assert_eq!(covers(&partial), (Some(false), Some("64".into())));
     page["query"] = json!("get");
     assert!(roots(&ask(&reader, page.clone()).await).is_empty());
     page["query"] = json!("whole");
@@ -1805,17 +1926,29 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
         let answer = ask(&reader, page.clone()).await;
         let count = page["limit"].as_u64().unwrap_or(50).min(3) as usize;
         assert_eq!(answer.1["hits"], json!(hits[..count]));
+        let next = (count < 3).then(|| count.to_string());
+        assert_eq!(covers(&answer), (Some(next.is_none()), next));
     }
     page["group_documents"] = json!(true);
     page["excerpt_chars"] = json!(1200);
     page["consistency"] = Value::Null;
     let grouped = ask(&reader, page).await;
     assert_eq!(roots(&grouped), ["earlier", "later"]);
+    // The second record of `later` holds the name, too.
+    assert_eq!(covers(&grouped), (Some(false), None));
     assert_eq!(grouped.1["hits"][0]["excerpt"]["text"], long);
     request["filter"] = json!({"field":"root_id", "op":"eq", "value":"allowed"});
-    let answer = ask(&reader, request).await;
+    let answer = ask(&reader, request.clone()).await;
     assert_eq!(roots(&answer), ["allowed"]);
     assert_eq!(answer.1["hits"][0]["excerpt"]["text"], line);
+    // A record of an earlier page lost the name, so the others moved up.
+    request["query"] = json!("Many");
+    request["filter"] = Value::Null;
+    request["cursor"] = after(&ask(&reader, request.clone()).await);
+    let changed = json!({"upserts": [{"id": "many-1", "text": "whole", "readers": ["usr:x"]}]});
+    let written = writer.post(WRITE_KEY, "dense-fixture", &changed).await;
+    assert_eq!(written.0, 200);
+    assert_eq!(ask(&reader, request).await, stale);
 }
 
 #[tokio::test]

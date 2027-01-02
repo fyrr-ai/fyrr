@@ -1,10 +1,12 @@
 use super::query::LexicalLane;
 use super::*;
 use crate::excerpt::FieldTerms;
+use crate::retrieval::CheckedText;
 use fyrr_core::attributes::analyzer::{Analyzer, Tokenizer};
 use fyrr_core::attributes::{AttributeType, attribute_index_name};
 use fyrr_core::limits::mcp::{MAX_FUZZY_TERM_CHARS, MAX_FUZZY_TERMS};
-use fyrr_core::mcp::Fuzziness;
+use fyrr_core::limits::{Json, digest_json};
+use fyrr_core::mcp::{Fuzziness, IdentifierMatches};
 use lance_index::scalar::{
     FullTextSearchQuery,
     inverted::{
@@ -604,7 +606,7 @@ impl PreparedReader {
     /// (the pin test records it); lift it when a newer Lance does.
     /// The terms of `queries` that take edits are bounded, over all attributes.
     pub(super) fn text_match(&self, args: &QueryRequest, queries: &[&str]) -> Result<TextMatch> {
-        if args.members.query_match == Some(TermMatch::Identifier) {
+        if args.search.query_match == Some(TermMatch::Identifier) {
             // Only simple token boundaries agree with the whole-name check.
             let analyzer = &self.published().settings().analyzer;
             if analyzer.tokenizer != Tokenizer::Simple
@@ -650,7 +652,7 @@ impl PreparedReader {
         }
         let mut text = TextMatch {
             all_terms: matches!(
-                args.members.query_match,
+                args.search.query_match,
                 Some(TermMatch::All | TermMatch::Identifier)
             ),
             attributes,
@@ -1446,26 +1448,73 @@ impl PreparedReader {
 
 /// A maximum of 1 MiB of record text (64 × 16 KiB), in BM25 and key order.
 pub(super) const IDENTIFIER_ROWS: usize = 64;
+/// A page ends after the record that brings it to this many lines.
+const IDENTIFIER_LINES: usize = 200;
+
+/// How many candidates the pages before this one passed, and whether they left
+/// out lines.
+pub(super) fn identifier_start(search: &SearchInput) -> Result<(usize, bool)> {
+    let Some(cursor) = &search.cursor else {
+        return Ok((0, false));
+    };
+    let mut parts = cursor.split('.');
+    let start = parts.next().and_then(|start| start.parse().ok());
+    let start = start.filter(|&start| start < fyrr_core::limits::mcp::MAX_LISTING_WINDOW as usize);
+    Ok((start.ok_or(StaleCursor)?, parts.next() == Some("1")))
+}
 
 impl PreparedReader {
-    /// Check admitted records in rank order before grouping. One extra key
-    /// distinguishes exhaustion from a bounded miss without taking its text.
+    /// The cursor after `passed`, the admitted candidates of all pages so far. It
+    /// fits only the same question on the same publication with the same rights
+    /// to them, so a page cannot miss a record that moved behind it.
+    fn identifier_cursor(
+        &self,
+        args: &QueryRequest,
+        passed: &[Candidate],
+        skipped: bool,
+    ) -> String {
+        let mut args = args.clone();
+        args.search.cursor = None;
+        let passed: Vec<_> = passed
+            .iter()
+            .map(|r| (&r.source, &r.root, r.row_id))
+            .collect();
+        let bound = (&self.manifest.publication_id, args, &passed, skipped);
+        let digest = digest_json(&bound, Json::Compact);
+        format!(
+            "{}.{}.{}",
+            passed.len(),
+            u8::from(skipped),
+            &digest["sha256:".len()..]
+        )
+    }
+
+    /// Check admitted records in rank order before grouping, after the cursor.
+    /// One extra key distinguishes exhaustion from a bounded miss without
+    /// taking its text.
     pub(super) async fn identifier_hits(
         &self,
         rows: &mut Vec<Candidate>,
         args: &QueryRequest,
         unresolved_tie: bool,
         degraded: &mut Vec<Lane>,
-    ) -> Result<Vec<(String, Excerpt)>> {
+    ) -> Result<(Vec<CheckedText>, IdentifierMatches)> {
         let query = args.search.query.as_deref().ok_or(InvalidArgument)?;
         let cap = args
             .search
             .excerpt_chars
             .unwrap_or(fyrr_core::limits::mcp::EXCERPT_CODEPOINTS);
         let limit = args.effective_limit() as usize;
+        let (offset, left_out) = identifier_start(&args.search)?;
         let candidates = std::mem::take(rows);
+        if let Some(cursor) = &args.search.cursor {
+            let passed = candidates.get(..offset).ok_or(StaleCursor)?;
+            if *cursor != self.identifier_cursor(args, passed, left_out) {
+                return Err(StaleCursor);
+            }
+        }
         // A tie beyond the index's fetch bound cannot prove which keys come first.
-        let mut count = candidates.len().min(IDENTIFIER_ROWS);
+        let mut count = candidates.len().min(offset + IDENTIFIER_ROWS);
         if unresolved_tie && let Some(last) = candidates.last() {
             count = candidates
                 .partition_point(|r| r.score > last.score)
@@ -1473,13 +1522,14 @@ impl PreparedReader {
         }
         let mut seen = HashSet::new();
         let mut matches = Vec::new();
-        let mut start = 0;
+        let (mut lines, mut skipped, mut full) = (0, left_out, false);
+        let mut next = offset;
         for stop in [4, 16, IDENTIFIER_ROWS] {
-            let end = stop.min(count);
-            if start == end {
+            let end = count.min(offset + stop);
+            if full || next >= end {
                 break;
             }
-            let page = &candidates[start..end];
+            let page = &candidates[next..end];
             let ids_to_read: Vec<_> = page.iter().map(|r| r.row_id).collect();
             let batch = self
                 .rows_by_id(&ids_to_read, &[TextMatch::TEXT], PublicationInvalid)
@@ -1489,29 +1539,42 @@ impl PreparedReader {
             }
             let texts = strings(&batch, TextMatch::TEXT)?;
             for (i, row) in page.iter().enumerate() {
+                next += 1;
                 let text = texts.value(i);
-                if let Some(excerpt) = crate::excerpt::identifier(text, query, cap)
-                    && (args.members.group_documents == Some(false)
-                        || seen.insert((&row.source, &row.root)))
+                let Some(found) = crate::excerpt::identifier(text, query, cap) else {
+                    continue;
+                };
+                if args.members.group_documents != Some(false)
+                    && !seen.insert((&row.source, &row.root))
                 {
-                    rows.push(Candidate {
-                        lexical: Some(row.score),
-                        ..row.clone()
-                    });
-                    matches.push((text.to_owned(), excerpt));
-                    if matches.len() == limit {
-                        return Ok(matches);
-                    }
+                    skipped = true;
+                    continue;
+                }
+                rows.push(Candidate {
+                    lexical: Some(row.score),
+                    ..row.clone()
+                });
+                lines += found.1.len();
+                matches.push((text.to_owned(), found));
+                full = matches.len() == limit || lines >= IDENTIFIER_LINES;
+                if full {
+                    break;
                 }
             }
-            start = end;
         }
-        if candidates.len() > count || unresolved_tie {
-            if matches.is_empty() {
-                return Err(ScanLimitExceeded);
-            }
+        let more = candidates.len() > next || unresolved_tie;
+        if more && !full {
             degraded.push(Lane::Lexical);
         }
-        Ok(matches)
+        let goes_on =
+            more && next > offset && next < fyrr_core::limits::mcp::MAX_LISTING_WINDOW as usize;
+        // Hits past `text_hits` show no line.
+        let silent = args
+            .search
+            .text_hits
+            .is_some_and(|n| matches.len() > n as usize);
+        skipped |= silent || (more && !goes_on);
+        let cursor = goes_on.then(|| self.identifier_cursor(args, &candidates[..next], skipped));
+        Ok((matches, IdentifierMatches::new(skipped, cursor)))
     }
 }

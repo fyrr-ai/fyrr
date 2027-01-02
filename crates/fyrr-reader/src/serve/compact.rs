@@ -7,8 +7,8 @@
 use std::fmt::Write;
 
 use fyrr_core::mcp::{
-    AggregateOutput, FetchOutput, FetchedDocument, FilterStatus, FilterValues, Lane,
-    ListFiltersOutput, Member, ResponseMetadata, SearchHit, SearchOutput,
+    AggregateOutput, FetchOutput, FetchedDocument, FilterStatus, FilterValues, IdentifierMatches,
+    Lane, ListFiltersOutput, Member, ResponseMetadata, SearchHit, SearchOutput,
 };
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::Value;
@@ -95,6 +95,12 @@ pub(crate) fn format_search_hit(rank: usize, hit: &SearchHit) -> String {
         hit.record_uri.as_deref().unwrap_or(&hit.source_uri)
     );
 
+    if let Some(lines) = &hit.lines {
+        for line in lines {
+            let _ = write!(out, "\n{}", line.text);
+        }
+        return out;
+    }
     let body = hit
         .content
         .as_deref()
@@ -116,6 +122,18 @@ pub(crate) fn format_search_notices(output: &SearchOutput) -> String {
             "truncated: hits_dropped={}, text_dropped={}",
             truncated.hits_dropped, truncated.text_dropped
         ));
+    }
+    if let Some(IdentifierMatches {
+        complete,
+        next_cursor,
+        note,
+    }) = &output.identifier
+    {
+        notices.push(format!("complete: {complete}"));
+        if let Some(cursor) = next_cursor {
+            notices.push(format!("next_cursor: {cursor}"));
+        }
+        notices.push(note.clone());
     }
     append_metadata_notices(&output.metadata, &mut notices);
     if notices.is_empty() {
@@ -385,6 +403,7 @@ mod tests {
                 head_only: false,
                 highlights: None,
             }),
+            lines: None,
             content: None,
             attributes: None,
             snippet: None,
@@ -416,6 +435,7 @@ mod tests {
                 hits_dropped: 2,
                 text_dropped: 1,
             }),
+            identifier: None,
             metadata: ResponseMetadata {
                 degraded: vec![Lane::Dense],
                 stale_version: true,
@@ -438,12 +458,32 @@ mod tests {
 
     #[test]
     fn compact_empty_search_fetch_filters_aggregate_and_errors() {
-        let empty = SearchOutput {
+        let mut empty = SearchOutput {
             hits: Vec::new(),
             truncated: None,
+            identifier: None,
             metadata: metadata(),
         };
         assert_eq!(format_search(&empty), "No matching documents.");
+        // Every line of a name lookup, and where to go on.
+        let mut named = hit("a.py", None, Some("x = čaj()"));
+        named.lines = Some(
+            ["x = čaj()", "    return čaj"]
+                .map(|text| fyrr_core::mcp::IdentifierLine {
+                    start: 0,
+                    text: text.into(),
+                })
+                .into(),
+        );
+        empty.hits.push(named);
+        empty.identifier = Some(IdentifierMatches::new(false, Some("cur-1".into())));
+        let text = format_search(&empty);
+        assert!(
+            text.contains(
+                "\nx = čaj()\n    return čaj\ncomplete: false; next_cursor: cur-1; Matches by name"
+            ),
+            "{text}"
+        );
 
         let fetched = FetchOutput {
             documents: vec![FetchedDocument {
