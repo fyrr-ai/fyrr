@@ -1,0 +1,37 @@
+# A private finding that cites a whole file is withheld after any edit of it, also
+# of a function that the finding is not about.
+storage = ["local"]
+snapshot = false
+
+[fixture]
+documents = 0
+sources = false
+
+[fixture.git]
+"čaj 1.py" = "@retry(1)\ndef nalij(): pass\n\ndef pij(): pass\n"
+
+[[step]]
+name = "init"
+host = "git"
+run = ["init"]
+want = 0
+
+[[step]]
+name = "save file"
+host = "git"
+run = ["remember", "--id", "0123456789abcdef0123456789abcdef"]
+stdin = { text = "Brew it once", reason = "test", evidence_refs = ["čaj 1.py"] }
+want = 0
+
+[[step]]
+name = "recall file"
+host = "git"
+run = ["recall", "0123456789abcdef0123456789abcdef"]
+want = 0
+
+[[step]]
+name = "edited file"
+host = "git"
+files = { "git/čaj 1.py" = "@retry(1)\ndef nalij(): pass\n\ndef pij(): return 1\n" }
+run = ["recall", "0123456789abcdef0123456789abcdef"]
+want = 1

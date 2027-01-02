@@ -169,7 +169,7 @@ fn main() -> ExitCode {
             )
     });
     let command = command.mut_subcommand("recall", |command| {
-        command.arg(clap::arg!(--"same-evidence" "Show your local findings that cite the same files and contents, with the file paths (full build only)"))
+        command.arg(clap::arg!(--"same-evidence" "Show your local findings that cite the same files or declarations with the same contents, and those citations (full build only)"))
     });
     let mut matches = match command.try_get_matches() {
         Ok(matches) => matches,

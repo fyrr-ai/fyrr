@@ -73,7 +73,7 @@ pub fn read_local(argv: &[&str], id: Option<&str>, local: impl FnOnce(Value) -> 
     if id.is_some_and(|id| !valid_id(id)) {
         return fail(exit::USAGE, "invalid_input");
     }
-    Command::show(local(json!({"id":id, "argv":argv, "body":null})))
+    Command::show_local(local(json!({"id":id, "argv":argv, "body":null})))
 }
 
 impl Command {
@@ -153,7 +153,7 @@ impl Command {
         let Some(request) = self.request() else {
             return fail(exit::USAGE, "invalid_input");
         };
-        Self::show(local(request))
+        Self::show_local(local(request))
     }
 
     pub fn run(&self) -> ExitCode {
@@ -175,6 +175,16 @@ impl Command {
             return fail(exit::FAILURE, "runner_unavailable");
         };
         Self::show(reply)
+    }
+
+    /// Only a local reply can say why a cited declaration is refused.
+    #[cfg(feature = "writer-support")]
+    fn show_local(reply: Value) -> ExitCode {
+        if reply.get("declaration").is_none() {
+            return Self::show(reply);
+        }
+        _ = writeln!(std::io::stderr(), "{reply}");
+        ExitCode::from(exit::FAILURE)
     }
 
     fn show(reply: Value) -> ExitCode {
