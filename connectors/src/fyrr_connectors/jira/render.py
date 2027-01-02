@@ -59,7 +59,17 @@ def issue_attributes(issue) -> tuple[str, ...]:
     )
 
 
-def document(identity, project, issue, comments, context, targets=(), dynamic=False, groups=()):
+def document(
+    identity,
+    project,
+    issue,
+    comments,
+    context,
+    targets=(),
+    dynamic=False,
+    groups=(),
+    accounts_for_team=(),
+):
     fields = issue["fields"]
     uri = identity.site + "/browse/" + issue["key"]
     sections = []
@@ -122,6 +132,15 @@ def document(identity, project, issue, comments, context, targets=(), dynamic=Fa
             target = next((item for item in targets if item[0] == comment.id), None)
             if target is None:
                 readers = ()
+            elif project.simplified:
+                from .permissions import team_comment
+
+                # Only tokens also granted by both access feeds can read this section.
+                readers = tuple(
+                    "grp:"
+                    + team_comment(identity.cloud, project.id, int(issue["id"]), target[1:], u)
+                    for u in accounts_for_team
+                )
             else:
                 from .permissions import policy_token
 

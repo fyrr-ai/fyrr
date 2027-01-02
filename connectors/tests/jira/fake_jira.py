@@ -46,6 +46,8 @@ class FakeJira:
         self.groups = {}
         self.roles = {}
         self.schemes = {}
+        self.access = {}
+        self.anonymous = set()
         self.levels = {}
         self.applications = []
         self.user("U001")
@@ -102,6 +104,9 @@ class FakeJira:
 
     def browse(self, project, holder):
         self.schemes[project] = [{"permission": "BROWSE_PROJECTS", "holder": holder}]
+
+    def set_access(self, account, projects, issues):
+        self.access[account] = (set(projects), set(issues))
 
     def issue(self, identity, project=1, **fields):
         self.clock += 1
@@ -292,6 +297,20 @@ class FakeJira:
             return {"deploymentType": "Cloud", "baseUrl": self.site}
         if path == "/project/search":
             return self.project_search(params)
+        if path == "/mypermissions":
+            assert params["permissions"] == "BROWSE_PROJECTS"
+            public = int(params["projectId"]) in self.anonymous
+            return {"permissions": {"BROWSE_PROJECTS": {"havePermission": public}}}
+        if path == "/permissions/check":
+            [query] = body["projectPermissions"]
+            assert query["permissions"] == ["BROWSE_PROJECTS"]
+            projects, issues = self.access.get(body["accountId"], (set(), set()))
+            answer = {
+                "permission": "BROWSE_PROJECTS",
+                "projects": sorted(projects.intersection(query["projects"])),
+                "issues": sorted(issues.intersection(query["issues"])),
+            }
+            return {"projectPermissions": [answer]}
         if path == "/search/jql":
             return self.search(body)
         parts = path.strip("/").split("/")
@@ -378,8 +397,12 @@ class FakeJira:
         if "/rest/api/3" in path:
             path = path.split("/rest/api/3", 1)[1]
         self.requests.append((method, path, copy.deepcopy(body or params)))
-        if path != "/_edge/tenant_info" and auth != "Bearer " + self.token:
+        if path == "/mypermissions":
+            assert auth is None and method == "GET"
+        elif path != "/_edge/tenant_info" and auth != "Bearer " + self.token:
             return 401, {}, {}
+        if path == "/permissions/check":
+            assert method == "POST"
         fault = next((v for v in self.faults if v[0] == path and v[2]), None)
         if fault:
             fault[2] -= 1

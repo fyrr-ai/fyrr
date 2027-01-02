@@ -118,13 +118,20 @@ class Client:
                     ValueError("jira_response_invalid"),
                     redirects=(302, 303),
                 )
-            body = _http.json_response(
-                response,
-                _retry,
-                ApiError,
-                _http.MAX_RESPONSE,
-                lambda status, code: ApiError(code, status),
-            )
+            # A duplicate key must never replace a Browse decision.
+            if response.status_code == 200 and url.endswith(
+                ("/mypermissions", "/permissions/check")
+            ):
+                raw = _http.read_body(response, _http.MAX_RESPONSE, ApiError("response_limit"))
+                body = _http.strict_json(raw, ValueError("jira_response_invalid"))
+            else:
+                body = _http.json_response(
+                    response,
+                    _retry,
+                    ApiError,
+                    _http.MAX_RESPONSE,
+                    lambda status, code: ApiError(code, status),
+                )
             if isinstance(body, _http.Retry):
                 if body.wait is not None:
                     self._pause(body.wait)
@@ -151,6 +158,32 @@ class Client:
                 except (KeyError, ValueError):
                     raise ApiError("rate_header_invalid") from None
             return body
+
+    def check_browse(self, account, projects, issues):
+        query = {"permissions": ["BROWSE_PROJECTS"], "projects": projects, "issues": issues}
+        body = {"accountId": account, "projectPermissions": [query]}
+        answer = self.call("/permissions/check", method="POST", body=body)
+        rows = answer.get("projectPermissions") if isinstance(answer, dict) else None
+        if (
+            not isinstance(rows, list)
+            or len(rows) != 1
+            or not isinstance(rows[0], dict)
+            or rows[0].get("permission") != "BROWSE_PROJECTS"
+        ):
+            raise ValueError("jira_policy_catalog_invalid")
+
+        def granted(key):
+            values = rows[0].get(key)
+            if (
+                not isinstance(values, list)
+                or any(type(v) is not int for v in values)
+                or len(set(values)) != len(values)
+                or not set(values).issubset(query[key])
+            ):
+                raise ValueError("jira_policy_catalog_invalid")
+            return set(values)
+
+        return granted("projects"), granted("issues")
 
     def search(self, jql, *, reconcile=()):
         token = None
