@@ -133,9 +133,9 @@ rounds in which one arm is ahead, and needs for example 11 to 0, 14 to 1 or 17 t
    more `wrong` results.
 2. **fyrr helps** if it has significantly more `right` results.
 3. Compare time and price only over rounds in which both arms are right. A difference counts
-   if one arm is lower in significantly more rounds and the median ratio is at most 0.7 or at
-   least 1.4. **fyrr helps** if one is lower and the other not higher. **fyrr hurts** if one is
-   higher and the other not lower.
+   if one arm is lower in significantly more rounds by the exact sign test and the median
+   ratio is at most 0.7 or at least 1.4. **fyrr helps** if one is lower and the other not
+   higher. **fyrr hurts** if one is higher and the other not lower.
 4. Everything else is **unclear**. Twenty rounds never show that two arms are equal.
 
 There is one series of 20 rounds and no second one. Publish all sessions.
@@ -176,9 +176,10 @@ Nothing has been spent. **The owner has not approved this run.** The approval of
 was for the comparison with `rg` and Git alone, at about $34. Until the owner approves the
 numbers below, nothing runs, also no smoke check.
 
-$0.17 per session ($0.06 to $0.33) comes from the mean tokens of
-[Loom's published sessions](https://github.com/ClickHouse/loom/tree/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/bench/results)
-and the prices of [Claude](https://platform.claude.com/docs/en/about-claude/pricing) and
+$0.17 per session comes from the mean tokens of the variant `without` in
+`agent_clickhouse_work.jsonl` of [Loom's published sessions](https://github.com/ClickHouse/loom/tree/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/bench/results).
+The same variant in `agent_conceptual_ab.jsonl` gives the low end, $0.06, and in
+`agent_clickhouse_multihop.jsonl` the high end, $0.33. The prices are those of [Claude](https://platform.claude.com/docs/en/about-claude/pricing) and
 [GPT](https://developers.openai.com/api/docs/pricing) on 2 January 2027.
 
 | | Sessions | Cost |
@@ -224,8 +225,9 @@ client of tasks 3 and 4, so that it cannot read the first one's conversation. Mo
 **Data and keys.** All data and repositories are synthetic, also because Loom runs their build
 steps without a sandbox. A session's container holds the login to its model and no other key,
 no server's `.env` and no token that pushes the repositories. Connect it to the throwaway fyrr
-or Loom server over a Docker network of their own, never with `--network host`. Delete the
-servers and keys after the run.
+or Loom server over a Docker network of their own, never with `--network host`. Of Loom's
+containers, only `loom` joins that network, not its databases. Delete the servers and keys
+after the run.
 
 The key for that task is in a proxy, `caddy:2-alpine`, which runs with `--network
 container:NAME` of the server. Set `SERVER` to the server's loopback address and port. It

@@ -1,0 +1,21 @@
+kind	record	near	question
+fact	The courier collects parcels from the rear dock at six in the morning.	The courier leaves spare pallets at the front gate on Fridays.	When do shipments get picked up?
+fact	Refunds above 500 euros need a second signature from finance.	Refunds in a foreign currency are paid by bank transfer only.	Who else must approve giving back a large amount of money?
+fact	Badges stop working after ninety days without use.	Badges carry a photo and the number of the building.	How long until an idle entry card expires?
+fact	The kitchen freezer must stay below minus twenty degrees.	The kitchen oven is cleaned every second Sunday.	How cold should we keep ice cream?
+fact	Interns may read customer files only in the company of an employee.	Interns get a laptop and a locker on the first day.	Can a trainee look at client records alone?
+document	Guide: hold the blue button for ten seconds to bring the printer back to its factory state.	Guide: pull the green lever to release a sheet that is stuck in the printer.	How do I reset the machine that puts ink on paper?
+document	Handbook: employees who fall ill inform their team lead before nine.	Handbook: employees who move house inform payroll within a week.	Whom should I call when I am sick, and until what time?
+document	Manual: the night backup keeps thirty copies and deletes the oldest.	Manual: the night shift locks both gates and arms the alarm.	How far into the past can we restore our data?
+document	Checklist: unplug the espresso maker and close the shutters when you are the last to go home.	Checklist: water the plants and air the rooms when you come in first.	What has to be done to the coffee appliance at the end of an evening?
+document	Contract: the supplier pays a penalty for every day that the goods come late.	Contract: the supplier insures the goods until they reach our warehouse.	What happens if the vendor misses a delivery date?
+incident	Incident: the website was down for two hours because the certificate had run out.	Incident: the website was slow for two days because a disk was almost full.	Which outage did an expired TLS credential lead to?
+incident	Incident: customers were billed twice after a worker repeated a timed-out payment.	Incident: customers saw old prices after a worker skipped the nightly import.	Why did buyers get charged double?
+incident	Incident: mice chewed through the cable of the second elevator.	Incident: rain came through the roof above the second elevator.	What animal damage stopped the lift?
+incident	Incident: a wrong time zone sent all reminders one hour early in March.	Incident: a wrong template sent all reminders without a subject in June.	Which alerts fired too soon when the clocks changed?
+incident	Incident: the warehouse lost its stock counts when someone restarted the database during a migration.	Incident: the warehouse printed labels twice when someone replaced the scanner.	How did our inventory numbers vanish?
+decision	Decision: we write new services in Go, since the team can hire for it.	Decision: we host new services in Frankfurt, since most users live nearby.	Which programming language do fresh backends use?
+decision	Decision: meetings are banned on Wednesdays so that people can concentrate.	Decision: meetings start five minutes late so that people can change rooms.	On which weekday is nobody allowed to schedule a call?
+decision	Decision: we dropped the mobile app because fewer than one percent opened it.	Decision: we kept the newsletter because a third of the readers buy something.	Why is there no longer software for phones?
+decision	Decision: passwords are replaced by hardware keys for every administrator.	Decision: passwords of shared accounts live in the vault of the platform team.	What do superusers sign in with nowadays?
+decision	Decision: old invoices move to cheap storage after seven years.	Decision: old laptops go to a local school after four years.	Where do we archive ancient bills?

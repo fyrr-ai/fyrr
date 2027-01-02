@@ -34,9 +34,11 @@ FILES: dict[str, str | bytes] = {
 
 
 @contextmanager
-def instance(folder, source="", *, binary=None, calls=None):
+def instance(folder, source="", *, binary=None, calls=None, env=None):
+    """A caller that passes its own `env` can read the keys from it."""
     port, admin, second_port = free_addresses(3)
-    env = dict(os.environ, VIRTUAL_ENV=str(ROOT / "connectors/.venv"))
+    env = {} if env is None else env
+    env.update(os.environ, VIRTUAL_ENV=str(ROOT / "connectors/.venv"))
     for name in ("HASH", "ENC", "ADMIN", "WRITE", "A", "B"):
         env[name] = ("fyrr_key_" if name in ("WRITE", "A", "B") else "") + secrets.token_hex(32)
     config = folder / "config.toml"
@@ -76,6 +78,7 @@ user_requests_per_minute=10000
 """)
     command = [Path(binary or sys.argv[1]).resolve(), "--config", config]
     processes = ExitStack()
+    running = {}
 
     def cli(*args):
         return subprocess.check_output([*command, "writer", *args], env=env, text=True)
@@ -89,6 +92,8 @@ user_requests_per_minute=10000
             process.wait()
 
     def start(role, reader_binary=None):
+        if (role, reader_binary) in running:  # A second start is a restart.
+            stop(running[role, reader_binary])
         cmd, address = command, port
         if reader_binary:
             address = second_port
@@ -99,6 +104,7 @@ user_requests_per_minute=10000
             cmd = [Path(reader_binary).resolve(), "--config", second]
         args = [role, "serve"] + (["--jobs", "1"] if role == "writer" else [])
         process = subprocess.Popen([*cmd, *args], env=env, stdout=subprocess.DEVNULL)
+        running[role, reader_binary] = process
         processes.callback(stop, process)
         return partial(post, address=address)
 
