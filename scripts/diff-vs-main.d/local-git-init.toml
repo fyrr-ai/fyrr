@@ -46,3 +46,13 @@ name = "withdrawn"
 host = "git"
 run = ["recall", "0123456789abcdef0123456789abcdef"]
 want = 1
+
+# Once main has no local index, drop these and make the `want` of the search 78.
+[[expect]]
+match = '^init \| (report\[\d\]: .*|(request|requests by kind) (GET|HEAD|LIST|PUT) .*: \d+ -> 0)$'
+why = "setup builds no index and names findings instead"
+
+[[expect]]
+match = '^search \| (exit: 0 -> 78|messages: \[\] -> -|messages\[0\]: - -> "error: configuration_invalid"|report: - -> \[\]|report\[0\]: .* -> -|(request|requests by kind) (GET|HEAD) .*: \d+ -> 0)$'
+why = "a search needs a configured reader"
+required = true
