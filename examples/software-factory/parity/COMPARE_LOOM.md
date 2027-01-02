@@ -10,8 +10,8 @@ Git. **Not run yet.** Part of [#2249](https://github.com/fyrr-ai/fyrr/issues/224
 - **Part A, frozen:** Loom is a third arm in the eight agent tasks of the
   [first comparison](COMPARE_GIT.md). They were chosen to test fyrr, before this list existed,
   and cover 6 rows.
-- **Part B, an inventory and not frozen yet:** nine checks by a program, without an agent or a
-  language model, cover 14 rows.
+- **Part B:** nine checks by a program, without an agent or a language model, cover 14 rows.
+  [Five of them](#the-first-five-checks) have their inputs and graders, four do not yet.
 - **Cost:** part A is 200 of 600 sessions, about $34 of [$102](COMPARE_GIT.md#cost), and Loom's
   own model calls. Part B calls no paid model, so it costs $0 and time on one machine.
 
@@ -77,7 +77,7 @@ access control is available.
 | --- | --- | --- |
 | **find** | 200 short facts, documents, incidents and decisions, written over the API. 40 questions from a new process after a restart, half of them without a word of the answer | The one right record is among the first five |
 | **access** | Two people with a key each, and 10 records for each. Then one loses the access | Each finds only their own records, and nothing after the delay that the product documents |
-| **erase** | One of 100 records is erased | Search, read, history and the files on disk no longer hold it, also after a restart |
+| **erase** | One of 100 records is erased | Search, read, history and the files on disk no longer hold its text, and the files no longer hold its ID, also after a restart |
 | **served** | 20 reads by two people | The product's log names exactly the records that each was given |
 | **code** | One small public repository for each of the 11 languages in row 16. Five functions in each, asked over the API without a checkout | The exact file and line of the definition and of each call |
 | **lesson** | Five lessons each on a function that then stays, moves, moves with a new name, is edited or is deleted | The first three come back and name the function's place now. The last two come back with a warning or not at all |
@@ -85,10 +85,8 @@ access control is available.
 | **reviews** | 10 merged pull requests with 30 review comments | All comments on one file, asked for by its path |
 | **offline** | 10 questions each of **find** and **code**, after everything is indexed and the network is cut. Loom is ahead in indexing code without a network | The same answers as before |
 
-- **Known before the run:** fyrr loses the renamed functions in **lesson**. The owner dropped
-  that from #2453. fyrr will probably also lose some languages and calls in **code**.
-- **Baseline:** a script of at most ten lines with `rg`, Git, `gh` and file permissions for each
-  check. Where it has no way to do it, its result is `none`, and that is no win for the others.
+- **Baseline:** a short script with `rg`, Git, `gh` and file permissions for each check. Where it
+  has no way to do it, its result is `none`, and that is no win for the others.
 - **Setup:** each product as it documents it, with a local embedding model. For Loom and Loom
   Lite, set `LOOM_LLM_PROVIDER=none` and `LOOM_ADOPTION_TELEMETRY_ENABLED=false` before the first
   start. All data is synthetic, and keys follow the same rules as in part A.
@@ -97,6 +95,83 @@ access control is available.
 - **Freeze:** the pull request that brings the inputs, graders and baseline scripts freezes them
   before any session of part A. Each grader must refuse an empty and a wrong answer. A check
   that is dropped or changed there stays in this table with the reason.
+
+### The first five checks
+
+[`program_checks.py`](program_checks.py) holds the inputs, graders and arms of **find**,
+**access**, **erase**, **code** and **lesson**. It prints N of M and every question:
+
+```sh
+python3 examples/software-factory/parity/program_checks.py base lesson /tmp/lesson
+```
+
+The arm is `base`, `fyrr` or `loom`. `base access` needs Docker, and `code` clones from GitHub.
+fyrr needs the environment of `connectors/` and a full binary in `FYRR_BINARY`.
+
+**No call of the Loom arm has been tried.** They follow the [reference][operations] of the
+commit above, and Loom was never installed or started. Trying them may show mistakes in the
+arm. Repair those, but not the inputs and graders.
+
+Trial runs on 2 January 2027 tested the arms. They are not the result of the comparison. fyrr
+is `main` at `3578ac94d` with local storage. Only **erase** ran on `d1fcbd488`, three commits
+earlier:
+
+| Check | `rg` and Git | fyrr | What fyrr lost |
+| --- | ---: | ---: | --- |
+| **find** | 21 of 40 | 21 of 40 | 19 questions without a word of the answer. It ran without an embedding model, which the run needs |
+| **access** | 20 of 20 | 20 of 20 | |
+| **erase** | 10 of 10 | 6 of 8 | The ID of the erased record [stays on disk](#what-fyrr-loses) |
+| **code** | 106 of 110 | 50 of 110 | [See below](#what-fyrr-loses) |
+| **lesson** | 25 of 25 | 15 of 25 | [See below](#what-fyrr-loses) |
+
+Silence wins nothing. **erase** counts a place only if the same look found all 100 records
+there before, and **lesson** counts a lesson only if it came back before the change. So a scan
+that cannot read a product's files fails instead of passing.
+
+What the checks fix beyond the table above:
+
+- **find:** each of the 20 questions without a common word of four or more letters has a second
+  record on its subject that does not answer it. The other 160 records differ only in service,
+  setting and kind. `rg` counts the question's words in each record and returns the best five.
+- **access:** in fyrr, a change of the documents' `readers` takes the access. In Loom, it is the
+  grant on a namespace.
+- **erase:** the places are search, read, history, disk and the ID on disk, each after the
+  documented delay and after a restart. The ID counts on its own, because it can name a person.
+  fyrr serves no earlier version, so it has no history to read and 8 places.
+  Its `purge_window` is 61 minutes, because the shortest is just over an hour.
+- **code:** a definition and the calls count as one answer each, so 110 for 55 functions. In the
+  order of the SHA-256 of their names, these are the first five functions of each repository
+  outside its tests with one definition, 3 to 12 mentions in its language and a call. One
+  definition makes them easy for `rg`. The check asks if a product can do it without a checkout.
+  Constructors, overrides, names without a parameter list and uses in Markdown are left out.
+  An agent read each line in [`code.tsv`](code.tsv), and none comes from a product. A
+  declaration or call over several lines may be reported at any of them up to the name.
+- **code, calls:** `rg` and fyrr return lines of text, so the same regular expression tells
+  calls from comments for both. Loom names calls itself. An arm may not search a file's text on
+  its own.
+- **lesson:** two of the five functions that stay get a new line elsewhere in their file.
+
+#### What fyrr loses
+
+- **The ID of a deleted document stays on disk.** Its text is gone from every file. The version
+  that maintenance writes after the purge window still has a marker row with the ID, and so has
+  an index. [A page on DuckDB](../../../docs/duckdb.md) names the row, but the [section on
+  deletes](../../../docs/operations.md#what-a-delete-leaves-and-until-when) speaks only of the
+  text. To repeat it, run `fyrr erase`, which takes 62 minutes.
+- **A lesson is withheld when its function moves to another file**, with or without a new name.
+  That loses all ten that move. #2453 covers the move. The owner dropped the rename. To repeat
+  it, run `fyrr lesson`, or `fyrr remember` with `shop/pay.py:charge` in `evidence_refs`, move
+  `charge` to another file and run `fyrr recall`. The arm cites the function. If it cites the
+  whole file, two of the five functions that stay are lost too.
+- **Definitions in seven languages:** `fyrr context read` answers `unsupported_language` for
+  C++, Java, C#, PHP, Kotlin, Swift and Scala. That is 35 of the 37 lost definitions.
+- **One long signature hides a whole file.** The other two are in `serializer.py` of
+  `itsdangerous`. If one Python function has more than 768 bytes between `def` and its first
+  statement, comments included, every name in the file answers `incomplete`. To repeat it,
+  index a file with a comment of 800 characters below a `def`. With 700 it works.
+- **The identifier search shows one line for each record.** A second call in the same function
+  is missing, and so is a call below a comment or an import with the name. This costs 21 of 55
+  answers about calls. Two more hold calls of other functions with the same name.
 
 ## The Loom arm in part A
 
@@ -116,7 +191,8 @@ each task and round.
 - **Plugins:** both at 1.2.858, added with `plugin marketplace add PATH` from a checkout of
   the commit above. The installer would take the newest ones. Turn on
   [conversation recording][connect]. The plugins expect `http://localhost:7777`. Give them
-  the address of [the proxy](COMPARE_GIT.md#for-the-operator): `LOOM_BASE_URL` for Claude Code,
+  the address of [the proxy](COMPARE_GIT.md#for-the-operator), without its `Authorization` line in
+  the tasks without a login, because Loom must not get an empty header: `LOOM_BASE_URL` for Claude Code,
   the [entry in `config.toml`][codex] for Codex, and `~/.loom/config.json` for the hooks of both.
 - **Code:** the Docker installation refuses to add a repository from a client. List them in
   [`LOOM_CODE_REPOS_JSON`][repos], and run `loom code init` and then `loom code backfill
@@ -147,6 +223,7 @@ follow to billing/cards.py.
 [codex]: https://github.com/ClickHouse/loom/blob/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/docs/features/integrations/codex.md#the-server
 [repos]: https://github.com/ClickHouse/loom/blob/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/docs/operations/code-index-operations.md#configure-the-entry
 [groups]: https://github.com/ClickHouse/loom/blob/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/docs/features/code-index/repository-groups.md
+[operations]: https://github.com/ClickHouse/loom/blob/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/docs/reference/operations.md
 [loom]: https://github.com/ClickHouse/loom/tree/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d
 [readme]: https://github.com/ClickHouse/loom/blob/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/README.md#what-loom-is-for
 [index]: https://github.com/ClickHouse/loom/blob/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/docs/use-cases/index.md
