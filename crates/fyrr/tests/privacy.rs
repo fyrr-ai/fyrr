@@ -465,7 +465,8 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         fs::write(many.join(format!("{n}.txt")), "filler\n").unwrap();
     }
     // The 4096-byte section limit falls inside the long word.
-    let line = "čaj ".repeat(818) + "orangenectarine apple\n";
+    let tea = "čaj ".repeat(818);
+    let line = format!("{tea}orangenectarine apple {}kiwano\n", &tea[..500]);
     fs::write(many.join("64.txt"), line).unwrap();
     run_git(&repo, &["add", "many"]);
     commit(&repo);
@@ -639,6 +640,9 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         let answer: fyrr_core::mcp::SearchOutput = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(answer.hits.len(), hits, "{term}");
     }
+    // The whole query is after the first 240 characters, one word of it before.
+    #[cfg(target_os = "linux")]
+    assert!(terminal("čaj kiwano").contains("čaj kiwano"));
 
     // Edited and deleted files leave the candidates before ranking, so the
     // next match takes the only place. Nothing new is published for an edit.

@@ -9,7 +9,7 @@ use clap::{Args, Subcommand};
 use fyrr_core::config::{LoadedConfig, ProcessEnvironment, Severity};
 use fyrr_core::exit;
 use fyrr_core::http_api::{Object, QueryRequest};
-use fyrr_core::mcp::{OutputMode, SearchHit, SearchOutput};
+use fyrr_core::mcp::{Excerpt, OutputMode, SearchHit, SearchOutput};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::process::ExitCode;
@@ -317,6 +317,45 @@ pub(crate) fn title(hit: &SearchHit) -> &str {
         .unwrap_or(&hit.root_id)
 }
 
+/// Up to 240 characters of a passage, from its beginning. If the match that a
+/// local hit cites ends later, from up to 80 characters before that match, or
+/// fewer if a long match needs the room.
+fn preview(excerpt: &Excerpt) -> String {
+    let text = excerpt.text.trim_end();
+    let skip = |from: usize, chars: usize| {
+        let next = text[from..].char_indices().nth(chars);
+        next.map_or(text.len(), |(i, _)| from + i)
+    };
+    let cited = excerpt.highlights.as_deref().and_then(<[_]>::first);
+    let [from, to] = cited.map_or([0; 2], |range| {
+        range.map(|at| skip(0, at.saturating_sub(excerpt.start) as usize))
+    });
+    let mut start = text.len() - text.trim_start().len();
+    let mut end = skip(start, 240);
+    if to > end {
+        let room = 240_usize.saturating_sub(text[from..to].chars().count());
+        let before = text[..from].char_indices().rev().take(room.min(80)).last();
+        start = before.map_or(from, |(i, _)| i);
+        start += text[start..from].find(char::is_whitespace).unwrap_or(0);
+        end = skip(start, 240);
+    }
+    // Leave out a word that the limit cuts, but no part of the match.
+    if text[end..].starts_with(|c: char| !c.is_whitespace())
+        && let Some(i) = text[start..end].rfind(char::is_whitespace)
+        && i > (end - start) / 2
+        && start + i >= to
+    {
+        end = start + i;
+    }
+    let head = if text[..start].trim().is_empty() {
+        ""
+    } else {
+        "…"
+    };
+    let tail = if end < text.len() { "…" } else { "" };
+    format!("{head}{}{tail}", line(text[start..end].trim()))
+}
+
 fn search_text(output: &SearchOutput, terminal: bool, json: bool) -> Result<String> {
     use std::fmt::Write;
 
@@ -347,16 +386,9 @@ fn search_text(output: &SearchOutput, terminal: bool, json: bool) -> Result<Stri
                 let _ = write!(list, "\n   {}", line(part));
             }
         } else if let Some(excerpt) = &hit.excerpt {
-            let text = excerpt.text.trim();
-            if let Some((end, next)) = text.char_indices().nth(240) {
-                let prefix = &text[..end];
-                let cut = prefix
-                    .rfind(char::is_whitespace)
-                    .filter(|&i| !next.is_whitespace() && i > end / 2)
-                    .unwrap_or(end);
-                let _ = write!(list, "\n   {}…", line(prefix[..cut].trim_end()));
-            } else if !text.is_empty() {
-                let _ = write!(list, "\n   {}", line(text));
+            let text = preview(excerpt);
+            if !text.is_empty() {
+                let _ = write!(list, "\n   {text}");
             }
         }
     }
@@ -451,6 +483,46 @@ mod tests {
         let words = "žluťoučký ".repeat(23);
         output.hits[0].excerpt.as_mut().unwrap().text = format!("{words}nepřerušovat");
         assert!(display(&output).contains(&format!("{}…", words.trim_end())));
+        // A local hit marks the match that its line number cites.
+        let (water, ice) = ("voda ".repeat(100), "led ".repeat(100));
+        for (text, cited, shown) in [
+            (
+                format!(" {water}u čaj\x1b[2J šálek {ice}"),
+                [503, 506],
+                format!(
+                    "…{}u čaj [2J šálek {}…",
+                    &water[..75],
+                    ice[..148].trim_end()
+                ),
+            ),
+            (
+                format!("{water}čaj\n"),
+                [500, 503],
+                format!("…{}čaj", &water[425..]),
+            ),
+            // A long match takes the room before it.
+            (
+                format!("{}{}omega", "pad ".repeat(75), "alpha ".repeat(32)),
+                [300, 497],
+                format!("…{}{}omega", "pad ".repeat(10), "alpha ".repeat(32)),
+            ),
+            (
+                "界".repeat(500),
+                [300, 303],
+                format!("…{}…", "界".repeat(240)),
+            ),
+            (
+                format!("{}šest,{}", "a ".repeat(118), "b".repeat(50)),
+                [236, 240],
+                format!("{}šest…", "a ".repeat(118)),
+            ),
+        ] {
+            let excerpt = output.hits[0].excerpt.as_mut().unwrap();
+            excerpt.text = text;
+            excerpt.start = 7;
+            excerpt.highlights = Some(vec![cited.map(|at| at + 7)]);
+            assert!(display(&output).contains(&format!("\n   {shown}\ndegraded")));
+        }
         let hit = &mut output.hits[0];
         hit.title = None;
         hit.source_uri.clear();
