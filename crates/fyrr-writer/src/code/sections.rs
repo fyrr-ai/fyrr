@@ -106,9 +106,9 @@ fn adjacent(source: &str, from: usize, to: usize) -> bool {
 /// The caller supplies an authorized repo-relative path, immutable commit and
 /// original bytes from that tree, plus a fresh map with repository, ref and blob ID.
 /// Empty blobs have no sections and must be skipped by the producer.
-/// Also returns whether parsing ran out of time. With `slow`, renders the same
-/// text as then without parsing, because another attempt could finish in time.
-/// Also returns whether the parser ran out of time, so a repeat could differ.
+/// The flag reports a parser timeout. Set `slow` to reuse the text fallback
+/// for a file that timed out when the index was built. Parsing it again could
+/// finish in time and produce different sections for the same commit.
 pub(crate) fn extract(
     path: &str,
     revision: &str,

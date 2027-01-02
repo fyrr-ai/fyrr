@@ -602,7 +602,10 @@ Tree-sitter to split text at recognized declarations. To read the
 matching section, run `fyrr search charge_once --output content`.
 A file without an extension is read as Python if its first line starts
 Python directly or through `env`, such as `#!/usr/bin/env python3`.
-If `env` options leave the program unclear, the file stays text.
+Use `#!/usr/bin/env -S python3 -u` for arguments on Linux. The index
+recognizes `env python3 -u` as Python too, but Linux passes `python3 -u`
+as one program name without `-S`. If options leave the program unclear,
+the file stays text.
 In Go, a comment directly above a declaration stays in its section unless
 it is too long. An empty line between them keeps it out.
 Other UTF-8 text stays searchable. When a file has no supported grammar,
