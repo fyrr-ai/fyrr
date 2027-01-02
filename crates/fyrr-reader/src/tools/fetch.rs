@@ -9,7 +9,9 @@ impl PreparedReader {
     /// A namespace deleted and created again reaches the same Lance versions,
     /// so the MAC also covers the incarnation. Several HTTP subjects can act as
     /// one principal, so over HTTP it covers the subject, in its own domain.
-    fn cursor_mac_input(&self, payload: &str) -> String {
+    /// The payload of a `search` cursor is no JSON object, so neither tool
+    /// takes the other's.
+    pub(crate) fn cursor_mac_input(&self, payload: &str) -> String {
         let incarnation = &self.manifest.incarnation;
         match self.http_subject() {
             // A subject key has a fixed length.

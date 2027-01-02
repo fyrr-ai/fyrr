@@ -1451,42 +1451,57 @@ pub(super) const IDENTIFIER_ROWS: usize = 64;
 /// A page ends after the record that brings it to this many lines.
 const IDENTIFIER_LINES: usize = 200;
 
-/// How many candidates the pages before this one passed, and whether they left
-/// out lines.
-pub(super) fn identifier_start(search: &SearchInput) -> Result<(usize, bool)> {
-    let Some(cursor) = &search.cursor else {
-        return Ok((0, false));
-    };
-    let mut parts = cursor.split('.');
-    let start = parts.next().and_then(|start| start.parse().ok());
-    let start = start.filter(|&start| start < fyrr_core::limits::mcp::MAX_LISTING_WINDOW as usize);
-    Ok((start.ok_or(StaleCursor)?, parts.next() == Some("1")))
+/// What the cursor of an identifier search says: `start.left_out.signature`.
+#[derive(Default)]
+pub(super) struct IdentifierPage {
+    /// How many candidates the pages before this one passed.
+    pub(super) start: usize,
+    /// Whether they left out lines.
+    left_out: bool,
+    signature: Vec<u8>,
+}
+
+impl IdentifierPage {
+    pub(super) fn parse(cursor: Option<&str>) -> Result<Self> {
+        let Some(cursor) = cursor else {
+            return Ok(Self::default());
+        };
+        let parts: Vec<_> = cursor.splitn(4, '.').collect();
+        let [start, left_out @ ("0" | "1"), signature] = parts[..] else {
+            return Err(StaleCursor);
+        };
+        if start.len() > 3 || signature.len() != 64 {
+            return Err(StaleCursor);
+        }
+        Ok(Self {
+            start: start.parse().ok().filter(|&n| n > 0).ok_or(StaleCursor)?,
+            left_out: left_out == "1",
+            signature: hex::decode(signature).map_err(|_| StaleCursor)?,
+        })
+    }
 }
 
 impl PreparedReader {
-    /// The cursor after `passed`, the admitted candidates of all pages so far. It
-    /// fits only the same question on the same publication with the same rights
-    /// to them, so a page cannot miss a record that moved behind it.
-    fn identifier_cursor(
+    /// What the cursor after `passed`, the admitted candidates of all pages so
+    /// far, signs besides the caller and the incarnation. It fits only the same
+    /// question on the same publication with the same rights to them, so a page
+    /// cannot miss a record that moved behind it.
+    fn identifier_mac_input(
         &self,
         args: &QueryRequest,
         passed: &[Candidate],
-        skipped: bool,
-    ) -> String {
+        left_out: bool,
+    ) -> Result<String> {
         let mut args = args.clone();
         args.search.cursor = None;
+        args.search.deadline_ms = None;
         let passed: Vec<_> = passed
             .iter()
             .map(|r| (&r.source, &r.root, r.row_id))
             .collect();
-        let bound = (&self.manifest.publication_id, args, &passed, skipped);
-        let digest = digest_json(&bound, Json::Compact);
-        format!(
-            "{}.{}.{}",
-            passed.len(),
-            u8::from(skipped),
-            &digest["sha256:".len()..]
-        )
+        let publication = &self.manifest.publication_id;
+        let bound = (self.principal()?, publication, args, &passed, left_out);
+        Ok(self.cursor_mac_input(&digest_json(&bound, Json::Compact)))
     }
 
     /// Check admitted records in rank order before grouping, after the cursor.
@@ -1505,13 +1520,14 @@ impl PreparedReader {
             .excerpt_chars
             .unwrap_or(fyrr_core::limits::mcp::EXCERPT_CODEPOINTS);
         let limit = args.effective_limit() as usize;
-        let (offset, left_out) = identifier_start(&args.search)?;
+        let page = IdentifierPage::parse(args.search.cursor.as_deref())?;
+        let (offset, left_out) = (page.start, page.left_out);
+        let config = &self.namespace.config;
         let candidates = std::mem::take(rows);
-        if let Some(cursor) = &args.search.cursor {
+        if args.search.cursor.is_some() {
             let passed = candidates.get(..offset).ok_or(StaleCursor)?;
-            if *cursor != self.identifier_cursor(args, passed, left_out) {
-                return Err(StaleCursor);
-            }
+            let signed = self.identifier_mac_input(args, passed, left_out)?;
+            verify_hash(config, "cursor", &signed, &page.signature)?;
         }
         // A tie beyond the index's fetch bound cannot prove which keys come first.
         let mut count = candidates.len().min(offset + IDENTIFIER_ROWS);
@@ -1574,7 +1590,13 @@ impl PreparedReader {
             .text_hits
             .is_some_and(|n| matches.len() > n as usize);
         skipped |= silent || (more && !goes_on);
-        let cursor = goes_on.then(|| self.identifier_cursor(args, &candidates[..next], skipped));
+        let cursor = if goes_on {
+            let signed = self.identifier_mac_input(args, &candidates[..next], skipped)?;
+            let mac = hash_principal(config, "cursor", &signed)?;
+            Some(format!("{next}.{}.{}", u8::from(skipped), &mac[7..]))
+        } else {
+            None
+        };
         Ok((matches, IdentifierMatches::new(skipped, cursor)))
     }
 }

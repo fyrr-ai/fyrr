@@ -43,7 +43,7 @@ impl ToolCall {
                 let mut request = QueryRequest::from(decode::<SearchInput>(args)?);
                 // The tool has no arguments for what the lookup of a name needs.
                 if request.search.query_match == Some(TermMatch::Identifier)
-                    && request.search.queries.is_none()
+                    && request.search.query.is_some()
                 {
                     request.members.retrieval = Some(Retrieval::Lexical);
                     request.members.group_documents = Some(false);

@@ -136,6 +136,10 @@ impl ReaderError {
             Self::NamespaceHasNoVectors => {
                 "this namespace has no vectors; search with words instead"
             }
+            Self::StaleCursor => {
+                "the cursor is expired, malformed, belongs to another subject or namespace, \
+                 or what it covers changed. Start again without cursor."
+            }
             _ => self.mcp_code().meaning(),
         }
     }

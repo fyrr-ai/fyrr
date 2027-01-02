@@ -1842,11 +1842,32 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
         other[field] = value;
         assert_eq!(ask(&reader, other).await, stale, "{field}");
     }
-    // More rights move records behind the cursor, in the same publication.
-    let wider = reader
-        .post(secret(RECALL_KEY), "dense-fixture/query", &second)
-        .await;
-    assert_eq!(wider, stale);
+    // Only the person who got a cursor can use it, also when both may read the
+    // records before it. Nobody can make one without the key. The deadline of a
+    // page is its own.
+    use fyrr_core::limits::{Json, digest_json};
+    let by = async |key, body: &Value| {
+        let answer = reader.post(secret(key), "dense-fixture/query", body);
+        answer.await
+    };
+    let mut named = request.clone();
+    named["query"] = json!("Many");
+    let (mut own, mut foreign, mut forged) = (named.clone(), named.clone(), named.clone());
+    let page = by(READ_KEY, &named).await;
+    own["cursor"] = after(&page);
+    foreign["cursor"] = after(&by(RECALL_KEY, &named).await);
+    let asked: fyrr_core::http_api::QueryRequest = serde_json::from_value(named).unwrap();
+    let publication = &page.1["metadata"]["publication_id"];
+    let bound = (publication, asked, Vec::<()>::new(), false);
+    let digest = digest_json(&bound, Json::Compact);
+    forged["cursor"] = json!(format!("0.0.{}", &digest["sha256:".len()..]));
+    let statuses = [
+        by(RECALL_KEY, &own).await.0,
+        by(READ_KEY, &foreign).await.0,
+        by(READ_KEY, &forged).await.0,
+    ];
+    own["deadline_ms"] = json!(60_000);
+    assert_eq!((statuses, by(READ_KEY, &own).await.0), ([409; 3], 200));
     // A filter for a document the caller may not read answers like one for nothing.
     for root in ["hidden", "absent"] {
         let mut none = request.clone();
@@ -1892,9 +1913,15 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
         assert_eq!(covers(&answer), (Some(next.is_none()), next));
         arguments["cursor"] = after(&answer);
     }
-    let arguments = json!({"queries": ["a", "b"], "query_match": "identifier"});
-    let refused = reader.call(&secret(READ_KEY), 1, "search", arguments).await;
-    assert_eq!(refused["structuredContent"]["member"], "query_match");
+    for without_query in [
+        json!({"queries": ["a", "b"]}),
+        json!({"order": "updated_at"}),
+    ] {
+        let mut arguments = without_query;
+        arguments["query_match"] = json!("identifier");
+        let refused = reader.call(&secret(READ_KEY), 1, "search", arguments).await;
+        assert_eq!(refused["structuredContent"]["member"], "query_match");
+    }
     // A page that left out lines makes no later page complete.
     let mut page = request.clone();
     page["query"] = json!("Many");

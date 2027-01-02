@@ -608,8 +608,9 @@ that the reader finds. Two details:
   or the directory.
 - A cursor of [`fetch`](mcp-tools.md#fetch) expired, is malformed, belongs to another caller
   or namespace, or refers to content that has changed.
-- A cursor of an [identifier search](http-search.md#every-use-of-a-name) is malformed, or the
-  request, the publication or the caller's rights to the records before it changed.
+- A cursor of an [identifier search](http-search.md#every-use-of-a-name) is malformed or
+  belongs to another caller or namespace, or the request, the publication or the caller's
+  rights to the records before it changed.
 
 ## Request limits
 

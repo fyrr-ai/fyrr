@@ -481,9 +481,11 @@ This asks who uses `load_entry` in all repositories that the caller may read:
 - **`identifier.next_cursor`** is there when more records can hold the name. Send it as
   `cursor` with the same arguments, also after an answer without a hit. A page ends
   after 64 checked records, `limit` hits, or the record that brings it to 200 lines.
-- **`409 stale_cursor`** answers a cursor after new content was published, or after an
-  argument or the caller's rights to the records of earlier pages changed. Records may
-  have moved between the pages then, so start again without the cursor.
+- **`409 stale_cursor`** answers a cursor of another person, and a cursor after new
+  content was published or after an argument (except `deadline_ms`) or the caller's
+  rights to the records of earlier pages changed. Records may have moved between the
+  pages then, so start again without the cursor. In a namespace that publishes once a
+  minute, a long walk of 15 to 20 pages may have to start again: narrow the filter.
 - **`complete: false` without `next_cursor`** means that lines are left out which no
   next page has: of a grouped document's other records, of hits after `text_hits`, of
   hits cut by `reader.max_response_bytes`, or of records that no page reached: a

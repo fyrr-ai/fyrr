@@ -327,6 +327,7 @@ impl PreparedReader {
             .map(|queries| queries.iter().map(String::as_str).collect::<Vec<_>>());
         let queries = batch.as_deref().unwrap_or(&single);
         let k = args.effective_limit() as usize;
+        let passed = lexical::IdentifierPage::parse(search.cursor.as_deref())?.start;
 
         let stage = Instant::now();
         let filter_counters = self.mirror.counters();
@@ -403,10 +404,7 @@ impl PreparedReader {
         // Inspect the same admitted records before grouping at every page size.
         let identifier = args.search.query_match == Some(TermMatch::Identifier);
         let (dense_k, lexical_k) = if identifier {
-            (
-                DENSE_CANDIDATES,
-                lexical::identifier_start(search)?.0 + lexical::IDENTIFIER_ROWS + 1,
-            )
+            (DENSE_CANDIDATES, passed + lexical::IDENTIFIER_ROWS + 1)
         } else if dense_requested && text.is_some() {
             hybrid_mode.candidate_limits(depth, one_per_doc_uncapped)
         } else {
