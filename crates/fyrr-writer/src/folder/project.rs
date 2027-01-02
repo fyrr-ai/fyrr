@@ -1,8 +1,8 @@
 //! Private state for a Git repository and each of its linked worktrees.
-use super::{Root, directory, state_base};
+use super::{Root, state_base};
 use fyrr_core::exit;
-use fyrr_core::limits::{Json, digest_json, mcp::MAX_SEARCH_LIMIT};
-use fyrr_storage::is_private_directory;
+use fyrr_core::limits::{Json, digest_json};
+use fyrr_storage::{is_private_directory, private_directory};
 use rustix::fs::{Access, access};
 use std::env;
 use std::ffi::OsStr;
@@ -13,54 +13,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-mod index;
-mod reclaim;
-mod snapshot;
-
-use index::Index;
-
-/// The generations of the complete local rendering that this build accepts,
-/// oldest first. It writes the last one and can replace the others. Append a
-/// number with any change that can alter stored output, such as grammars,
-/// sections, limits or metadata. Never reuse a number or derive it from output.
-#[derive(Clone, Copy)]
-pub(crate) struct Renderers(pub(crate) &'static [u32]);
-
-pub(crate) const RENDERERS: Renderers = Renderers(&[1, 2]);
-
-impl Renderers {
-    fn revisions(self, oid: &str) -> impl DoubleEndedIterator<Item = String> {
-        self.0.iter().map(move |n| format!("git{n}:{oid}"))
-    }
-
-    /// The source revision this build writes for a commit.
-    pub(crate) fn revision(self, oid: &str) -> String {
-        self.revisions(oid).next_back().unwrap_or_default()
-    }
-
-    /// The source revision behind a cursor. Refuses an unknown generation,
-    /// so an older build never reads or replaces a newer rendering.
-    pub(crate) fn cursor_revision(self, cursor: &str) -> crate::Result<&str> {
-        let bad = crate::WriterError::CursorInvalid;
-        let (_, value) = cursor.split_once(':').ok_or(bad)?;
-        let (oid, digest) = value.split_once(':').ok_or(bad)?;
-        let revision = &cursor[..cursor.len() - digest.len() - 1];
-        if !matches!(oid.len(), 40 | 64)
-            || !oid
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || oid.bytes().all(|b| b == b'0')
-            || fyrr_core::limits::check_digest("snapshot", digest).is_err()
-            || !self.revisions(oid).any(|known| known == revision)
-        {
-            return Err(bad);
-        }
-        Ok(revision)
-    }
-}
-
 /// The current worktree and its private, user-owned state directory.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct Project {
     pub root: PathBuf,
     /// State private to this worktree.
@@ -282,6 +236,16 @@ fn check_base(base: &Path, worktrees: &[u8]) -> io::Result<()> {
         break;
     }
     Ok(())
+}
+
+fn directory(path: &Path, create: bool) -> io::Result<()> {
+    if create {
+        private_directory(path)
+    } else if is_private_directory(&path.symlink_metadata()?) {
+        Ok(())
+    } else {
+        Err(ErrorKind::InvalidInput.into())
+    }
 }
 
 fn slot(parent: &Path, path: &Path) -> PathBuf {
@@ -514,16 +478,15 @@ pub fn open() -> io::Result<Project> {
     resolve(false)
 }
 
-/// Create the private binding and index an existing commit without changing client settings.
+/// Prepare local state without starting a writer or changing client settings.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 pub fn init() -> ExitCode {
     match resolve(true) {
-        Ok(project) if project.revision.is_some() => run(Task::Init),
         Ok(_) => {
             println!(
-                "Private state is ready. No commit to index yet. Learning is off.\n\
-                 This command does not connect clients.\n\
-                 Run `fyrr init` again after your first commit."
+                "Private state is ready. Use `fyrr remember` and `fyrr recall` to share findings\n\
+                 between the worktrees of this repository. Each finding lasts 24 hours.\n\
+                 Learning is off. Setup does not index files or connect clients."
             );
             ExitCode::SUCCESS
         }
@@ -537,114 +500,5 @@ pub fn init() -> ExitCode {
             }
             ExitCode::from(exit::CONFIG)
         }
-    }
-}
-
-/// Only the full binary's unconfigured top-level search reaches this path.
-#[allow(clippy::print_stdout, clippy::print_stderr)]
-pub fn search(args: &fyrr_reader::cli::SearchArgs) -> ExitCode {
-    // Without a query the normal reader draws multiple frames. Each would
-    // need its own fresh source check, without holding the index lock on input.
-    let request = match args.request() {
-        Ok(request) if request.validate().is_ok() => request,
-        _ if open().is_err() => {
-            eprintln!("error: configuration_invalid");
-            return ExitCode::from(exit::CONFIG);
-        }
-        _ if !args.limit_in_range() => {
-            eprintln!("error: --limit must be from 1 to {MAX_SEARCH_LIMIT}");
-            return ExitCode::from(exit::USAGE);
-        }
-        _ => {
-            eprintln!("error: pass a valid query to fyrr search in this worktree");
-            return ExitCode::from(exit::USAGE);
-        }
-    };
-    run(Task::Search(args, Box::new(request)))
-}
-
-/// Only the full binary's unconfigured `context read` reaches this path.
-/// None outside an initialized worktree, before reading stdin.
-pub fn definition() -> Option<ExitCode> {
-    open().ok()?;
-    // Do not hold the index lock on input.
-    let input = fyrr_reader::cli::context::local_definition(crate::code::is_name);
-    Some(input.map_or_else(
-        |code| code,
-        |(uri, name)| run(Task::Definition(&uri, &name)),
-    ))
-}
-
-enum Task<'a> {
-    Init,
-    Search(
-        &'a fyrr_reader::cli::SearchArgs,
-        Box<fyrr_core::http_api::QueryRequest>,
-    ),
-    /// The citation and the name.
-    Definition(&'a str, &'a str),
-}
-
-#[allow(clippy::print_stdout, clippy::print_stderr)]
-fn run(task: Task<'_>) -> ExitCode {
-    // A lookup also opens only an index that is already there.
-    let json = matches!(task, Task::Definition(..));
-    let fail = |code: u8, error: &str| {
-        if json {
-            eprintln!("{{\"error\":\"{error}\"}}");
-        } else {
-            eprintln!("error: {error}");
-        }
-        ExitCode::from(code)
-    };
-    let index = match Index::open(!json) {
-        Ok(index) => index,
-        Err(crate::WriterError::PublicationUnavailable) if json => {
-            println!("{}", crate::code::lookup(None, "", ""));
-            return ExitCode::SUCCESS;
-        }
-        Err(error) => return fail(exit::CONFIG, error.as_str()),
-    };
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return fail(exit::FAILURE, "runtime_unavailable");
-    };
-    // Do not release the directory lock between validation and output.
-    let result = match task {
-        Task::Search(args, request) => runtime.block_on(index.query(args, *request)),
-        Task::Definition(uri, name) => runtime
-            .block_on(index.definition(uri, name))
-            .map_err(crate::WriterError::as_str),
-        Task::Init => runtime
-            .block_on(index.refresh())
-            .map(|snapshot| {
-                let (revision, count) = snapshot.revision_and_file_count();
-                let unit = if count == 1 { "file" } else { "files" };
-                let next = if count == 0 {
-                    "Commit an eligible text file, then run `fyrr init` again."
-                } else {
-                    "Without a reader config, try this with a name from your code.\n  \
-                     fyrr search charge_once"
-                };
-                format!(
-                    "Indexed the current Git commit privately. Learning is off.\n\
-                     Commit {revision} ({count} {unit}).\n\
-                     Only committed files from this worktree are indexed.\n\
-                     This command does not connect clients.\n{next}"
-                )
-            })
-            .map_err(crate::WriterError::as_str),
-    };
-    match result {
-        Ok(text) => {
-            if let Err(error) = index.verify() {
-                return fail(exit::FAILURE, error.as_str());
-            }
-            println!("{text}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => fail(exit::FAILURE, error),
     }
 }

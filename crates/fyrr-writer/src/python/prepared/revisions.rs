@@ -425,7 +425,7 @@ pub(super) async fn source_counts(
 /// The published revisions of `source`, 256 roots a page. The scan is planned
 /// here, before the provider starts: a plan that fails ends the kind before
 /// anything of it is read or written.
-pub(super) async fn published_pages(
+async fn published_pages(
     dataset: &lance::Dataset,
     source: &str,
     access: bool,

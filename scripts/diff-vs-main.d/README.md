@@ -137,9 +137,7 @@ unsynced = true               # `fixed` and `unconfigured` hosts: the commit hos
 git = { "a.py" = "pass" }     # a `git` host: a repository at `git/` with one commit of these files.
                               # Its steps run there without `--config`, with home and temporary
                               # directories and an environment of their own, on local storage only.
-                              # Their requests to the worktree's index are named below its root; no
-                              # event sees them, and `state.*` does not show that index. Edit its
-                              # files with `files`
+                              # Edit its files with `files`
 
 [[expect]]                    # a difference this scenario allows
 match = '^writer maintain \| request GET ok envelopes/'
@@ -156,8 +154,7 @@ connector = "base"            # the base checkout's connectors (Python) on both 
                               # upgrade, with state the base wrote before the head runs
 env = { FYRR_TEST_KEY = "..." }  # more environment for this step's process and its `$VAR`s,
                               # such as another key for `writer keys` between two requests
-save = { URI = "hits.0.source_uri" }     # string fields of the JSON on stdout, as in `http.save`
-stdin = { file_uri = "$URI" } # sent to the process as JSON, with `$VAR`s. Without it stdin is inherited
+stdin = { text = "$TEXT" }    # sent to the process as JSON, with `$VAR`s. Without it stdin is inherited
 input = { epoch = 1, content = [...] }   # input.json of the `incremental` test provider:
                               # keys in crates/fyrr/tests/providers/fyrr_test_providers/incremental.py
 files = { "sources/0.txt" = false }      # write (a string) or delete (false) fixture files
@@ -301,7 +298,7 @@ step-level `repeat = N` expands a `[[step]]` into `N` sequential steps named
 `<name> 1`..`<name> N` (or substituting `{n}` in `name`), running `storage`
 only on the first iteration.
 
-`$VAR` expands from the scenario's environment or a value that a previous step saved.
+`$VAR` expands from the scenario's environment or a previous HTTP response.
 On a single synchronous request, `save` takes string fields from JSON
 before normalization for use in later paths, headers and bodies on the same side of the comparison.
 An array index starts at zero, as in `result.structuredContent.results.0.id`.

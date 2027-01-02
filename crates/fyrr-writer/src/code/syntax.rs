@@ -1,5 +1,4 @@
 use fyrr_reader::cli::context::MAX_SOURCE;
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -7,18 +6,9 @@ use std::time::{Duration, Instant};
 use tree_sitter::{Language, Node, ParseOptions, Parser};
 
 /// Why a file has no complete list of declarations. Never a writer error code.
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
 pub(super) enum Reason {
-    Binary,
     IncompleteParse,
-    InvalidUtf8,
-    MetadataLimit,
     ParseLimit,
-    /// Depends on the machine and its load, unlike every other reason.
-    #[serde(rename = "parse_limit")]
-    ParseTimeout,
-    SizeLimit,
     SymbolLimit,
     UnsupportedGrammar,
 }
@@ -124,16 +114,6 @@ pub(super) fn definitions(
     grammar: &Language,
     language: &str,
 ) -> Result<Vec<(usize, Value)>, Reason> {
-    inspect(source, grammar, language, |_| {})
-}
-
-/// The same definitions. Also shows `visit` each node, in source order.
-pub(super) fn inspect(
-    source: &str,
-    grammar: &Language,
-    language: &str,
-    mut visit: impl FnMut(Node<'_>),
-) -> Result<Vec<(usize, Value)>, Reason> {
     if source.len() as u64 > MAX_SOURCE {
         return Err(Reason::ParseLimit);
     }
@@ -163,7 +143,7 @@ pub(super) fn inspect(
             None,
             Some(options),
         )
-        .ok_or(Reason::ParseTimeout)?;
+        .ok_or(Reason::ParseLimit)?;
     let root = tree.root_node();
     if root.has_error() || (language == "go" && !only_declarations(root)) {
         return Err(Reason::IncompleteParse);
@@ -183,10 +163,9 @@ pub(super) fn inspect(
     let mut named = HashSet::new();
     'walk: loop {
         if Instant::now() >= deadline {
-            return Err(Reason::ParseTimeout);
+            return Err(Reason::ParseLimit);
         }
         let node = cursor.node();
-        visit(node);
         match node.kind() {
             "type_declaration" => standalone = Some(node),
             "(" => standalone = None,
@@ -224,7 +203,7 @@ pub(super) fn inspect(
     let mut scopes: Vec<(usize, String, &str)> = Vec::new();
     for (node, whole, mut kind) in declarations {
         if Instant::now() >= deadline {
-            return Err(Reason::ParseTimeout);
+            return Err(Reason::ParseLimit);
         }
         let start = whole.start_byte();
         while scopes.last().is_some_and(|scope| scope.0 <= start) {

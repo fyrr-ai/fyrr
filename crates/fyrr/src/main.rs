@@ -90,17 +90,11 @@ enum Command {
     Context(fyrr_reader::cli::context::ContextArgs),
     #[command(flatten)]
     Handoff(fyrr_reader::cli::handoff::Command),
-    #[cfg_attr(
-        feature = "writer",
-        doc = "Search a configured reader or the current Git commit after `fyrr init`. Git search needs a query."
-    )]
-    #[cfg_attr(
-        not(feature = "writer"),
-        doc = "Search as `identity.stdio_user`, the same as `fyrr reader search`. On a terminal, leave out the query to search as you type."
-    )]
+    /// Search as `identity.stdio_user`, the same as `fyrr reader search`.
+    /// On a terminal, leave out the query to search as you type.
     #[command(visible_alias = "s")]
     Search(fyrr_reader::cli::SearchArgs),
-    /// Set up private repository state and index the current Git commit.
+    /// Set up private findings for the worktrees of this Git repository. Does not index files.
     #[cfg(feature = "writer")]
     Init,
     /// Search a local folder over MCP stdio for yourself only. Do not serve a team this way.
@@ -193,37 +187,13 @@ fn main() -> ExitCode {
         eprintln!("{{\"error\":\"configuration_invalid\"}}");
         return ExitCode::from(exit::CONFIG);
     }
-    // An explicit --config fyrr.toml is still an explicit configuration.
-    #[cfg(feature = "writer")]
-    let default_config =
-        matches.value_source("config") == Some(clap::parser::ValueSource::DefaultValue);
     let cli = match Cli::from_arg_matches_mut(&mut matches) {
         Ok(cli) => cli,
         Err(error) => return usage_error(&error),
     };
-    // Only then may a command use the worktree's private index. Even a partial
-    // or empty reader setting is explicit. A broken link, invalid file or
-    // permission error stays a config error.
-    #[cfg(feature = "writer")]
-    let unconfigured = || {
-        default_config
-            && ["FYRR_READER", "FYRR_NAMESPACE", "FYRR_API_KEY"]
-                .iter()
-                .all(|name| std::env::var_os(name).is_none())
-            && cli
-                .config
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    };
     match &cli.command {
         #[cfg(feature = "writer")]
         Command::Context(args) => {
-            if args.is_read() && unconfigured() {
-                apply_reader_environment();
-                if let Some(code) = fyrr_writer::project::definition() {
-                    return code;
-                }
-            }
             fyrr_reader::cli::context::run_with_definitions(args, fyrr_writer::code::definition)
         }
         #[cfg(not(feature = "writer"))]
@@ -234,17 +204,10 @@ fn main() -> ExitCode {
         Command::Handoff(command) => command.run(),
         Command::Search(args) => {
             apply_reader_environment();
-            #[cfg(feature = "writer")]
-            if unconfigured() {
-                return fyrr_writer::project::search(args);
-            }
             fyrr_reader::cli::run(&ReaderCommand::Search(args.clone()), &cli.config)
         }
         #[cfg(feature = "writer")]
-        Command::Init => {
-            apply_reader_environment();
-            fyrr_writer::project::init()
-        }
+        Command::Init => fyrr_writer::project::init(),
         #[cfg(feature = "writer")]
         Command::Mcp {
             folder,

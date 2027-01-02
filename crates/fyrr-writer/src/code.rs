@@ -1,9 +1,6 @@
-//! Syntax for authorized Git blobs and one GitHub file delivered by the reader.
+//! Syntax in a single authorized GitHub file already delivered by the reader.
 //! Neither the connector map nor an indexed commit attests to the current branch.
-mod sections;
 mod syntax;
-
-pub(crate) use sections::{cut, extract, text_only};
 
 use fyrr_core::connector::Location;
 use fyrr_core::limits::{
@@ -83,22 +80,8 @@ fn decode_path(encoded: &str) -> Option<String> {
 }
 
 /// Whether this can be a simple or dot-qualified name.
-pub(crate) fn is_name(name: &str) -> bool {
+fn is_name(name: &str) -> bool {
     check_id("definition", name).is_ok() && name.split('.').all(|part| !part.trim().is_empty())
-}
-
-/// The same exact lookup in a file of the local Git index. The caller has checked
-/// its path and committed text at `revision`, or found no such file.
-pub(crate) fn lookup(file: Option<(String, String)>, revision: &str, name: &str) -> Value {
-    let item = file
-        .ok_or(Status::Unavailable)
-        .and_then(|(path, text)| {
-            let (language, grammar) =
-                sections::grammar(&path, text.as_bytes()).ok_or(Status::Incomplete)?;
-            File::select(&text, name, revision, language, &grammar)
-        })
-        .unwrap_or_else(|status| json!({"status":status}));
-    json!({"items":[item]})
 }
 
 /// Prepare an exact lookup before the usual strong URI request. The name stays local.

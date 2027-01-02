@@ -28,14 +28,14 @@ pub(super) enum Input {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DefinitionInput {
-    pub(super) file_uri: String,
-    pub(super) definition: String,
+    file_uri: String,
+    definition: String,
     #[serde(default)]
     read_all: bool,
 }
 
 /// This reply, or only its status if it is too long to print with a newline.
-pub(super) fn bounded(reply: Value) -> Value {
+fn bounded(reply: Value) -> Value {
     if json_len(&reply, Json::Compact) < MAX_REPLY {
         return reply;
     }

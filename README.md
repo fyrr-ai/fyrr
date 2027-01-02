@@ -19,20 +19,6 @@ payment retries, search indexed reviews for the one that explains a double charg
 With v0.2.1, use open source full-text and vector search in
 [your AI client](docs/connect.md) or [team chat](docs/team-chat.md).
 
-**Search a Git worktree (needs v0.3.0).** With Git and the full
-[development build](CONTRIBUTING.md#building) on `PATH`, run these commands
-in a repository without a [reader configuration](docs/cli.md#search-an-initialized-git-worktree).
-Replace `charge_once` with a function from the current commit.
-
-```sh
-fyrr init
-fyrr search charge_once
-```
-
-Setup keeps the index private and leaves learning off. Existing linked
-worktrees share [private findings](docs/cli.md#private-findings-in-git)
-and search their own commits. No account or Python environment is required.
-
 The [payment exercise](docs/software-factory.md) uses a source checkout,
 a v0.3.0 development build and a custom Python runner to
 [verify a failed check after the sandbox disappears](https://fyrr.dev/blog/recover-a-check).

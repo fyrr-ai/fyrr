@@ -1,0 +1,46 @@
+# `fyrr init` prepares private findings in a Git worktree and builds no index.
+storage = ["local"]
+snapshot = false
+
+[fixture]
+documents = 0
+sources = false
+
+[fixture.git]
+"čaj.py" = "# 🍵\ndef sip(): pass\n"
+
+[[step]]
+name = "init"
+host = "git"
+run = ["init"]
+want = 0
+
+[[step]]
+name = "save"
+host = "git"
+run = ["remember", "--id", "0123456789abcdef0123456789abcdef"]
+stdin = { text = "Brew it once 🍵", reason = "test", evidence_refs = ["čaj.py"] }
+want = 0
+
+[[step]]
+name = "recall"
+host = "git"
+run = ["recall", "0123456789abcdef0123456789abcdef"]
+want = 0
+
+[[step]]
+name = "withdraw"
+host = "git"
+run = ["remember", "--id", "0123456789abcdef0123456789abcdef", "--withdraw", "1"]
+want = 0
+
+[[step]]
+name = "withdrawn"
+host = "git"
+run = ["recall", "0123456789abcdef0123456789abcdef"]
+want = 1
+
+# Once main has no local index, this matches nothing and can go.
+[[expect]]
+match = '^init \| (report\[\d\]: .*|(request|requests by kind) (GET|HEAD|LIST|PUT) .*: \d+ -> 0)$'
+why = "setup builds no index and names findings instead"

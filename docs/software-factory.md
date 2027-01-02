@@ -4,19 +4,6 @@ A ticket asks a coding agent to retry a payment after a timeout. A closed
 review explains why the last attempt charged a customer twice. The gateway
 accepted the first request and lost the reply. The retry used a new key.
 
-**Search the current commit (needs v0.3.0).** Use Git and the full
-[development build](../CONTRIBUTING.md#building) in a repository without
-a [reader configuration](cli.md#search-an-initialized-git-worktree).
-Replace `charge_once` with a function in your code.
-
-```sh
-fyrr init
-fyrr search charge_once
-```
-
-The index belongs to this worktree. An existing eligible linked worktree
-can run the search immediately and gets results from its own commit.
-
 **Released v0.2.1.** [Search indexed reviews](#search-from-mcp) before
 editing the gateway. [Connect your AI client](connect.md) or
 [use team chat](team-chat.md). Neither requires a runner.
@@ -39,7 +26,7 @@ Use the full development binary with Git and a local commit. Leave
 `FYRR_HANDOFF` and `FYRR_HANDOFF_KEY` unset. Run [`fyrr init`](cli.md#fyrr-init)
 once in a new repository. This also covers existing readable linked worktrees
 with verified commits. Run it in any worktree added later. Setup leaves
-learning off. It starts no service and leaves client settings unchanged.
+learning off and does not index files, start a service or register clients.
 
 Try this in a worktree with a readable `README.md` at its root.
 
