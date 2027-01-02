@@ -97,7 +97,7 @@ fn open(project: &Project) -> rusqlite::Result<Connection> {
         return Err(rusqlite::Error::InvalidPath(path));
     }
     let db = memory::connect(&path)?;
-    db.busy_timeout(Duration::from_secs(5))?;
+    db.busy_timeout(Duration::from_secs(30))?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS repository (owner TEXT NOT NULL) STRICT;
          CREATE TABLE IF NOT EXISTS approved (name TEXT PRIMARY KEY, argv TEXT NOT NULL) STRICT;
@@ -107,21 +107,30 @@ fn open(project: &Project) -> rusqlite::Result<Connection> {
              worktree TEXT NOT NULL, branch TEXT, revision TEXT, dirty INTEGER, state TEXT
          ) STRICT;",
     )?;
-    let owner = memory::owner(project, "local");
-    db.execute(
-        "INSERT INTO repository SELECT ? WHERE NOT EXISTS (SELECT 1 FROM repository)",
-        [&owner],
-    )?;
+    // Look before writing. Every write waits for the others, and a result must get through.
+    let stored = || {
+        db.query_row("SELECT owner FROM repository", [], |row| row.get(0))
+            .optional()
+    };
+    let owner = Some(memory::owner(project, "local"));
+    if stored()?.is_none() {
+        db.execute(
+            "INSERT INTO repository SELECT ? WHERE NOT EXISTS (SELECT 1 FROM repository)",
+            [&owner],
+        )?;
+    }
     // A file copied from another repository must not bring its approvals along.
-    let stored: String = db.query_row("SELECT owner FROM repository", [], |row| row.get(0))?;
-    if stored != owner {
+    if stored()? != owner {
         return Err(rusqlite::Error::InvalidPath(path));
     }
+    Ok(db)
+}
+
+fn expire(db: &Connection) -> rusqlite::Result<usize> {
     db.execute(
         "DELETE FROM results WHERE coalesce(ended, started) <= ?",
         [now().timestamp() - LIFETIME],
-    )?;
-    Ok(db)
+    )
 }
 
 fn outcome(ended: Option<i64>, code: Option<i32>, signal: Option<i32>) -> Outcome {
@@ -137,31 +146,32 @@ fn outcome(ended: Option<i64>, code: Option<i32>, signal: Option<i32>) -> Outcom
 /// latest start first. A started check without an end has no result.
 pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
     let current = state(project).ok().map(|(state, _)| state);
-    open(project)?
-        .prepare(
-            "SELECT name, command, argv, started, ended, code, signal, worktree, branch,
+    let db = open(project)?;
+    expire(&db)?;
+    db.prepare(
+        "SELECT name, command, argv, started, ended, code, signal, worktree, branch,
                     revision, dirty, state
              FROM results LEFT JOIN approved USING (name) ORDER BY results.rowid DESC",
-        )?
-        .query_map([], |row| {
-            let command: String = row.get("command")?;
-            let argv: Option<String> = row.get("argv")?;
-            let state: Option<String> = row.get("state")?;
-            let ended: Option<i64> = row.get("ended")?;
-            Ok(Confirmed {
-                name: row.get("name")?,
-                approved: argv.is_some_and(|argv| digest(argv.as_bytes()) == command),
-                outcome: outcome(ended, row.get("code")?, row.get("signal")?),
-                started: row.get("started")?,
-                ended,
-                worktree: row.get("worktree")?,
-                branch: row.get("branch")?,
-                revision: row.get("revision")?,
-                dirty: row.get("dirty")?,
-                same_state: state.zip(current.as_ref()).map(|(a, b)| a == *b),
-            })
-        })?
-        .collect()
+    )?
+    .query_map([], |row| {
+        let command: String = row.get("command")?;
+        let argv: Option<String> = row.get("argv")?;
+        let state: Option<String> = row.get("state")?;
+        let ended: Option<i64> = row.get("ended")?;
+        Ok(Confirmed {
+            name: row.get("name")?,
+            approved: argv.is_some_and(|argv| digest(argv.as_bytes()) == command),
+            outcome: outcome(ended, row.get("code")?, row.get("signal")?),
+            started: row.get("started")?,
+            ended,
+            worktree: row.get("worktree")?,
+            branch: row.get("branch")?,
+            revision: row.get("revision")?,
+            dirty: row.get("dirty")?,
+            same_state: state.zip(current.as_ref()).map(|(a, b)| a == *b),
+        })
+    })?
+    .collect()
 }
 
 /// A digest of the commit and changes that Git reports, with the contents of
@@ -350,6 +360,7 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
     let (before, dirty) = state(project).ok().unzip();
     let id =
         crate::random_hex_16().map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    expire(&db)?;
     // Nobody may be left to report a kill. Only a later end makes this a result.
     db.execute(
         "INSERT INTO results (id, name, command, started, worktree, branch, revision, dirty, state)

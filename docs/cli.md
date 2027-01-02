@@ -174,7 +174,7 @@ an interrupt, because many test runners then report a failure.
 fyrr stores the name, a digest of the command, the result, both times, the worktree
 path, the branch or detached state, the commit and whether files differed from it.
 It never stores output or environment variables. The command itself is kept only
-with its approval. Results are deleted on the first use after 24 hours.
+with its approval. The first check or list after 24 hours deletes old results.
 
 The last line compares what Git reports in the current worktree with what it
 reported when the check ran: the commit, each changed or untracked file and its
