@@ -97,6 +97,9 @@ enum Command {
     /// Set up private findings for the worktrees of this Git repository. Does not index files.
     #[cfg(feature = "writer")]
     Init,
+    /// Run a command that you approved once by name, and keep its result for 24 hours.
+    #[cfg(feature = "writer")]
+    Check(fyrr_writer::confirmed::CheckArgs),
     /// Search a local folder over MCP stdio for yourself only. Do not serve a team this way.
     #[cfg(feature = "writer")]
     Mcp {
@@ -208,6 +211,8 @@ fn main() -> ExitCode {
         }
         #[cfg(feature = "writer")]
         Command::Init => fyrr_writer::project::init(),
+        #[cfg(feature = "writer")]
+        Command::Check(args) => fyrr_writer::confirmed::run(args),
         #[cfg(feature = "writer")]
         Command::Mcp {
             folder,

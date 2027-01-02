@@ -42,6 +42,7 @@ pub mod chunk;
 pub mod cli;
 pub mod code;
 pub mod commit;
+pub mod confirmed;
 pub mod directory;
 mod embedding;
 mod envelopes;
