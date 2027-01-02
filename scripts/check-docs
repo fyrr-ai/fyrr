@@ -246,7 +246,8 @@ def check_cli(full, reader):
         names = {
             word.strip("[]…")
             for before, word in zip(["", *words], words, strict=False)
-            if re.fullmatch(r"\[?[A-Z][A-Z_]+…?\]?…?", word) and ("--" not in before or before == "--")
+            if re.fullmatch(r"\[?[A-Z][A-Z_]+…?\]?…?", word)
+            and ("--" not in before or before == "--")
         }
         if names != set(positionals):
             fail(

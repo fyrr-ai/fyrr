@@ -161,26 +161,13 @@ pub fn handle(project: &Project, actor: &str, request: Value) -> Value {
     // database can release SQLite's process-wide locks.
     if matches!(action, Action::Remember(_)) && matches!(path.try_exists(), Ok(false)) {
         for file in [&guard, &path] {
-            if let Err(e) = File::options()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(file)
-                && e.kind() != std::io::ErrorKind::AlreadyExists
-            {
+            if create(file).is_err() {
                 return json!({"error":"unavailable"});
             }
         }
     }
-    for file in [&path, &guard] {
-        if !file.symlink_metadata().is_ok_and(|meta| {
-            meta.is_file()
-                && meta.nlink() == 1
-                && meta.mode() & 0o077 == 0
-                && meta.uid() == rustix::process::geteuid().as_raw()
-        }) {
-            return withheld();
-        }
+    if ![&path, &guard].into_iter().all(|file| is_private(file)) {
+        return withheld();
     }
     run(&path, &guard, project, actor, &id, action)
         .unwrap_or_else(|_| json!({"error":"unavailable"}))
@@ -190,11 +177,43 @@ fn withheld() -> Value {
     json!({"error":"withheld"})
 }
 
-fn open(path: &Path, guard: &Path) -> rusqlite::Result<Connection> {
-    let db = Connection::open_with_flags(
+/// Creates a missing state file for this user only.
+pub(crate) fn create(file: &Path) -> std::io::Result<()> {
+    match File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
+    {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a state file is this user's alone, and not a link.
+pub(crate) fn is_private(file: &Path) -> bool {
+    file.symlink_metadata().is_ok_and(|meta| {
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.mode() & 0o077 == 0
+            && meta.uid() == rustix::process::geteuid().as_raw()
+    })
+}
+
+/// Binds stored rows to the repository, so that a copied file grants nothing.
+pub(crate) fn owner(project: &Project, actor: &str) -> String {
+    digest_json(&(&project.shared, actor), Json::Compact)
+}
+
+pub(crate) fn connect(path: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    )
+}
+
+fn open(path: &Path, guard: &Path) -> rusqlite::Result<Connection> {
+    let db = connect(path)?;
     db.execute(
         "ATTACH DATABASE ? AS guard",
         [guard.to_str().ok_or(rusqlite::Error::InvalidQuery)?],
@@ -230,7 +249,7 @@ fn run(
     action: Action,
 ) -> rusqlite::Result<Value> {
     let mut db = open(path, guard)?;
-    let actor = digest_json(&(&project.shared, actor), Json::Compact);
+    let actor = owner(project, actor);
     answer(&mut db, &action, |db| match current_project(project) {
         Some(project) => decide(db, &project, &actor, id, &action),
         None => Ok(withheld()),

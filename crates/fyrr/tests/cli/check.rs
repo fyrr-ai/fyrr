@@ -3,6 +3,7 @@ use super::{EXIT_CONFIG, common, text};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -139,14 +140,58 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
         .output()
         .join("home/.local/state/fyrr/mcp/repositories");
     let only = |dir: &Path| fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
-    let store = fs::read(only(&only(&repositories)).join("checks.sqlite")).unwrap();
+    let store = only(&only(&repositories)).join("checks.sqlite");
+    let backup = fs::read(&store).unwrap();
     let typed = "žluť".as_bytes();
-    assert!(!store.windows(typed.len()).any(|bytes| bytes == typed));
+    assert!(!backup.windows(typed.len()).any(|bytes| bytes == typed));
+
+    // A run that a restored backup does not know must not end another one.
+    lab.approve("fails", &["false"]);
+    let backup = fs::read(&store).unwrap();
+    let mut slow = lab
+        .fyrr(repo, &["check", "input"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    common::wait_until(
+        "the slow check starts",
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        || {
+            let latest = lab.latest(repo);
+            let started = latest[0].starts_with("input: no result. ");
+            started.then_some(()).ok_or(latest)
+        },
+    );
+    fs::write(&store, backup).unwrap();
+    assert_eq!(lab.check("fails").status.code(), Some(1));
+    slow.stdin.take().unwrap().write_all(b"\n").unwrap();
+    assert!(slow.wait().unwrap().success());
+    let latest = lab.latest(repo);
+    assert!(
+        latest[0].starts_with("fails: failed with exit code 1. "),
+        "{latest:?}"
+    );
 
     let file = repo.join("čaj/a b.txt");
-    let same = "  This worktree has the same files.";
-    let different = "  This worktree has different files.";
-    let unknown = "  The files changed during the check or cannot be compared.";
+    let same = "  Git reports the same commit and changes in this worktree.";
+    let different = "  Git reports another commit or other changes in this worktree.";
+    let unknown = "  The commit or files changed during the check or cannot be compared.";
+    // Git reports nothing for a sparse checkout, so the list claims nothing about files.
+    lab.git(&[
+        "-C",
+        "../linked ž",
+        "sparse-checkout",
+        "set",
+        "--no-cone",
+        "/none",
+    ]);
+    lab.approve("files", &["test", "-f", "čaj/a b.txt"]);
+    assert_eq!(lab.check("files").status.code(), Some(0));
+    assert_eq!(lab.latest(&lab.linked)[2], same);
+    let sparse = lab.fyrr(&lab.linked, &["check", "files"]).status().unwrap();
+    assert_eq!(sparse.code(), Some(1));
+    assert_eq!(lab.latest(repo)[2], same);
     fs::write(&file, "two").unwrap();
     fs::write(repo.join("nový\n1"), "new").unwrap();
     lab.approve("files", &["true"]);
@@ -156,12 +201,13 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
         latest[1].contains(" with uncommitted changes, "),
         "{latest:?}"
     );
-    assert_eq!(latest[2], same);
     assert_eq!(lab.latest(&lab.linked)[2], different);
+    assert_eq!(lab.latest(repo)[2], same);
+    fs::write(&file, "six").unwrap();
+    assert_eq!(lab.latest(repo)[2], different, "edited again");
+    fs::write(&file, "two").unwrap();
     lab.commit();
-    assert_eq!(lab.latest(repo)[2], same, "committed the checked files");
-    fs::write(&file, "three").unwrap();
-    assert_eq!(lab.latest(repo)[2], different, "edited after the check");
+    assert_eq!(lab.latest(repo)[2], different, "committed");
     lab.approve("files", &["sh", "-c", "date +%s%N > stamp"]);
     let list = lab.ok(repo, &["check"]);
     assert!(list.contains("  Another command is approved under this name now.\n"));
@@ -174,6 +220,31 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     assert_eq!(lab.ok(&clone, &["check"]), none);
     let status = lab.fyrr(&clone, &["check", "files"]).status().unwrap();
     assert_eq!(status.code(), Some(EXIT_CONFIG));
+    // Nor does a copied or readable file bring approvals along.
+    let cloned = fs::read_dir(&repositories)
+        .unwrap()
+        .map(|entry| only(&entry.unwrap().path()).join("checks.sqlite"))
+        .find(|path| *path != store)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&cloned).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let empty = fs::read(&cloned).unwrap();
+    fs::copy(&store, &cloned).unwrap();
+    let refused = || {
+        let out = lab.fyrr(&clone, &["check", "files"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            text(&out).1.contains("the private check store failed"),
+            "{out:?}"
+        );
+        assert!(!clone.join("stamp").exists());
+    };
+    refused();
+    fs::write(&cloned, empty).unwrap();
+    fs::set_permissions(&cloned, fs::Permissions::from_mode(0o644)).unwrap();
+    refused();
 
     let later = lab
         .fyrr(repo, &["check"])

@@ -28,7 +28,7 @@ pub struct Project {
     pub revision: Option<String>,
 }
 
-fn git(home: &Path, cwd: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+pub(crate) fn git(home: &Path, cwd: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
     // Inherited GIT_DIR, GIT_WORK_TREE and configuration overrides must not
     // select another project's state. Never forward Git diagnostics to a client.
     let output = Command::new("git")

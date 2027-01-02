@@ -132,12 +132,12 @@ fyrr check test
 fyrr check
 ```
 
-The list shows the result, the worktree it ran in and whether the files still match.
+The list shows the result, where it ran and what Git reports now.
 
 ```text
 test: failed with exit code 101. Started 2027-01-02 07:11:41 UTC, took 12 s.
   feat/retries at 4213bfb03fa4382f5c643a836f6b67d009f52423 with uncommitted changes, "/work/pay"
-  This worktree has the same files.
+  Git reports the same commit and changes in this worktree.
 ```
 
 **Approval.** It applies to this repository and its linked worktrees on this
@@ -176,11 +176,20 @@ path, the branch or detached state, the commit and whether files differed from i
 It never stores output or environment variables. The command itself is kept only
 with its approval. Results are deleted on the first use after 24 hours.
 
-A digest of all tracked and untracked files shows whether a result still applies.
-Staging or committing the same content keeps the match. Ignored files and the
-contents of nested repositories are not compared. If files change during the check,
-more than 1 GiB of them differ from the commit or a submodule is modified, the list
-says that they cannot be compared.
+The last line compares what Git reports in the current worktree with what it
+reported when the check ran: the commit, each changed or untracked file and its
+content. A new commit or staging a file counts as a difference. If anything
+changes during the check, or more than 256 MiB of files are changed or untracked,
+the list says that they cannot be compared.
+
+The same commit and changes do not prove that all files are the same. Git reports
+nothing about ignored files, files left out by a sparse checkout or line endings
+that it converts at checkout. The contents of submodules and nested repositories
+are not compared either. Repeat the check where that matters.
+
+The private `checks.sqlite` belongs to one repository and your account. fyrr
+refuses a copy from another clone, a link or a file that others can access. You can
+replace an approval, but not remove it.
 
 ## `fyrr mcp`
 

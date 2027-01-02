@@ -1,20 +1,17 @@
 //! Checks that fyrr runs itself, so that a result never rests on a client's report.
-use crate::project::Project;
+use crate::memory;
+use crate::project::{Project, git};
 use fyrr_core::clock::now;
 use fyrr_core::exit;
 use fyrr_core::limits::digest;
-use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use rusqlite::{Connection, OptionalExtension, params};
-use rustix::fs::{Mode, OFlags};
-use std::collections::BTreeMap;
+use std::env;
 use std::ffi::OsStr;
 use std::fmt::{self, Write};
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, IsTerminal, Read};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::fs;
+use std::io::{self, ErrorKind, IsTerminal};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
 use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
@@ -22,7 +19,7 @@ use std::time::Duration;
 const LIFETIME: i64 = 24 * 60 * 60;
 const LISTED: usize = 20;
 /// Changed files beyond this are too slow to read twice around every check.
-const MAX_CHANGED_BYTES: u64 = 1 << 30;
+const MAX_CHANGED_BYTES: u64 = 256 << 20;
 
 #[derive(Debug, clap::Args)]
 pub struct CheckArgs {
@@ -86,22 +83,38 @@ pub struct Confirmed {
     pub revision: Option<String>,
     /// Whether files differed from the commit, if Git could tell.
     pub dirty: Option<bool>,
-    /// Whether the reading worktree has the files that the check ran on. None
-    /// if they changed during the check or either side is unknown.
-    pub same_files: Option<bool>,
+    /// Whether Git reports the same commit and changes in the reading worktree.
+    /// None if they changed during the check or either side is unknown. Files
+    /// can still differ where Git reports nothing, as in a sparse checkout.
+    pub same_state: Option<bool>,
 }
 
 fn open(project: &Project) -> rusqlite::Result<Connection> {
-    let db = Connection::open(project.shared.join("checks.sqlite"))?;
+    let path = project.shared.join("checks.sqlite");
+    if memory::create(&path).is_err() || !memory::is_private(&path) {
+        return Err(rusqlite::Error::InvalidPath(path));
+    }
+    let db = memory::connect(&path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS approved (name TEXT PRIMARY KEY, argv TEXT NOT NULL) STRICT;
+        "CREATE TABLE IF NOT EXISTS repository (owner TEXT NOT NULL) STRICT;
+         CREATE TABLE IF NOT EXISTS approved (name TEXT PRIMARY KEY, argv TEXT NOT NULL) STRICT;
          CREATE TABLE IF NOT EXISTS results (
-             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, command TEXT NOT NULL,
+             id TEXT PRIMARY KEY, name TEXT NOT NULL, command TEXT NOT NULL,
              started INTEGER NOT NULL, ended INTEGER, code INTEGER, signal INTEGER,
-             worktree TEXT NOT NULL, branch TEXT, revision TEXT, dirty INTEGER, files TEXT
+             worktree TEXT NOT NULL, branch TEXT, revision TEXT, dirty INTEGER, state TEXT
          ) STRICT;",
     )?;
+    let owner = memory::owner(project, "local");
+    db.execute(
+        "INSERT INTO repository SELECT ? WHERE NOT EXISTS (SELECT 1 FROM repository)",
+        [&owner],
+    )?;
+    // A file copied from another repository must not bring its approvals along.
+    let stored: String = db.query_row("SELECT owner FROM repository", [], |row| row.get(0))?;
+    if stored != owner {
+        return Err(rusqlite::Error::InvalidPath(path));
+    }
     db.execute(
         "DELETE FROM results WHERE coalesce(ended, started) <= ?",
         [now().timestamp() - LIFETIME],
@@ -109,145 +122,97 @@ fn open(project: &Project) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+fn outcome(ended: Option<i64>, code: Option<i32>, signal: Option<i32>) -> Outcome {
+    match (ended, code, signal) {
+        (Some(_), Some(0), _) => Outcome::Passed,
+        (Some(_), Some(code), _) => Outcome::Failed(code),
+        (Some(_), None, Some(signal)) => Outcome::Killed(signal),
+        _ => Outcome::NoResult,
+    }
+}
+
 /// The results of the last 24 hours in every worktree of the repository,
 /// latest start first. A started check without an end has no result.
 pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
-    let current = files(project).ok().map(|(files, _)| files);
+    let current = state(project).ok().map(|(state, _)| state);
     open(project)?
         .prepare(
             "SELECT name, command, argv, started, ended, code, signal, worktree, branch,
-                    revision, dirty, files
-             FROM results LEFT JOIN approved USING (name) ORDER BY id DESC",
+                    revision, dirty, state
+             FROM results LEFT JOIN approved USING (name) ORDER BY results.rowid DESC",
         )?
         .query_map([], |row| {
             let command: String = row.get("command")?;
             let argv: Option<String> = row.get("argv")?;
-            let files: Option<String> = row.get("files")?;
+            let state: Option<String> = row.get("state")?;
+            let ended: Option<i64> = row.get("ended")?;
             Ok(Confirmed {
                 name: row.get("name")?,
                 approved: argv.is_some_and(|argv| digest(argv.as_bytes()) == command),
-                outcome: match (row.get("code")?, row.get("signal")?) {
-                    (Some(0), _) => Outcome::Passed,
-                    (Some(code), _) => Outcome::Failed(code),
-                    (None, Some(signal)) => Outcome::Killed(signal),
-                    (None, None) => Outcome::NoResult,
-                },
+                outcome: outcome(ended, row.get("code")?, row.get("signal")?),
                 started: row.get("started")?,
-                ended: row.get("ended")?,
+                ended,
                 worktree: row.get("worktree")?,
                 branch: row.get("branch")?,
                 revision: row.get("revision")?,
                 dirty: row.get("dirty")?,
-                same_files: files.zip(current.as_ref()).map(|(a, b)| a == *b),
+                same_state: state.zip(current.as_ref()).map(|(a, b)| a == *b),
             })
         })?
         .collect()
 }
 
-fn git(root: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    // Like the worktree lookup, ignore inherited Git settings and never fetch.
-    let output = Command::new("git")
-        .env_clear()
-        .env("HOME", std::env::home_dir().unwrap_or_default())
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(root)
-        .args(["-c", "core.fsmonitor=false"])
-        .args(args)
-        .output()?;
-    if !output.status.success() {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    Ok(output.stdout)
-}
-
-/// A digest of the tracked and untracked files, and whether any differs from
-/// the commit. Staging or committing the same bytes keeps the digest.
-fn files(project: &Project) -> io::Result<(String, bool)> {
+/// A digest of the commit and changes that Git reports, with the contents of
+/// the changed files, and whether there are any.
+fn state(project: &Project) -> io::Result<(String, bool)> {
     let bad = ErrorKind::InvalidData;
-    let mut tree = BTreeMap::new();
-    let index = git(&project.root, &["ls-files", "--stage", "-z"])?;
-    for entry in index.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
-        // "<mode> <object> <stage>\t<path>"
-        let tab = entry.iter().position(|b| *b == b'\t').ok_or(bad)?;
-        let blob = str::from_utf8(&entry[..tab])
-            .ok()
-            .and_then(|s| s.rsplit_once(' '));
-        tree.insert(&entry[tab + 1..], blob.ok_or(bad)?.0.to_owned());
-    }
     let status = git(
+        &env::home_dir().unwrap_or_default(),
         &project.root,
         &[
+            "-c",
+            "core.fsmonitor=false",
             "status",
-            "--porcelain",
+            "--porcelain=v2",
+            "--branch",
+            "--no-ahead-behind",
             "-z",
             "--untracked-files=all",
             "--no-renames",
             "--ignore-submodules=none",
         ],
     )?;
-    let sha1 = project.revision.as_ref().is_none_or(|id| id.len() == 40);
-    let mut left = MAX_CHANGED_BYTES;
+    let (mut state, mut dirty, mut left) = (Vec::new(), false, MAX_CHANGED_BYTES);
     for entry in status.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
-        // "XY <path>"
-        let path = entry.get(3..).ok_or(bad)?;
-        let indexed = tree.remove(path);
-        let file = project.root.join(OsStr::from_bytes(path));
-        let meta = match file.symlink_metadata() {
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                continue;
-            }
-            meta => meta?,
+        // The path is the last field and can contain spaces.
+        let fields = match entry[0] {
+            b'#' if entry.starts_with(b"# branch.oid ") => 0,
+            b'#' => continue,
+            b'?' => 2,
+            b'1' => 9,
+            b'u' => 11,
+            _ => return Err(bad.into()),
         };
-        let mut data: Box<dyn Read> = if meta.is_symlink() {
-            Box::new(io::Cursor::new(
-                fs::read_link(&file)?.into_os_string().into_encoded_bytes(),
-            ))
-        } else if meta.is_file() {
-            // Do not wait for a writer if a pipe takes the file's place.
-            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            Box::new(File::from(rustix::fs::open(&file, flags, Mode::empty())?))
-        } else if meta.is_dir() && !indexed.is_some_and(|blob| blob.starts_with("160000 ")) {
-            // Git names a nested repository without looking inside.
-            continue;
-        } else {
-            return Err(bad.into());
-        };
-        left = left
-            .checked_sub(meta.len())
-            .ok_or(ErrorKind::FileTooLarge)?;
-        // Git's own object ID, so that a commit of these bytes changes nothing.
-        let mut hash = Context::new(if sha1 {
-            &SHA1_FOR_LEGACY_USE_ONLY
-        } else {
-            &SHA256
-        });
-        hash.update(format!("blob {}\0", meta.len()).as_bytes());
-        let mut chunk = vec![0; 64 << 10];
-        loop {
-            match data.read(&mut chunk)? {
-                0 => break,
-                n => hash.update(&chunk[..n]),
-            }
-        }
-        let mode = match meta.mode() {
-            _ if meta.is_symlink() => "120000",
-            mode if mode & 0o100 != 0 => "100755",
-            _ => "100644",
-        };
-        tree.insert(path, format!("{mode} {}", hex::encode(hash.finish())));
-    }
-    let mut state = Vec::new();
-    for (path, blob) in tree {
-        state.extend_from_slice(blob.as_bytes());
-        state.push(b' ');
-        state.extend_from_slice(path);
+        state.extend_from_slice(entry);
         state.push(0);
+        if fields == 0 {
+            continue;
+        }
+        dirty = true;
+        let path = entry.splitn(fields, |b| *b == b' ').last().ok_or(bad)?;
+        let file = project.root.join(OsStr::from_bytes(path));
+        // Git reports a deleted file, a submodule or a nested repository without contents.
+        let data = match file.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => fs::read_link(&file)?.into_os_string().into_vec(),
+            Ok(meta) if meta.is_file() => {
+                left = left.checked_sub(meta.len()).ok_or(bad)?;
+                fs::read(&file)?
+            }
+            _ => continue,
+        };
+        state.extend_from_slice(digest(&data).as_bytes());
     }
-    Ok((digest(&state), !status.is_empty()))
+    Ok((digest(&state), dirty))
 }
 
 #[allow(clippy::print_stderr)]
@@ -302,10 +267,10 @@ fn list(project: &Project) -> rusqlite::Result<ExitCode> {
                 None => ", uncommitted changes unknown",
             },
             result.worktree,
-            match result.same_files {
-                Some(true) => "This worktree has the same files.",
-                Some(false) => "This worktree has different files.",
-                None => "The files changed during the check or cannot be compared.",
+            match result.same_state {
+                Some(true) => "Git reports the same commit and changes in this worktree.",
+                Some(false) => "Git reports another commit or other changes in this worktree.",
+                None => "The commit or files changed during the check or cannot be compared.",
             },
         );
         if !result.approved {
@@ -377,12 +342,15 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
              Approve one with `fyrr check NAME --approve -- PROGRAM ARGUMENTS`",
         ));
     };
-    let (before, dirty) = files(project).ok().unzip();
+    let (before, dirty) = state(project).ok().unzip();
+    let id =
+        crate::random_hex_16().map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     // Nobody may be left to report a kill. Only a later end makes this a result.
     db.execute(
-        "INSERT INTO results (name, command, started, worktree, branch, revision, dirty, files)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO results (id, name, command, started, worktree, branch, revision, dirty, state)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
+            id,
             name,
             digest(argv.as_bytes()),
             now().timestamp(),
@@ -393,7 +361,6 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
             before
         ],
     )?;
-    let id = db.last_insert_rowid();
     drop(db);
     let argv: Vec<String> = serde_json::from_str(&argv).unwrap_or_default();
     let status = match start(project, &argv).and_then(wait) {
@@ -415,10 +382,10 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
     let code = status
         .code()
         .filter(|_| !INTERRUPTED.load(Ordering::Relaxed));
-    let after = files(project).ok().map(|(files, _)| files);
+    let after = state(project).ok().map(|(state, _)| state);
     let saved = open(project).and_then(|db| {
         db.execute(
-            "UPDATE results SET ended = ?, code = ?, signal = ?, files = ? WHERE id = ?",
+            "UPDATE results SET ended = ?, code = ?, signal = ?, state = ? WHERE id = ?",
             params![
                 now().timestamp(),
                 code,
@@ -542,4 +509,22 @@ fn exit_like(status: ExitStatus) -> ExitCode {
     }
     // Only a blocked signal gets here.
     ExitCode::from(u8::try_from(128 + signal).unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_ended_check_has_a_result() {
+        for (code, signal, ended) in [
+            (Some(0), None, Outcome::Passed),
+            (Some(3), None, Outcome::Failed(3)),
+            (None, Some(9), Outcome::Killed(9)),
+            (None, None, Outcome::NoResult),
+        ] {
+            assert_eq!(outcome(Some(1), code, signal), ended);
+            assert_eq!(outcome(None, code, signal), Outcome::NoResult);
+        }
+    }
 }
