@@ -2,7 +2,7 @@
 
 Ask your agent about your notes or your team's documents. A **reader** answers
 searches over the Model Context Protocol (MCP). Choose **one** setup per client.
-If you already added `fyrr` in the quickstart, go straight to
+If you already added fyrr in the quickstart, go straight to
 [checking that the agent searches](#check-that-the-agent-searches).
 
 - **Local Compose** runs the reader over stdio. Start the [sample handbook](quickstart.md)
@@ -15,6 +15,11 @@ If you already added `fyrr` in the quickstart, go straight to
   with its HTTPS address. Have your secret manager set `FYRR_API_KEY` in the environment
   that starts the client. Keep the references below as written. Claude Desktop uses a
   connector form instead. See [API keys](http-users.md#api-keys) to issue a key.
+
+Your notes are named `fyrr-notes` and your team's reader `fyrr-team`, because
+[`fyrr init`](cli.md#connect-claude-code-and-codex) names its own entry `fyrr`. One client can
+hold all three. An existing entry `fyrr` for your notes or your team keeps working. To rename
+it, run `claude mcp remove fyrr` or `codex mcp remove fyrr`, then add it again as below.
 
 [Claude Code](#claude-code) · [Codex](#codex) · [Cursor](#cursor) ·
 [VS Code](#vs-code) · [Claude Desktop](#claude-desktop) · [OpenCode](#opencode)
@@ -47,48 +52,48 @@ The page grants no access to documents.
 **Local Compose**
 
 ```sh
-claude mcp add fyrr --scope user -- docker compose -p fyrr-local-cache exec -T fyrr python3 /cache reader serve
+claude mcp add fyrr-notes --scope user -- docker compose -p fyrr-local-cache exec -T fyrr python3 /cache reader serve
 ```
 
 **HTTP with an API key** (keep the single quotes)
 
 ```sh
-claude mcp add --scope user --transport http fyrr https://fyrr.example.com/mcp --header 'Authorization: Bearer ${FYRR_API_KEY}'
+claude mcp add --scope user --transport http fyrr-team https://fyrr.example.com/mcp --header 'Authorization: Bearer ${FYRR_API_KEY}'
 ```
 
-Open `/mcp` in Claude Code. Check that `fyrr` is connected and offers `search`.
+Open `/mcp` in Claude Code. Check that `fyrr-notes` or `fyrr-team` is connected and offers `search`.
 
 ## Codex
 
 **Local Compose**
 
 ```sh
-codex mcp add fyrr -- docker compose -p fyrr-local-cache exec -T fyrr python3 /cache reader serve
+codex mcp add fyrr-notes -- docker compose -p fyrr-local-cache exec -T fyrr python3 /cache reader serve
 ```
 
 **HTTP with an API key**
 
 ```sh
-codex mcp add fyrr --url https://fyrr.example.com/mcp --bearer-token-env-var FYRR_API_KEY
+codex mcp add fyrr-team --url https://fyrr.example.com/mcp --bearer-token-env-var FYRR_API_KEY
 ```
 
-In Codex, run `/mcp` and look for `search` under `fyrr`. The output of
+In Codex, run `/mcp` and look for `search` under `fyrr-notes` or `fyrr-team`. The output of
 `codex mcp list` alone only confirms registration.
 
 If Docker in your shell needs `DOCKER_HOST` (for example with rootless Docker),
-add `env_vars = ["DOCKER_HOST"]` under `[mcp_servers.fyrr]` in `~/.codex/config.toml`.
+add `env_vars = ["DOCKER_HOST"]` under `[mcp_servers.fyrr-notes]` in `~/.codex/config.toml`.
 Otherwise Codex can try the wrong socket and fail the MCP handshake.
 
 ## Cursor
 
-**Local Compose** · [Install in Cursor](cursor://anysphere.cursor-deeplink/mcp/install?name=fyrr&config=eyJjb21tYW5kIjoiZG9ja2VyIiwiYXJncyI6WyJjb21wb3NlIiwiLXAiLCJmeXJyLWxvY2FsLWNhY2hlIiwiZXhlYyIsIi1UIiwiZnlyciIsInB5dGhvbjMiLCIvY2FjaGUiLCJyZWFkZXIiLCJzZXJ2ZSJdfQ%3D%3D)
+**Local Compose** · [Install in Cursor](cursor://anysphere.cursor-deeplink/mcp/install?name=fyrr-notes&config=eyJjb21tYW5kIjoiZG9ja2VyIiwiYXJncyI6WyJjb21wb3NlIiwiLXAiLCJmeXJyLWxvY2FsLWNhY2hlIiwiZXhlYyIsIi1UIiwiZnlyciIsInB5dGhvbjMiLCIvY2FjaGUiLCJyZWFkZXIiLCJzZXJ2ZSJdfQ%3D%3D)
 or edit [`.cursor/mcp.json`](https://cursor.com/docs/context/mcp) in the project
 (`~/.cursor/mcp.json` for all projects).
 
 ```json
 {
   "mcpServers": {
-    "fyrr": {
+    "fyrr-notes": {
       "command": "docker",
       "args": ["compose", "-p", "fyrr-local-cache", "exec", "-T", "fyrr", "python3", "/cache", "reader", "serve"]
     }
@@ -101,7 +106,7 @@ or edit [`.cursor/mcp.json`](https://cursor.com/docs/context/mcp) in the project
 ```json
 {
   "mcpServers": {
-    "fyrr": {
+    "fyrr-team": {
       "url": "https://fyrr.example.com/mcp",
       "headers": {"Authorization": "Bearer ${env:FYRR_API_KEY}"}
     }
@@ -109,11 +114,11 @@ or edit [`.cursor/mcp.json`](https://cursor.com/docs/context/mcp) in the project
 }
 ```
 
-In Cursor's MCP settings, enable `fyrr` and check that `search` appears in its tools.
+In Cursor's MCP settings, enable `fyrr-notes` or `fyrr-team` and check that `search` appears in its tools.
 
 ## VS Code
 
-**Local Compose** · [Install in VS Code](vscode:mcp/install?%7B%22name%22%3A%22fyrr%22%2C%22command%22%3A%22docker%22%2C%22args%22%3A%5B%22compose%22%2C%22-p%22%2C%22fyrr-local-cache%22%2C%22exec%22%2C%22-T%22%2C%22fyrr%22%2C%22python3%22%2C%22%2Fcache%22%2C%22reader%22%2C%22serve%22%5D%7D)
+**Local Compose** · [Install in VS Code](vscode:mcp/install?%7B%22name%22%3A%22fyrr-notes%22%2C%22command%22%3A%22docker%22%2C%22args%22%3A%5B%22compose%22%2C%22-p%22%2C%22fyrr-local-cache%22%2C%22exec%22%2C%22-T%22%2C%22fyrr%22%2C%22python3%22%2C%22%2Fcache%22%2C%22reader%22%2C%22serve%22%5D%7D)
 opens the server for review. Check the install destination. For a shared Copilot setup,
 edit [`.mcp.json` at the workspace root](https://code.visualstudio.com/docs/agents/reference/mcp-configuration.md)
 directly. The legacy `.vscode/mcp.json` uses a different format.
@@ -121,7 +126,7 @@ directly. The legacy `.vscode/mcp.json` uses a different format.
 ```json
 {
   "mcpServers": {
-    "fyrr": {
+    "fyrr-notes": {
       "type": "stdio",
       "command": "docker",
       "args": ["compose", "-p", "fyrr-local-cache", "exec", "-T", "fyrr", "python3", "/cache", "reader", "serve"],
@@ -136,7 +141,7 @@ directly. The legacy `.vscode/mcp.json` uses a different format.
 ```json
 {
   "mcpServers": {
-    "fyrr": {
+    "fyrr-team": {
       "type": "http",
       "url": "https://fyrr.example.com/mcp",
       "headers": {"Authorization": "Bearer ${FYRR_API_KEY}"},
@@ -147,7 +152,7 @@ directly. The legacy `.vscode/mcp.json` uses a different format.
 ```
 
 Run **MCP: List Servers** in the Command Palette for your Copilot session.
-Select `fyrr` and check that `search` is available in chat.
+Select `fyrr-notes` or `fyrr-team` and check that `search` is available in chat.
 
 ## Claude Desktop
 
@@ -157,7 +162,7 @@ Select `fyrr` and check that `search` is available in chat.
 ```json
 {
   "mcpServers": {
-    "fyrr": {
+    "fyrr-notes": {
       "command": "docker",
       "args": ["compose", "-p", "fyrr-local-cache", "exec", "-T", "fyrr", "python3", "/cache", "reader", "serve"]
     }
@@ -173,7 +178,7 @@ Under **Connectors → Add → Add custom connector**, use
 
 ```text
 URL             https://fyrr.example.com/mcp
-Name            fyrr
+Name            fyrr-team
 Sign-in method  API key
 Send as         Authorization: Bearer
 ```
@@ -181,7 +186,7 @@ Send as         Authorization: Bearer
 Claude connects from Anthropic's servers. The reader must be reachable from there.
 Get your team's approval before sharing the key with Anthropic. Paste just the key
 into the API key field and choose **Add**. The form adds `Bearer` and cannot read your shell
-environment. In a new chat, open the connectors menu and check for `fyrr` and `search`.
+environment. In a new chat, open the connectors menu and check for `fyrr-team` and `search`.
 
 ## OpenCode
 
@@ -191,7 +196,7 @@ project or `~/.config/opencode/opencode.json` for all projects
 ```json
 {
   "mcp": {
-    "fyrr": {
+    "fyrr-notes": {
       "type": "local",
       "command": ["docker", "compose", "-p", "fyrr-local-cache", "exec", "-T", "fyrr", "python3", "/cache", "reader", "serve"]
     }
@@ -204,7 +209,7 @@ project or `~/.config/opencode/opencode.json` for all projects
 ```json
 {
   "mcp": {
-    "fyrr": {
+    "fyrr-team": {
       "type": "remote",
       "url": "https://fyrr.example.com/mcp",
       "oauth": false,
@@ -214,7 +219,7 @@ project or `~/.config/opencode/opencode.json` for all projects
 }
 ```
 
-Run `opencode mcp list`. Look for `fyrr` marked connected.
+Run `opencode mcp list`. Look for `fyrr-notes` or `fyrr-team` marked connected.
 
 ## If the client cannot find Docker
 
@@ -239,30 +244,30 @@ address.
 1. Add the reader for all your projects:
 
    ```sh
-   claude mcp add --scope user --transport http fyrr https://fyrr.example.com/mcp
+   claude mcp add --scope user --transport http fyrr-team https://fyrr.example.com/mcp
    ```
 
    If your administrator gave you an OAuth client ID, such as `fyrr-mcp`, add
-   `--client-id ID` before the name `fyrr`.
+   `--client-id ID` before the name `fyrr-team`.
 
-2. Run `claude mcp login fyrr` and sign in in the browser. Inside Claude Code, use `/mcp`,
-   select fyrr and choose Authenticate.
+2. Run `claude mcp login fyrr-team` and sign in in the browser. Inside Claude Code, use
+   `/mcp`, select `fyrr-team` and choose Authenticate.
 
-**To check it,** run `claude mcp list`: fyrr is shown as connected. After your very first
-sign-in it can [fail for a while](#if-an-http-reader-does-not-work).
+**To check it,** run `claude mcp list`: `fyrr-team` is shown as connected. After your very
+first sign-in it can [fail for a while](#if-an-http-reader-does-not-work).
 
 ### Codex with company sign-in
 
 Codex signs you in while it adds the server:
 
 ```sh
-codex mcp add fyrr --url https://fyrr.example.com/mcp
+codex mcp add fyrr-team --url https://fyrr.example.com/mcp
 ```
 
 If your administrator gave you an OAuth client ID, add `--oauth-client-id=ID`.
 
-**To check it,** run `/mcp` in Codex and look for `search` under `fyrr`. To sign in again, run
-`codex mcp login fyrr`.
+**To check it,** run `/mcp` in Codex and look for `search` under `fyrr-team`. To sign in again, run
+`codex mcp login fyrr-team`.
 
 ### If an HTTP reader does not work
 
@@ -299,14 +304,14 @@ come from a repository you do not trust.
 ### Claude Code with a local reader
 
 ```sh
-claude mcp add fyrr --scope user \
+claude mcp add fyrr-notes --scope user \
   -- fyrr --config "$HOME/.config/fyrr/quickstart.toml" reader serve
 ```
 
 Start Claude Code from a shell that has `FYRR_IDENTITY_KEY`. It passes the variable to the
 reader and does not store it in its settings.
 
-**To check it,** run `/mcp` in Claude Code: fyrr is shown as connected.
+**To check it,** run `/mcp` in Claude Code: `fyrr-notes` is shown as connected.
 
 ### Codex with a local reader
 
@@ -315,13 +320,13 @@ key and every other variable that your configuration reads:
 
 ```toml
 # ~/.codex/config.toml
-[mcp_servers.fyrr]
+[mcp_servers.fyrr-notes]
 command = "fyrr"
 args = ["--config", "/home/you/.config/fyrr/quickstart.toml", "reader", "serve"]
 env_vars = ["FYRR_IDENTITY_KEY"]
 ```
 
-**To check it,** run `/mcp` in Codex and look for `search` under `fyrr`. Then [ask a
+**To check it,** run `/mcp` in Codex and look for `search` under `fyrr-notes`. Then [ask a
 question](#check-that-the-agent-searches).
 
 ### If a local reader does not work

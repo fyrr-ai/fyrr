@@ -91,9 +91,9 @@ use.
 5. **Connect a client** that has the secret in its environment:
 
    ```sh
-   claude mcp add --transport http fyrr https://fyrr.example.com/mcp \
+   claude mcp add --transport http fyrr-team https://fyrr.example.com/mcp \
      --header 'Authorization: Bearer ${FYRR_API_KEY_BUGFIX}'
-   codex mcp add fyrr --url https://fyrr.example.com/mcp \
+   codex mcp add fyrr-team --url https://fyrr.example.com/mcp \
      --bearer-token-env-var FYRR_API_KEY_BUGFIX
    ```
 
@@ -301,8 +301,8 @@ publishes the source on schedule. To do it at once, run
 Each user adds the reader with the client `fyrr-mcp` from step 1, then signs in:
 
 ```sh
-claude mcp add --scope user --transport http --client-id fyrr-mcp fyrr https://fyrr.example.com/mcp
-codex mcp add fyrr --url https://fyrr.example.com/mcp --oauth-client-id fyrr-mcp
+claude mcp add --scope user --transport http --client-id fyrr-mcp fyrr-team https://fyrr.example.com/mcp
+codex mcp add fyrr-team --url https://fyrr.example.com/mcp --oauth-client-id fyrr-mcp
 ```
 
 The ID is needed because Keycloak, as it is installed, does not let unknown clients

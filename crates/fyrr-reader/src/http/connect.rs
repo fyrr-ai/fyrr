@@ -35,7 +35,7 @@ pub(super) fn page(
     let mut vs_code = json!({"type":"http","url":url});
     let mut opencode = json!({"type":"remote","url":url});
     let mut claude = "claude mcp add --scope user --transport http".to_owned();
-    let mut codex = format!("codex mcp add fyrr --url {}", shell(url));
+    let mut codex = format!("codex mcp add fyrr-team --url {}", shell(url));
     let sign_in;
     let claude_login;
     let other;
@@ -68,14 +68,14 @@ pub(super) fn page(
         opencode["oauth"] = json!(false);
         opencode["headers"] = json!({"Authorization":"Bearer {env:FYRR_API_KEY}"});
     }
-    let _ = write!(claude, " fyrr {}", shell(url));
+    let _ = write!(claude, " fyrr-team {}", shell(url));
     if !login {
         claude.push_str(" --header 'Authorization: Bearer ${FYRR_API_KEY}'");
     }
     let (vs_file, vs_code) = if login {
-        (".vscode/mcp.json", json!({"servers":{"fyrr":vs_code}}))
+        (".vscode/mcp.json", json!({"servers":{"fyrr-team":vs_code}}))
     } else {
-        (".mcp.json", json!({"mcpServers":{"fyrr":vs_code}}))
+        (".mcp.json", json!({"mcpServers":{"fyrr-team":vs_code}}))
     };
     let chatgpt = match (dedicated, login) {
         (true, true) => "Add a connector with the MCP address above, select OAuth and sign in.",
@@ -94,7 +94,7 @@ pub(super) fn page(
     };
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("modal", "add-custom-connector")
-        .append_pair("connectorName", "fyrr")
+        .append_pair("connectorName", "fyrr-team")
         .append_pair("connectorUrl", url)
         .finish();
     let style = include_str!("connect.css");
@@ -107,15 +107,15 @@ pub(super) fn page(
         claude_login = claude_login,
         claude = escape(&claude),
         codex = escape(&codex),
-        cursor = escape(&json!({"mcpServers":{"fyrr":cursor}}).to_string()),
+        cursor = escape(&json!({"mcpServers":{"fyrr-team":cursor}}).to_string()),
         vs_file = vs_file,
         vs_code = escape(&vs_code.to_string()),
         opencode_login = if login {
-            "Run <code>opencode mcp auth fyrr</code> to sign in. "
+            "Run <code>opencode mcp auth fyrr-team</code> to sign in. "
         } else {
             ""
         },
-        opencode = escape(&json!({"mcp":{"fyrr":opencode}}).to_string()),
+        opencode = escape(&json!({"mcp":{"fyrr-team":opencode}}).to_string()),
         chatgpt = chatgpt,
         other = other,
         retry = if login {
@@ -152,7 +152,11 @@ mod tests {
             .into_body();
         let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         let html = std::str::from_utf8(&bytes).unwrap();
-        assert!(html.contains("codex mcp add fyrr --url &#39;https://team.example/mcp&#39; --oauth-client-id=&#39;-team&#39;"));
-        assert!(html.contains("opencode mcp auth fyrr"));
+        assert!(html.contains("codex mcp add fyrr-team --url &#39;https://team.example/mcp&#39; --oauth-client-id=&#39;-team&#39;"));
+        assert!(html.contains("opencode mcp auth fyrr-team<"));
+        // `fyrr init` owns the entry `fyrr`. Claude Code, Cursor, VS Code and
+        // OpenCode must not reuse it.
+        assert!(html.contains(" fyrr-team &#39;https://team.example/mcp&#39;</code>"));
+        assert_eq!(html.matches("{&quot;fyrr-team&quot;:{").count(), 3);
     }
 }
