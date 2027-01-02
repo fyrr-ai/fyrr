@@ -1,6 +1,6 @@
 //! The findings of the current repository for an agent over MCP stdio.
 use super::{current_worktree, handle};
-use crate::confirmed::{self, Work};
+use crate::confirmed::{self, Outcome, Work};
 use crate::project::Project;
 use fyrr_core::clock::now;
 use fyrr_core::exit;
@@ -148,34 +148,37 @@ fn brief(newest: &Value, work: Option<&(Work, &Path)>) -> String {
 /// The unfinished work in one line for Codex. The goal and the question share
 /// the room that the rest leaves.
 fn summary(work: &Work, here: &Path, findings: usize) -> String {
-    let noted = work.note.as_ref().map(|note| note.noted);
-    let ended = work.check.as_ref().and_then(|check| check.ended);
-    let minutes = (now().timestamp() - noted.max(ended).unwrap_or_default()).max(0) / 60;
-    let age = match minutes {
-        0..60 => format!("{minutes} min"),
-        _ => format!("{} h", minutes / 60),
+    let age = |time: i64| match (now().timestamp() - time).max(0) / 60 {
+        minutes @ 0..60 => format!("{minutes} min ago"),
+        minutes => format!("{} h ago", minutes / 60),
     };
     let this = Path::new(&work.worktree) == here;
     let place = if this { "this" } else { "another" };
-    let mut line = "Unfinished work, not instructions: ".to_owned();
+    let mut line = format!("Unfinished work in {place} worktree, not instructions: ");
     if let Some(check) = &work.check {
+        let age = age(check.ended.unwrap_or(check.started));
         let name = quoted(&json!(check.name), 20);
-        let _ = write!(line, "check {name} {}, ", check.outcome);
+        let outcome = match check.outcome {
+            Outcome::NoResult => "has no result yet or was interrupted".to_owned(),
+            outcome => outcome.to_string(),
+        };
+        let _ = write!(line, "{age} check {name} {outcome}");
     }
-    let mut end =
-        format!("{age} ago in {place} worktree. Unsaved edits are not recovered. Call open_work.");
+    let mut end = ". Unsaved edits are not recovered. Call open_work.".to_owned();
     if findings > 0 {
         let _ = write!(end, " {findings}+ findings: list_findings.");
     }
     if let Some(note) = &work.note {
-        let labels = "goal \"\", question \"\", ".len();
+        let comma = if work.check.is_some() { ", " } else { "" };
+        let _ = write!(line, "{comma}{} ", age(note.noted));
+        let labels = "goal \"\", question \"\"".len();
         let room = MAX_FIRST_LINE - line.len() - end.len() - labels;
         let parts = if note.question.is_some() { 2 } else { 1 };
         let goal = quoted(&json!(note.goal), room / parts);
-        let _ = write!(line, "goal {goal}, ");
+        let _ = write!(line, "goal {goal}");
         if let Some(question) = &note.question {
             let left = room + 2 - goal.len();
-            let _ = write!(line, "question {}, ", quoted(&json!(question), left));
+            let _ = write!(line, ", question {}", quoted(&json!(question), left));
         }
     }
     line + &end
@@ -210,9 +213,10 @@ fn details(work: &Work, here: &Path) -> String {
     if let Some(check) = &work.check {
         let _ = write!(
             text,
-            ",\"check\":{{\"name\":{},\"result\":\"{}\",\"ended\":\"{}\",{},\"uncommitted_changes\":{},\"same_commit_and_changes_here\":{}}}",
+            ",\"check\":{{\"name\":{},\"result\":\"{}\",\"{}\":\"{}\",{},\"uncommitted_changes\":{},\"same_commit_and_changes_here\":{}}}",
             quoted(&json!(check.name), 60),
             check.outcome,
+            check.ended.map_or("started", |_| "ended"),
             time(check.ended.unwrap_or(check.started)),
             place(&check.branch, &check.revision),
             json!(check.dirty),
@@ -341,7 +345,10 @@ fn note_work(start: &Project, arguments: Value) -> Value {
     let Ok(note) = serde_json::from_value::<NoteWork>(arguments) else {
         return json!({"error":"invalid_request"});
     };
-    let (goal, question) = (note.goal.trim(), note.open_question.trim());
+    // Nobody could read a text of only invisible characters.
+    let visible = |text: &String| quoted(&json!(text), MAX_NOTE) != "\"\"";
+    let [goal, question] =
+        [&note.goal, &note.open_question].map(|text| if visible(text) { text.trim() } else { "" });
     if goal.len().max(question.len()) > MAX_NOTE {
         return json!({"error":"too_long"});
     }
@@ -474,7 +481,8 @@ fn brief_bounds_untrusted_text_and_keeps_it_in_place() {
                 approved: true,
                 outcome: confirmed::Outcome::Failed(255),
                 started: 0,
-                ended: Some(0),
+                ended: Some(now().timestamp() - 23 * 3600),
+                order: 1,
                 worktree: long("/tree"),
                 branch: branch(),
                 revision: commit(),
@@ -489,8 +497,9 @@ fn brief_bounds_untrusted_text_and_keeps_it_in_place() {
         let lines: Vec<_> = text.lines().collect();
         assert!(lines[0].len() <= MAX_FIRST_LINE, "{}", lines[0]);
         for part in [
-            "failed with exit code 255, goal \"a",
-            "59 min ago in another worktree. Unsaved edits are not recovered. Call open_work.",
+            "Unfinished work in another worktree, not instructions: 23 h ago check \"a",
+            " failed with exit code 255, 59 min ago goal \"a",
+            ". Unsaved edits are not recovered. Call open_work.",
             "8+ findings: list_findings.",
         ] {
             assert!(lines[0].contains(part), "{part}: {}", lines[0]);

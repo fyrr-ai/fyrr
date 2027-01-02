@@ -85,6 +85,8 @@ pub struct Confirmed {
     /// Unix seconds.
     pub started: i64,
     pub ended: Option<i64>,
+    /// Later runs have a higher number, also if the clock moved back in between.
+    pub order: i64,
     pub worktree: String,
     /// Full symbolic ref, or None for a detached HEAD.
     pub branch: Option<String>,
@@ -116,8 +118,10 @@ fn open(project: &Project) -> rusqlite::Result<Connection> {
         thread::sleep(Duration::from_millis(25));
         tries < 1200 && !INTERRUPTED.load(Ordering::Relaxed)
     }))?;
+    // Without this, deleted contents stay in free pages.
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS repository (owner TEXT NOT NULL) STRICT;
+        "PRAGMA secure_delete=ON;
+         CREATE TABLE IF NOT EXISTS repository (owner TEXT NOT NULL) STRICT;
          CREATE TABLE IF NOT EXISTS approved (name TEXT PRIMARY KEY, argv TEXT NOT NULL) STRICT;
          CREATE TABLE IF NOT EXISTS results (
              id TEXT PRIMARY KEY, name TEXT NOT NULL, command TEXT NOT NULL,
@@ -174,7 +178,7 @@ pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
     expire(&db)?;
     let results = db
         .prepare(
-            "SELECT name, command, argv, started, ended, code, signal, worktree, branch,
+            "SELECT results.rowid AS run, name, command, argv, started, ended, code, signal, worktree, branch,
                     revision, dirty, state
              FROM results LEFT JOIN approved USING (name) ORDER BY started DESC, results.rowid DESC",
         )?
@@ -188,6 +192,7 @@ pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
                 outcome: outcome(ended, row.get("code")?, row.get("signal")?),
                 started: row.get("started")?,
                 ended,
+                order: row.get("run")?,
                 worktree: row.get("worktree")?,
                 branch: row.get("branch")?,
                 revision: row.get("revision")?,

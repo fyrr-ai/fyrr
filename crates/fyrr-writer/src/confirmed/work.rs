@@ -2,7 +2,8 @@
 use super::{Confirmed, Outcome, open, recent};
 use crate::project::Project;
 use fyrr_core::clock::now;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 /// What an agent said about its own work. Nothing confirms it.
@@ -58,29 +59,28 @@ pub fn unfinished(project: &Project) -> rusqlite::Result<Option<Work>> {
     let here = project.root.to_str().unwrap_or_default();
     // This also deletes what has expired.
     let mut checks = recent(project)?;
-    let note = open(project)?
-        .prepare("SELECT * FROM notes ORDER BY worktree = ? DESC, noted DESC LIMIT 1")?
-        .query_map([here], |row| {
-            Ok(Note {
-                worktree: row.get("worktree")?,
-                goal: row.get("goal")?,
-                question: row.get("question")?,
-                noted: row.get("noted")?,
-                branch: row.get("branch")?,
-                revision: row.get("revision")?,
-            })
-        })?
-        .next()
-        .transpose()?;
-    // A later result of the same check in the same worktree replaces an earlier one.
+    checks.sort_by_key(|check| Reverse(check.order));
+    let newest = "SELECT * FROM notes ORDER BY worktree = ? DESC, rowid DESC LIMIT 1";
+    let note = open(project)?.query_row(newest, [here], |row| {
+        Ok(Note {
+            worktree: row.get("worktree")?,
+            goal: row.get("goal")?,
+            question: row.get("question")?,
+            noted: row.get("noted")?,
+            branch: row.get("branch")?,
+            revision: row.get("revision")?,
+        })
+    });
+    let note = note.optional()?;
+    // A later run of the same check in the same worktree replaces an earlier one,
+    // also if it was interrupted or still runs.
     let mut seen = BTreeSet::new();
     checks.retain(|check| {
         check.approved
-            && check.outcome != Outcome::NoResult
             && note.as_ref().is_none_or(|n| n.worktree == check.worktree)
             && seen.insert((check.name.clone(), check.worktree.clone()))
     });
-    // The sort is stable, so the latest start stays first.
+    // The sort is stable, so the latest run stays first.
     checks.sort_by_key(|check| (check.outcome == Outcome::Passed, check.worktree != here));
     checks.retain(|check| note.is_some() || check.outcome != Outcome::Passed);
     let check = checks.into_iter().next();

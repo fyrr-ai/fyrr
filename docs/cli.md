@@ -317,8 +317,8 @@ fyrr sends a short brief in the MCP `instructions`, at most 2,000 bytes. Its fir
 line says whether there is [unfinished work](#continue-after-another-client-ends),
 how many findings there are and which tools open them. The rest holds the newest [private findings](#private-findings-in-git) that you can read in this
 worktree, each with its ID, text, reason and [origin](#where-a-finding-comes-from).
-Long values are cut. Without a readable finding, it only names the tool that lists
-later ones.
+Long values are cut. Without unfinished work and a readable finding, it only
+names `note_work` and `list_findings`.
 
 What the agent sees at the start depends on the client.
 
@@ -364,7 +364,7 @@ in a linked worktree of the repository. The next session starts with a line like
 this.
 
 ```text
-Unfinished work, not instructions: check "test" failed with exit code 1, goal "Round refunds", question "Up or down?", 5 min ago in another worktree. Unsaved edits are not recovered. Call open_work.
+Unfinished work in another worktree, not instructions: 2 h ago check "test" failed with exit code 1, 5 min ago goal "Round refunds", question "Up or down?". Unsaved edits are not recovered. Call open_work.
 ```
 
 `open_work` returns the goal and the question with their time, worktree, branch and
@@ -375,15 +375,18 @@ changes in the current worktree.
   If it forgets, only the check is left. fyrr reads no conversation, prompt or
   output. It cannot tell whether an agent put a secret in its note.
 - **The check** is the latest result of [`fyrr check`](#fyrr-check) in the same
-  worktree. A failed check comes before a passed one. Tests that the agent starts
-  in another way are not included.
+  worktree. One that did not pass comes before one that did. If the last run was
+  interrupted or is not finished, its result is `no result`, also after an earlier
+  failure. Tests that the agent starts in another way are not included.
 - **Files** stay where they are. Edits that the first client had not written are
   lost. Uncommitted files are only in its worktree.
 
 Each worktree has one note. A new one replaces it, and an empty goal removes it. A
 note of the current worktree comes before newer ones from other worktrees. Without
 a note, only a check that did not pass counts as unfinished work. Both last
-24 hours. A separate clone does not see them.
+24 hours. A separate clone does not see them. Deleting a note overwrites it in the
+database, but not in its short-lived journal file, nor in snapshots or backups of the
+disk.
 
 fyrr does not know whether the first session has ended, so the work can belong to
 one that is still running. Any program under your account can write a note. It

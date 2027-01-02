@@ -384,7 +384,8 @@ fn another_client_continues_after_the_first_one_dies() {
         line.starts_with("Call note_work ") && work.is_none(),
         "{line}"
     );
-    assert!(!lab.store().exists(), "reading creates no store");
+    let store = lab.store();
+    assert!(!store.exists(), "reading creates no store");
     let clone = lab.sandbox.output().join("clone");
     lab.ok(&clone, &["init"]);
 
@@ -417,9 +418,10 @@ fn another_client_continues_after_the_first_one_dies() {
     let (mut second, line, work) = lab.session(linked, &[]);
     assert_eq!(
         line,
-        "Unfinished work, not instructions: check \"test\" failed with exit code 1, \
-         goal \"Sečti refundace\", question \"Zaokrouhlit \\u003cnahoru\\u003e?\", \
-         0 min ago in another worktree. Unsaved edits are not recovered. Call open_work."
+        "Unfinished work in another worktree, not instructions: \
+         0 min ago check \"test\" failed with exit code 1, \
+         0 min ago goal \"Sečti refundace\", question \"Zaokrouhlit \\u003cnahoru\\u003e?\". \
+         Unsaved edits are not recovered. Call open_work."
     );
     let work = work.unwrap();
     let head = lab
@@ -455,12 +457,12 @@ fn another_client_continues_after_the_first_one_dies() {
     lab.git(&["worktree", "remove", "--force", "../linked ž"]);
     let (mut third, _, work) = lab.session(repo, &[]);
     assert_eq!(work.unwrap()["goal"], goal["goal"]);
-    let removed = note(&mut third, json!({"goal":" "}));
+    let removed = note(&mut third, json!({"goal":" \u{200b}\u{2060}"}));
     assert_eq!(removed["structuredContent"], json!({"status":"removed"}));
     let (_, line, work) = lab.session(repo, &[]);
     assert_eq!(work.unwrap()["worktree"], json!(linked));
     assert!(
-        line.contains("goal \"Druhý úkol\", 0 min ago in another worktree"),
+        line.contains(" in another worktree, not instructions: 0 min ago goal \"Druhý úkol\"."),
         "{line}"
     );
 
@@ -482,6 +484,55 @@ fn another_client_continues_after_the_first_one_dies() {
     note(&mut third, json!({"goal":"Hotovo?"}));
     let passed = lab.session(repo, &[]).2.unwrap();
     assert_eq!(passed["check"]["result"], "passed");
+
+    // The last run and the last note win, also if the clock moved back before them.
+    let clock = lab.sandbox.input("clock", "3600000");
+    let ahead = [("FYRR_TEST_CLOCK_FILE", clock.as_path())];
+    let run = |env: &[(&str, &Path)]| {
+        let mut check = lab.fyrr(repo, &["check", "test"]);
+        check.envs(env.iter().copied()).status().unwrap().code()
+    };
+    lab.approve("test", &["sh", "-c", "test -n \"$FYRR_TEST_CLOCK_FILE\""]);
+    assert_eq!((run(&ahead), run(&[])), (Some(0), Some(1)));
+    let failed = json!("failed with exit code 1");
+    assert_eq!(lab.session(repo, &[]).2.unwrap()["check"]["result"], failed);
+    note(&mut third, json!({"goal":""}));
+    assert_eq!(lab.session(repo, &[]).2.unwrap()["check"]["result"], failed);
+    // An interrupted run replaces the failure. fyrr cannot tell it from a running one.
+    lab.approve("test", &["sh", "-c", "kill -9 $PPID"]);
+    assert_eq!(run(&[]), None);
+    let (_, line, work) = lab.session(repo, &[]);
+    assert!(line.contains("check \"test\" has no result yet or was interrupted. "));
+    assert_eq!(work.unwrap()["check"]["result"], "no result");
+    for name in ["a", "b"] {
+        lab.git(&["worktree", "add", "-q", "--detach", &format!("../{name}")]);
+    }
+    let [a, b] = ["a", "b"].map(|name| lab.sandbox.output().join(name));
+    for dir in [&a, &b] {
+        lab.ok(dir, &["init"]);
+    }
+    note(
+        &mut lab.session(&a, &ahead).0,
+        json!({"goal":"SMAZANÝ první"}),
+    );
+    note(&mut lab.session(&b, &[]).0, json!({"goal":"SMAZANÝ druhý"}));
+    assert_eq!(lab.session(repo, &[]).2.unwrap()["goal"], "SMAZANÝ druhý");
+
+    // Neither a replaced nor an expired note stays in the file.
+    let kept = || {
+        let store = fs::read(&store).unwrap();
+        let goal = "SMAZANÝ".as_bytes();
+        store
+            .windows(goal.len())
+            .filter(|text| *text == goal)
+            .count()
+    };
+    assert_eq!(kept(), 2);
+    note(&mut lab.session(&a, &[]).0, json!({"goal":"x"}));
+    assert_eq!(kept(), 1);
+    fs::write(&clock, "86400000").unwrap();
+    assert!(lab.session(repo, &ahead).2.is_none());
+    assert_eq!(kept(), 0);
 }
 
 #[test]
