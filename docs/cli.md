@@ -215,6 +215,14 @@ Ctrl-C and signals sent to fyrr reach the command. If fyrr itself is killed with
 `SIGKILL`, Linux kills the command too. Processes that the command started itself
 are not included. On macOS the command keeps running.
 
+**Sandboxes.** `fyrr check` has to write its result to the private state directory.
+The default sandbox of Codex does not allow that. The command then exits with `78`,
+names what it cannot write and runs nothing. Codex can ask you to run it outside the
+sandbox. Answer `Yes, proceed` each time. Do not pick the answer that stops asking
+for commands that start with `fyrr check`, because it also covers
+`fyrr check NAME --approve --yes` with any command. `codex exec` cannot ask, so it
+cannot run a check in its default sandbox.
+
 **Results.** A result is `passed`, `failed with exit code N`, `killed by signal N`
 or `no result`. A check has no result while it runs, if the program did not start,
 or if fyrr was killed first. The same applies if the command exited by itself after
@@ -305,11 +313,19 @@ and Git, but no Python, index or network. Any reader configuration is ignored.
 { "command": "fyrr", "args": ["mcp"] }
 ```
 
-The session starts with a short brief in the MCP `instructions`. It holds the
+fyrr sends a short brief in the MCP `instructions`, at most 2,000 bytes. Its first
+line says how many findings there are and which tools open them. The rest holds the
 newest [private findings](#private-findings-in-git) that you can read in this
 worktree, each with its ID, text, reason and [origin](#where-a-finding-comes-from).
-Long values are cut, and the whole brief is at most 2,000 bytes. Without a
-readable finding, it only names the tool that lists later ones.
+Long values are cut. Without a readable finding, it only names the tool that lists
+later ones.
+
+What the agent sees at the start depends on the client.
+
+| Client | In the first request |
+| --- | --- |
+| Claude Code 2.1.358 | The whole brief |
+| Codex 0.180.0 | Only the first line, cut to 250 characters. The whole brief follows when the agent looks up a tool of fyrr. |
 
 | Tool | Result |
 | --- | --- |
@@ -333,9 +349,9 @@ characters or angle brackets. A space replaces an invisible character, so a
 joined emoji can look split.
 
 Several clients can run at once. Between calls a session writes nothing.
-Outside a repository or before `fyrr init`, the command exits with status 78 and
-asks you to run `fyrr init`. It also exits with 78 if `FYRR_HANDOFF` or
-`FYRR_HANDOFF_KEY` is set, because it never contacts a runner.
+Before `fyrr init`, the command exits with status 78 and asks you to run it. Outside
+a Git worktree it exits with 78 and asks for a worktree. It also exits with 78 if
+`FYRR_HANDOFF` or `FYRR_HANDOFF_KEY` is set, because it never contacts a runner.
 
 ## `fyrr config`
 

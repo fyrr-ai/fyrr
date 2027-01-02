@@ -20,7 +20,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
-- [Give an agent the findings of a repository](docs/cli.md#give-an-agent-the-findings-of-a-repository) with `fyrr mcp` after `fyrr init`. A session starts with the newest ones and checks a finding again each time the agent opens it (needs v0.3.0).
+- [Give an agent the findings of a repository](docs/cli.md#give-an-agent-the-findings-of-a-repository) with `fyrr mcp` after `fyrr init`. Claude Code starts with the newest ones. Codex starts with their number and the tools that open them. fyrr checks a finding again each time the agent opens it (needs v0.3.0).
 - Run [`fyrr init`](docs/cli.md#fyrr-init) once per new Git repository to [save, recall, correct and withdraw private findings](docs/cli.md#private-findings-in-git) with the full development build. Linked worktrees under your account share findings for 24 hours. Sending a finding still requires a custom runner on both builds (needs v0.3.0).
 - [`fyrr init`](docs/cli.md#connect-claude-code-and-codex) finds Claude Code and Codex and connects them with their own commands after one confirmation or with `--yes`. The Codex entry applies to all repositories (needs v0.3.0).
 - [Compare alternatives](docs/alternatives.md) covers permissions, hosting, prices and a side-by-side trial.

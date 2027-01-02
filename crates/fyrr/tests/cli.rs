@@ -1212,6 +1212,7 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
         lines.map(|l| serde_json::from_str(l).unwrap()).collect()
     };
     let (mut mcp, brief) = session(&repo);
+    assert!(brief.starts_with("Earlier agents left at least 1 finding about "));
     assert!(brief.contains("open it by ID with open_finding"));
     assert_eq!(
         advice(&brief),
@@ -1440,17 +1441,15 @@ PATH=${PATH#*:} exec git "$@"
         ),
         json!({"findings":[here(item(41))]})
     );
-    // The brief holds the findings saved last, as many as fit.
-    let briefed = || -> Vec<Value> {
-        let findings = advice(&session(&repo).1);
-        findings
-            .iter()
-            .map(|finding| finding["id"].clone())
-            .collect()
+    // The brief holds the findings saved last. Its other text decides how many fit.
+    let starts_with_newest = |saved: [u32; 8]| {
+        let brief = advice(&session(&repo).1);
+        assert!(brief.len() > 1, "{brief:?}");
+        for (finding, n) in brief.iter().zip(saved) {
+            assert_eq!(finding["id"], item(n)["id"]);
+        }
     };
-    let ids =
-        |range: &[u32]| -> Vec<Value> { range.iter().map(|n| item(*n)["id"].clone()).collect() };
-    assert_eq!(briefed(), ids(&[41, 40, 39, 38, 37, 36, 35]));
+    starts_with_newest([41, 40, 39, 38, 37, 36, 35, 34]);
     let note = |n: u32, text: &str| {
         let mut note = item(n);
         note["text"] = json!(text);
@@ -1481,7 +1480,7 @@ PATH=${PATH#*:} exec git "$@"
     );
     assert_eq!(run(&["recall", &last], "", 0), here(note(42, "opposite")));
     assert_eq!(group(&clone, 42, 1), denied);
-    assert_eq!(briefed(), ids(&[42, 32, 31, 30, 29, 28, 27]));
+    starts_with_newest([42, 32, 31, 30, 29, 28, 27, 26]);
     let newest = advice(&session(&repo).1);
     assert_eq!(newest[0]["origin"], here(item(42))["origin"]);
     // A large finding is left out whole, or returned whole when requested.
