@@ -1138,12 +1138,21 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
                 .success()
         );
     };
-    git(&["init", "-q"]);
+    // Git allows C1 terminal controls in both names.
+    git(&["init", "-q", "-b", "fix/\u{9b}2J"]);
     git(&["add", "."]);
     git(&["commit", "-qm", "evidence"]);
-    git(&["worktree", "add", "-q", "--detach", "../linked"]);
+    git(&["worktree", "add", "-q", "--detach", "../linked\u{9b}2J"]);
+    git(&["worktree", "add", "-q", "--detach", "../same/cwd"]);
     git(&["clone", "-q", "--no-hardlinks", ".", "../clone"]);
-    let linked = sandbox.output().join("linked");
+    let linked = sandbox.output().join("linked\u{9b}2J");
+    let head = fs::read_to_string(repo.join(".git/refs/heads/fix/\u{9b}2J")).unwrap();
+    let origin = |worktree: Option<&str>, branch: Option<&str>| {
+        json!({
+            "worktree":worktree,"worktree_exists":worktree.is_some(),
+            "branch":branch,"commit":head.trim()
+        })
+    };
     let clone = sandbox.output().join("clone");
     let id = HANDOFF_ID;
     let save = ["remember", "--id", id];
@@ -1170,7 +1179,9 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
     assert_eq!(run_at(&linked, &save, &finding, 0), saved);
     let recall = ["recall", id];
     let denied = json!({"error":"withheld"});
-    let first = json!({"findings":[saved]});
+    let mut listed = saved.clone();
+    listed["origin"] = origin(Some("linked 2J"), None);
+    let first = json!({"findings":[listed]});
     assert_eq!(run_at(&clone, &list, "", 0), empty);
     assert_eq!(run(&list, "not JSON", 0), first);
     assert_eq!(run(&["remember", "--list", "--after", id], "", 0), empty);
@@ -1219,7 +1230,9 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
     );
     assert_eq!(run_at(&clone, &recall, "", 1), denied);
     // Only the detached worktree ran init in this repository.
-    assert_eq!(run(&recall, "", 0)["text"], "Čaj 📦");
+    let reply = run(&recall, "", 0);
+    assert_eq!(reply["text"], "Čaj 📦");
+    assert_eq!(reply["origin"], listed["origin"]);
     fs::write(&source, "different in this checkout").unwrap();
     assert_eq!(run(&list, "", 0), empty);
     assert_eq!(run_at(&linked, &list, "", 0), first);
@@ -1283,8 +1296,8 @@ PATH=${PATH#*:} exec git "$@"
         fs::remove_file(home.join("paused")).unwrap();
         paused
     };
-    let paused = pause(["recall", paused_id], "2\n");
-    let listing = pause(list, "3\n");
+    let paused = pause(["recall", paused_id], "3\n");
+    let listing = pause(list, "4\n");
     let withdrawn = command(&linked)
         .args(["remember", "--id", paused_id, "--withdraw", "1"])
         .output()
@@ -1304,8 +1317,10 @@ PATH=${PATH#*:} exec git "$@"
         serde_json::from_slice::<Value>(&out.stderr).unwrap(),
         denied
     );
-    git(&["worktree", "remove", "../linked"]);
-    assert_eq!(run(&recall, "", 0)["text"], "Čaj 📦");
+    git(&["worktree", "remove", "../linked\u{9b}2J"]);
+    let reply = run(&recall, "", 0);
+    assert_eq!(reply["text"], "Čaj 📦");
+    assert_eq!(reply["origin"], origin(None, None));
     assert_eq!(run(&save, &finding, 0), saved);
     let database = sandbox
         .written_files()
@@ -1363,17 +1378,21 @@ PATH=${PATH#*:} exec git "$@"
     }
     fs::write(&source, "different").unwrap();
     let item = |n: u32| json!({"id":format!("{n:032x}"),"version":1,"status":"saved"});
-    assert_eq!(
-        run(&list, "", 0),
-        json!({"findings":(33..=40).map(item).collect::<Vec<_>>()})
-    );
+    // Another worktree also ends in `cwd`.
+    let here = origin(Some("run/cwd"), Some("fix/ 2J"));
+    let from_here = |mut reply: Value| {
+        reply["origin"] = here.clone();
+        reply
+    };
+    let page: Vec<_> = (33..=40).map(|n| from_here(item(n))).collect();
+    assert_eq!(run(&list, "", 0), json!({"findings":page}));
     assert_eq!(
         run(
             &["remember", "--list", "--after", &format!("{:032x}", 40)],
             "",
             0
         ),
-        json!({"findings":[item(41)]})
+        json!({"findings":[from_here(item(41))]})
     );
     let note = |n: u32, text: &str| {
         let mut note = item(n);
@@ -1403,7 +1422,10 @@ PATH=${PATH#*:} exec git "$@"
         group(&repo, 42, 0),
         json!({"evidence_refs":["košík","src/čaj 1"],"truncated":false,"findings":findings})
     );
-    assert_eq!(run(&["recall", &last], "", 0), note(42, "opposite"));
+    assert_eq!(
+        run(&["recall", &last], "", 0),
+        from_here(note(42, "opposite"))
+    );
     assert_eq!(group(&clone, 42, 1), denied);
     // A large finding is left out whole, or returned whole when requested.
     let long = "x".repeat(9000);
