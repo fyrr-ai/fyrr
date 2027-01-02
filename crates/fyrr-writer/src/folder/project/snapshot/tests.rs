@@ -38,8 +38,9 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
             p,
             &Origin {
                 branch: p.branch.clone(),
-                upgrade: false,
+                published: None,
                 slow: BTreeSet::new(),
+                sections: BTreeMap::new(),
             },
             &revision,
             path,
@@ -85,8 +86,9 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
         branch: project.branch.clone(),
         origin: Origin {
             branch: project.branch.clone(),
-            upgrade: false,
+            published: None,
             slow: BTreeSet::new(),
+            sections: BTreeMap::new(),
         },
         revision: revision.clone(),
         files: [(path.to_owned(), (blob.clone(), bytes.len()))].into(),
@@ -181,7 +183,7 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
 }
 
 #[tokio::test]
-async fn an_upgrade_keeps_published_syntax_when_parsing_takes_too_long() {
+async fn published_syntax_stays_when_parsing_takes_too_long() {
     let (_, dir) = crate::lease::tests::local_config("git-slow");
     let loaded = fyrr_core::config::parse(&format!(
         "[namespace]\nname='folder'\n[storage]\nuri='file://{}'\n\
@@ -201,10 +203,11 @@ async fn an_upgrade_keeps_published_syntax_when_parsing_takes_too_long() {
         branch: None,
         revision: Some(revision.clone()),
     };
-    let origin = |upgrade: bool, slow: &[&str]| Origin {
+    let origin = |published: Option<String>, slow: &[&str]| Origin {
         branch: None,
-        upgrade,
+        published,
         slow: slow.iter().map(|&path| path.to_owned()).collect(),
+        sections: BTreeMap::new(),
     };
     let text = "# 🍵\ndef sip(): pass\n";
     let blob = hex::encode(ring::digest::digest(
@@ -217,8 +220,8 @@ async fn an_upgrade_keeps_published_syntax_when_parsing_takes_too_long() {
 
     // What the older renderer published, before it knew scripts without a suffix.
     let old = crate::folder::project::Renderers(&[1]);
-    let fast = origin(false, &[]);
-    let late = origin(false, &["slow's.py", "sip"]);
+    let fast = origin(None, &[]);
+    let late = origin(None, &["slow's.py", "sip"]);
     let changes = [
         render(&late, "slow's.py", text),
         render(&fast, "sip", text),
@@ -239,16 +242,22 @@ async fn an_upgrade_keeps_published_syntax_when_parsing_takes_too_long() {
         (&["broken.py"], Err(WriterError::BatchInvalid)),
         (&["unknown.py"], Err(WriterError::BatchInvalid)),
     ] {
-        let kept = keeps_syntax(config, &origin(true, slow), &revision).await;
+        let mut origin = origin(Some(old.revision(&revision)), slow);
+        let kept = keep_syntax(config, &mut origin, &revision, &mut []).await;
         assert_eq!(kept, expected, "{slow:?}");
     }
-    // Without both an upgrade and a slow file, nothing is read from storage.
+    // Without both a published tree and a slow file, nothing is read from storage.
     let missing =
         fyrr_core::config::parse("[namespace]\nname='folder'\n[storage]\nuri='file:///missing'\n")
             .unwrap()
             .config;
-    for origin in [origin(true, &[]), origin(false, &["čaj.py"])] {
-        assert_eq!(keeps_syntax(&missing, &origin, &revision).await, Ok(()));
+    for (published, slow) in [
+        (Some(old.revision(&revision)), &[][..]),
+        (None, &["čaj.py"]),
+    ] {
+        let mut origin = origin(published, slow);
+        let kept = keep_syntax(&missing, &mut origin, &revision, &mut []).await;
+        assert_eq!(kept, Ok(()));
     }
 
     // A file published as text stays text, even if it could be parsed by now.
@@ -261,4 +270,95 @@ async fn an_upgrade_keeps_published_syntax_when_parsing_takes_too_long() {
     let map = kept.metadata.unwrap().connector_map.unwrap();
     assert_eq!(map["extraction_status"], "text_fallback");
     assert_eq!(map["reason"], "parse_limit");
+
+    // A replay of a published tree must not depend on how fast it parses. The
+    // metadata of a long file omits sections, so that one needs their lengths.
+    let long: String = (0..200).map(|n| format!("def čaj_{n}(): pass\n")).collect();
+    let files = [
+        ("long.py", long.as_str()),
+        ("sip", &python),
+        ("čaj.py", text),
+    ];
+    let tree = |origin: &Origin| files.map(|(path, text)| render(origin, path, text).0);
+    let lengths = |change: &DocumentChange| -> Vec<usize> {
+        change.sections.iter().map(|s| s.text.len()).collect()
+    };
+    let first = tree(&late);
+    assert!(first[0].sections.len() == 200 && first[2].sections.len() == 2);
+    let sync = async |changes: &[DocumentChange]| {
+        let sync = crate::python::sync_git_snapshot(&loaded, RENDERERS, &revision, changes.into());
+        Box::pin(sync).await
+    };
+    let (cursor, _) = sync(&first).await.unwrap();
+    let mut slow = origin(
+        Some(RENDERERS.revision(&revision)),
+        &["long.py", "sip", "čaj.py"],
+    );
+    let mut replay = tree(&slow);
+    assert_eq!(sync(&replay).await, Err(WriterError::ChangedRowsInvalid));
+    let refused = keep_syntax(config, &mut slow.clone(), &revision, &mut replay).await;
+    assert_eq!(refused, Err(WriterError::ChangedRowsInvalid));
+    slow.sections = [("long.py".to_owned(), lengths(&first[0]))].into();
+    keep_syntax(config, &mut slow, &revision, &mut replay)
+        .await
+        .unwrap();
+    assert_eq!(slow.slow, ["sip".to_owned()].into());
+    assert_eq!(sync(&replay).await, Ok((cursor, false)));
+
+    // Nor must a hit. Here `slow` stands for a parser that is now out of time.
+    let path = "čaj.py";
+    let published = &first[2];
+    fs::create_dir_all(&project.root).unwrap();
+    fs::write(project.root.join(path), text).unwrap();
+    let known = lengths(published);
+    let verify = |slow: &[&str], lengths: Option<&[usize]>, hit: &SearchHit| {
+        let mut origin = origin(None, slow);
+        origin.sections = lengths
+            .map(|lengths| (path.to_owned(), lengths.to_vec()))
+            .into_iter()
+            .collect();
+        let snapshot = Snapshot {
+            worktree: project.worktree_id.clone(),
+            branch: None,
+            origin,
+            revision: revision.clone(),
+            files: [(path.to_owned(), (blob.clone(), text.len()))].into(),
+            skipped: BTreeSet::new(),
+            unpublished: false,
+        };
+        snapshot.verify(&project, hit, "sip")
+    };
+    let location = json!([path, published.sections[1].location]);
+    let id = digest_json(&location, Json::Compact) + ":0";
+    let body = published.sections[1].text.as_str();
+    let hit: SearchHit = serde_json::from_value(json!({
+        "root_id":path,"record_id":id,"source_id":"folder","source_type":"local-files",
+        "source_uri":source_uri(&project.worktree_id, &revision, path).unwrap(),"title":path,
+        "labels":[],"score":1.0,"revision":record_revision("folder",path,&id,body),"content":body,
+        "excerpt":{"start":0,"end":10,"text":"def sip():","highlights":[[4,7]]}
+    }))
+    .unwrap();
+    let cited = Some("čaj.py:2".to_owned());
+    assert_eq!(verify(&[path], Some(&known), &hit).unwrap(), cited);
+    assert!(verify(&[path], None, &hit).is_err());
+    // Lengths are only a hint. Wrong ones cost a parse.
+    for wrong in [
+        &[][..],
+        &[1],
+        &[3, text.len() - 3],
+        &[known[0], usize::MAX],
+        &[known[0], known[1], 1],
+        &[text.len()],
+    ] {
+        assert_eq!(verify(&[], Some(wrong), &hit).unwrap(), cited, "{wrong:?}");
+        assert!(verify(&[path], Some(wrong), &hit).is_err(), "{wrong:?}");
+    }
+    for field in ["record_id", "revision", "content", "source_uri"] {
+        let mut changed = serde_json::to_value(&hit).unwrap();
+        changed[field] = json!("changed");
+        let changed = serde_json::from_value(changed).unwrap();
+        assert!(verify(&[path], Some(&known), &changed).is_err(), "{field}");
+    }
+    fs::write(project.root.join(path), text.replace("sip", "tea")).unwrap();
+    assert!(verify(&[path], Some(&known), &hit).is_err());
 }

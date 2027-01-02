@@ -3,7 +3,7 @@
 mod sections;
 mod syntax;
 
-pub(crate) use sections::extract;
+pub(crate) use sections::{cut, extract, text_only};
 
 use fyrr_core::connector::Location;
 use fyrr_core::limits::{

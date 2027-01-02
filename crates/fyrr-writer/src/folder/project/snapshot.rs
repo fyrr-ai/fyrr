@@ -6,7 +6,7 @@ use super::{Index, Project, RENDERERS, reclaim};
 use crate::prepare::{self, ContentChange, Judged};
 use crate::{Result, WriterError};
 use fyrr_core::config::{Config, LoadedConfig, PermissionsMode, SourceConfig};
-use fyrr_core::connector::{ChangeOp, DocumentChange, DocumentMetadata, SyncKind};
+use fyrr_core::connector::{ChangeOp, DocumentChange, DocumentMetadata, Section, SyncKind};
 use fyrr_core::limits::{Json, digest_json, record_revision, try_json_len};
 use fyrr_core::mcp::SearchHit;
 use fyrr_core::publication::ContentManifest;
@@ -103,11 +103,15 @@ fn content_rows(revision: &str) -> String {
 #[derive(Clone)]
 struct Origin {
     branch: Option<String>,
-    /// An older renderer published this commit.
-    upgrade: bool,
+    /// The source revision under which this commit is already published.
+    published: Option<String>,
     /// Paths that took too long to parse, so their text is published instead.
     /// A later attempt could finish in time and must not differ from that.
     slow: BTreeSet<String>,
+    /// The length in bytes of each published section of a path. A search uses
+    /// these to find a hit again, because parsing could now run out of time.
+    /// They can come from a receipt, so check what they select.
+    sections: BTreeMap<String, Vec<usize>>,
 }
 
 /// The source revision and connector map of one published row.
@@ -145,8 +149,9 @@ async fn origin(project: &Project, config: &Config) -> Result<Origin> {
     let head = fyrr_storage::optional_head(config).await?.ok_or(bad)?;
     let new = Origin {
         branch: project.branch.clone(),
-        upgrade: false,
+        published: None,
         slow: BTreeSet::new(),
+        sections: BTreeMap::new(),
     };
     if head.content.is_none() {
         return Ok(new);
@@ -155,7 +160,6 @@ async fn origin(project: &Project, config: &Config) -> Result<Origin> {
     let Some((rendered, map)) = stored(&dataset, &known_rows(revision)).await? else {
         return Ok(new);
     };
-    let upgrade = rendered != RENDERERS.revision(revision);
     if map["worktree_id"] != project.worktree_id || map["commit_sha"] != revision {
         return Err(bad);
     }
@@ -168,30 +172,87 @@ async fn origin(project: &Project, config: &Config) -> Result<Origin> {
     };
     Ok(Origin {
         branch,
-        upgrade,
+        published: Some(rendered),
         ..new
     })
 }
 
 /// A slow machine is no reason to replace published syntax. An older renderer's
 /// text has none to lose, so only such a file may become text in an upgrade.
-async fn keeps_syntax(config: &Config, origin: &Origin, revision: &str) -> Result<()> {
-    if !origin.upgrade || origin.slow.is_empty() {
+/// What this renderer published is used again. The cursor's digest then decides
+/// whether the whole tree is the same.
+async fn keep_syntax(
+    config: &Config,
+    origin: &mut Origin,
+    revision: &str,
+    documents: &mut [DocumentChange],
+) -> Result<()> {
+    let Some(published) = origin
+        .published
+        .as_ref()
+        .filter(|_| !origin.slow.is_empty())
+    else {
         return Ok(());
-    }
+    };
+    let upgrade = *published != RENDERERS.revision(revision);
     let head = fyrr_storage::optional_head(config)
         .await?
         .ok_or(WriterError::PublicationUnavailable)?;
     let dataset = fyrr_storage::pinned(config, &head).await?;
-    for path in &origin.slow {
-        let id = fyrr_storage::sql(path);
+    for path in std::mem::take(&mut origin.slow) {
+        let id = fyrr_storage::sql(&path);
         let rows = format!("{} AND root_id = {id}", known_rows(revision));
-        let prior = stored(&dataset, &rows).await?;
-        if prior.is_none_or(|(_, map)| map["extraction_status"] != "text_fallback") {
+        let (_, map) = stored(&dataset, &rows)
+            .await?
+            .ok_or(WriterError::BatchInvalid)?;
+        if map["extraction_status"] == "text_fallback" {
+            origin.slow.insert(path);
+        } else if upgrade {
             return Err(WriterError::BatchInvalid);
+        } else {
+            documents
+                .iter_mut()
+                .find(|document| document.root_id == path)
+                .and_then(|document| restore(document, map, origin.sections.get(&path)))
+                .ok_or(WriterError::ChangedRowsInvalid)?;
         }
     }
     Ok(())
+}
+
+/// Give a file that was rendered as text its published syntax. The metadata
+/// omits some sections of a long file. Then only a receipt has their lengths.
+fn restore(
+    document: &mut DocumentChange,
+    map: serde_json::Value,
+    lengths: Option<&Vec<usize>>,
+) -> Option<()> {
+    let source: String = document.sections.iter().map(|s| s.text.as_str()).collect();
+    let listed = map["sections"].as_array()?.iter().map(|section| {
+        let at = |key| usize::try_from(section["source_span"][key].as_u64()?).ok();
+        at("end_byte")?.checked_sub(at("start_byte")?)
+    });
+    document.sections = listed
+        .collect::<Option<Vec<_>>>()
+        .and_then(|listed| crate::code::cut(&source, &listed))
+        .or_else(|| crate::code::cut(&source, lengths?))?;
+    let serde_json::Value::Object(map) = map else {
+        return None;
+    };
+    document.metadata.as_mut()?.connector_map = Some(map);
+    Some(())
+}
+
+/// The section with this record ID, and the byte where it starts.
+fn find(path: &str, sections: Vec<Section>, record: &str) -> Option<(usize, Section)> {
+    let mut start = 0;
+    for section in sections {
+        if digest_json(&json!([path, section.location]), Json::Compact) + ":0" == record {
+            return Some((start, section));
+        }
+        start += section.text.len();
+    }
+    None
 }
 
 /// Also returns whether parsing ran out of time. See [`crate::code::extract`].
@@ -281,6 +342,7 @@ struct Receipt {
     publication_id: String,
     rows: u64,
     slow: BTreeSet<String>,
+    sections: BTreeMap<String, Vec<usize>>,
 }
 
 /// Everything besides the Git objects that decides how a commit is rendered.
@@ -499,7 +561,7 @@ impl Snapshot {
         self.unpublished
     }
 
-    /// Check one hit against the committed bytes, rendered again. Returns its
+    /// Check one hit against the committed bytes and its section. Returns its
     /// title with a line number when the search located a match: the line of the
     /// whole query if the passage shows it, else of the first matching token.
     fn verify(
@@ -532,61 +594,58 @@ impl Snapshot {
         let data = current(project, path, *size)?
             .filter(|data| git::matches_oid(blob, "blob", data))
             .ok_or(denied)?;
-        let (doc, _) = document(project, &self.origin, revision, path, blob, &data)?;
-        let mut start = 0;
-        for section in &doc.sections {
-            let text = section.text.as_str();
-            let id = digest_json(&json!([path, section.location]), Json::Compact) + ":0";
-            if id == hit.record_id {
-                if hit.revision != record_revision("folder", path, &id, text)
-                    || hit.content.as_deref().is_some_and(|s| s != text)
-                {
-                    return Err(denied.into());
-                }
-                if let Some(excerpt) = &hit.excerpt {
-                    if excerpt.start >= excerpt.end
-                        || excerpt.end as usize > text.chars().count()
-                        || !text
-                            .chars()
-                            .skip(excerpt.start as usize)
-                            .take((excerpt.end - excerpt.start) as usize)
-                            .eq(excerpt.text.chars())
-                    {
-                        return Err(denied.into());
-                    }
-                    // Highlights count Unicode scalars from the record start.
-                    // A passage alone cannot locate a match within a multiline file.
-                    if let Some(&[from, to]) = excerpt.highlights.as_deref().and_then(|h| h.first())
-                    {
-                        if from < excerpt.start || from >= to || to > excerpt.end {
-                            return Err(denied.into());
-                        }
-                        let file = str::from_utf8(&data).map_err(|_| denied)?;
-                        let offset = |chars: u32| {
-                            let at = text.char_indices().nth(chars as usize);
-                            start + at.map_or(text.len(), |(at, _)| at)
-                        };
-                        let passage = offset(excerpt.start)..offset(excerpt.end);
-                        let at = whole(file, passage, query).unwrap_or_else(|| offset(from));
-                        let line = 1 + data[..at].iter().filter(|&&b| b == b'\n').count();
-                        let map = doc.metadata.and_then(|meta| meta.connector_map);
-                        // Only a missing grammar sets this reason.
-                        let text_only = map.is_some_and(|m| {
-                            m.get("reason") == Some(&json!("unsupported_grammar"))
-                        });
-                        let suffix = if text_only {
-                            " [text only, no grammar]"
-                        } else {
-                            ""
-                        };
-                        return Ok(Some(format!("{path}:{line}{suffix}")));
-                    }
-                }
-                return Ok(None);
-            }
-            start += text.len();
+        let file = str::from_utf8(&data).map_err(|_| denied)?;
+        // The hit's record ID confirms the lengths. Without a match, render again.
+        let lengths = self.origin.sections.get(path);
+        let known = lengths
+            .and_then(|lengths| crate::code::cut(file, lengths))
+            .and_then(|sections| find(path, sections, &hit.record_id));
+        let (start, section) = if let Some(known) = known {
+            known
+        } else {
+            let (doc, _) = document(project, &self.origin, revision, path, blob, &data)?;
+            find(path, doc.sections, &hit.record_id).ok_or(denied)?
+        };
+        let text = section.text.as_str();
+        if hit.revision != record_revision("folder", path, &hit.record_id, text)
+            || hit.content.as_deref().is_some_and(|s| s != text)
+        {
+            return Err(denied.into());
         }
-        Err(denied.into())
+        let Some(excerpt) = &hit.excerpt else {
+            return Ok(None);
+        };
+        if excerpt.start >= excerpt.end
+            || excerpt.end as usize > text.chars().count()
+            || !text
+                .chars()
+                .skip(excerpt.start as usize)
+                .take((excerpt.end - excerpt.start) as usize)
+                .eq(excerpt.text.chars())
+        {
+            return Err(denied.into());
+        }
+        // Highlights count Unicode scalars from the record start.
+        // A passage alone cannot locate a match within a multiline file.
+        let Some(&[from, to]) = excerpt.highlights.as_deref().and_then(|h| h.first()) else {
+            return Ok(None);
+        };
+        if from < excerpt.start || from >= to || to > excerpt.end {
+            return Err(denied.into());
+        }
+        let offset = |chars: u32| {
+            let at = text.char_indices().nth(chars as usize);
+            start + at.map_or(text.len(), |(at, _)| at)
+        };
+        let passage = offset(excerpt.start)..offset(excerpt.end);
+        let at = whole(file, passage, query).unwrap_or_else(|| offset(from));
+        let line = 1 + data[..at].iter().filter(|&&b| b == b'\n').count();
+        let suffix = if crate::code::text_only(path, &data) {
+            " [text only, no grammar]"
+        } else {
+            ""
+        };
+        Ok(Some(format!("{path}:{line}{suffix}")))
     }
 
     /// All hits must pass before any bytes or counts can be printed.
@@ -633,6 +692,7 @@ pub(super) async fn refresh(index: &Index) -> Result<Snapshot> {
         && RENDERERS.cursor_revision(&receipt.cursor).ok() == Some(&RENDERERS.revision(oid))
     {
         origin.slow.clone_from(&receipt.slow);
+        origin.sections.clone_from(&receipt.sections);
     }
     // A receipt can only confirm. Anything else is decided by a full scan.
     if let Some(receipt) = &receipt
@@ -664,7 +724,7 @@ async fn publish(
     let (project, loaded) = (&index.project, &index.loaded);
     let (current, config) = (reopen(project)?, loaded.config.clone());
     let render = receipt.is_none();
-    let (mut snapshot, documents) =
+    let (mut snapshot, mut documents) =
         tokio::task::spawn_blocking(move || collect(&current, &config, origin, render))
             .await
             .map_err(|_| WriterError::RuntimeUnavailable)??;
@@ -681,7 +741,17 @@ async fn publish(
     }
     reopen(project)?;
     check_config(project, &loaded.config)?;
-    keeps_syntax(&loaded.config, &snapshot.origin, &snapshot.revision).await?;
+    if render {
+        let origin = &mut snapshot.origin;
+        keep_syntax(&loaded.config, origin, &snapshot.revision, &mut documents).await?;
+        origin.sections = documents
+            .iter()
+            .map(|d| {
+                let lengths = d.sections.iter().map(|s| s.text.len()).collect();
+                (d.root_id.clone(), lengths)
+            })
+            .collect();
+    }
     // The sync owner binds this exact document set to the OID, finishes
     // reconciliation and confirms the commit before returning success.
     let scanned = documents.iter().map(|d| d.sections.len() as u64).sum();
@@ -722,6 +792,7 @@ async fn publish(
         publication_id: manifest.publication_id,
         rows,
         slow: snapshot.origin.slow.clone(),
+        sections: snapshot.origin.sections.clone(),
     };
     Ok((snapshot, Some(receipt)))
 }

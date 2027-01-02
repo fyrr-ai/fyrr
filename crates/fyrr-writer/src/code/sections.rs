@@ -24,6 +24,34 @@ fn section(text: &str, location: Location) -> Section {
     }
 }
 
+/// The source text from byte `start`, which is on `line`.
+fn code(text: &str, start: usize, line: u32) -> Section {
+    let location = Location {
+        kind: "code".into(),
+        index: Some(line),
+        label: Some(format!("bytes {start}-{}", start + text.len())),
+    };
+    section(text, location)
+}
+
+/// The line after `text`, which starts on `line`.
+fn line_after(text: &str, line: u32) -> u32 {
+    text.bytes().fold(line, |n, b| n + u32::from(b == b'\n'))
+}
+
+/// The sections that [`extract`] made, from their lengths in bytes and without
+/// parsing. None unless they cover the whole source.
+pub(crate) fn cut(mut source: &str, lengths: &[usize]) -> Option<Vec<Section>> {
+    let (mut start, mut line) = (0, 1);
+    let mut sections = Vec::new();
+    for &length in lengths {
+        let (text, rest) = source.split_at_checked(length)?;
+        sections.push(code(text, start, line));
+        (start, line, source) = (start + length, line_after(text, line), rest);
+    }
+    source.is_empty().then_some(sections)
+}
+
 /// The program that `env` starts with these arguments. None if that is not plain,
 /// so the caller must not guess a language.
 fn env_program(args: &str) -> Option<&str> {
@@ -103,6 +131,21 @@ fn adjacent(source: &str, from: usize, to: usize) -> bool {
     source[..to].trim_end().len() <= from && source[from..to].matches('\n').count() < 2
 }
 
+/// The extension that decides the language, in lower case.
+fn extension(path: &str, data: &[u8]) -> String {
+    let file = Path::new(path);
+    match file.extension() {
+        None if !RESERVED.iter().any(|name| file.ends_with(name)) && python_script(data) => "py",
+        extension => extension.and_then(|ext| ext.to_str()).unwrap_or_default(),
+    }
+    .to_ascii_lowercase()
+}
+
+/// Whether no grammar can parse this file, so the index holds only its text.
+pub(crate) fn text_only(path: &str, data: &[u8]) -> bool {
+    super::language(&extension(path, data)).is_none()
+}
+
 /// The caller supplies an authorized repo-relative path, immutable commit and
 /// original bytes from that tree, plus a fresh map with repository, ref and blob ID.
 /// Empty blobs have no sections and must be skipped by the producer.
@@ -116,12 +159,7 @@ pub(crate) fn extract(
     metadata: &mut Map<String, Value>,
     slow: bool,
 ) -> (Vec<Section>, bool) {
-    let file = Path::new(path);
-    let extension = match file.extension() {
-        None if !RESERVED.iter().any(|name| file.ends_with(name)) && python_script(data) => "py",
-        extension => extension.and_then(|ext| ext.to_str()).unwrap_or_default(),
-    }
-    .to_ascii_lowercase();
+    let extension = extension(path, data);
     let (language, grammar) = match (super::language(&extension), extension.as_str()) {
         (Some((language, grammar)), _) => (language, Some(grammar)),
         (None, text @ ("css" | "json" | "toml")) => (text, None),
@@ -235,7 +273,7 @@ pub(crate) fn extract(
             }
         }
         let text = &source[start..end];
-        let next_line = text.bytes().fold(line, |n, b| n + u32::from(b == b'\n'));
+        let next_line = line_after(text, line);
         let mut record = json!({"source_span": {
             "start_byte": start, "end_byte": end,
             "start_line": line, "end_line": next_line - u32::from(text.ends_with('\n')),
@@ -250,14 +288,7 @@ pub(crate) fn extract(
             budget = 0;
             reason.get_or_insert(Reason::MetadataLimit);
         }
-        sections.push(section(
-            text,
-            Location {
-                kind: "code".into(),
-                index: Some(line),
-                label: Some(format!("bytes {start}-{end}")),
-            },
-        ));
+        sections.push(code(text, start, line));
         start = end;
         line = next_line;
     }
