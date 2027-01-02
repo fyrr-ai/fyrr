@@ -2,7 +2,7 @@
 use super::{EXIT_CONFIG, common, text};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -82,11 +82,47 @@ impl Lab {
         self.fyrr(&self.repo, &["check", name]).output().unwrap()
     }
 
+    /// The check store, while only one repository is initialized.
+    fn store(&self) -> PathBuf {
+        only(&only(&self.repositories())).join("checks.sqlite")
+    }
+
+    fn repositories(&self) -> PathBuf {
+        let home = self.sandbox.output().join("home");
+        home.join(".local/state/fyrr/mcp/repositories")
+    }
+
     /// The lines of the latest result.
     fn latest(&self, dir: &Path) -> Vec<String> {
         let list = self.ok(dir, &["check"]);
         list.lines().take(3).map(str::to_owned).collect()
     }
+}
+
+fn only(dir: &Path) -> PathBuf {
+    fs::read_dir(dir).unwrap().next().unwrap().unwrap().path()
+}
+
+/// Holds SQLite's exclusive lock on a database until the file is dropped.
+#[allow(unsafe_code)]
+fn lock(store: &Path) -> fs::File {
+    let file = fs::File::options().write(true).open(store).unwrap();
+    // SAFETY: an all-zero `flock` is valid, and `fcntl` only reads it.
+    let locked = unsafe {
+        let mut range = std::mem::zeroed::<libc::flock>();
+        range.l_type = libc::F_WRLCK as _;
+        range.l_whence = libc::SEEK_SET as _;
+        (range.l_start, range.l_len) = (0x4000_0000, 512);
+        libc::fcntl(file.as_raw_fd(), libc::F_SETLKW, &raw const range)
+    };
+    assert_eq!(locked, 0);
+    file
+}
+
+/// Lets fyrr reach its wait for the store. Too short a pause hides a defect,
+/// but fails no correct build.
+fn reach_the_wait() {
+    std::thread::sleep(Duration::from_secs(1));
 }
 
 #[test]
@@ -102,7 +138,7 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
 
     for refused in [
         &["check", "  "][..],
-        &["check", "test", "--approve", "--yes", "--", "", "x"],
+        &["check", "test", "--approve", "--yes", "--", " ", "x"],
     ] {
         let status = lab.fyrr(repo, refused).status().unwrap();
         assert_eq!(status.code(), Some(2), "{refused:?}");
@@ -143,12 +179,7 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all("žluť\n".as_bytes()).unwrap();
     assert_eq!(text(&child.wait_with_output().unwrap()).0, "got žluť\n");
-    let repositories = lab
-        .sandbox
-        .output()
-        .join("home/.local/state/fyrr/mcp/repositories");
-    let only = |dir: &Path| fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
-    let store = only(&only(&repositories)).join("checks.sqlite");
+    let store = lab.store();
     let backup = fs::read(&store).unwrap();
     let typed = "žluť".as_bytes();
     assert!(!backup.windows(typed.len()).any(|bytes| bytes == typed));
@@ -222,6 +253,27 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     assert!(lab.check("files").status.success());
     assert_eq!(lab.latest(repo)[2], unknown, "changed during the check");
 
+    // What Git reports counts only after a wait for the store.
+    lab.approve("head", &["git", "rev-parse", "HEAD"]);
+    let waiting = |args: &[&str], change: &dyn Fn()| {
+        let locked = lock(&store);
+        let child = lab.fyrr(repo, args).stdout(Stdio::piped()).spawn().unwrap();
+        reach_the_wait();
+        change();
+        drop(locked);
+        text(&child.wait_with_output().unwrap()).0
+    };
+    let ran = waiting(&["check", "head"], &|| {
+        lab.git(&["switch", "-qc", "jiná"]);
+        lab.git(&["commit", "-qm", "empty", "--allow-empty"]);
+    });
+    let latest = lab.latest(repo);
+    let place = format!("  jiná at {} with", ran.trim_end());
+    assert!(latest[1].starts_with(&place), "{ran:?} {latest:?}");
+    assert_eq!(latest[2], same);
+    let list = waiting(&["check"], &|| fs::write(&file, "seven").unwrap());
+    assert_eq!(list.lines().nth(2), Some(different), "edited in the wait");
+
     let clone = lab.sandbox.output().join("clone");
     lab.ok(&clone, &["init"]);
     let none = "No check ran in this repository in the last 24 hours.\n";
@@ -229,7 +281,7 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     let status = lab.fyrr(&clone, &["check", "files"]).status().unwrap();
     assert_eq!(status.code(), Some(EXIT_CONFIG));
     // Nor does a copied or readable file bring approvals along.
-    let cloned = fs::read_dir(&repositories)
+    let cloned = fs::read_dir(lab.repositories())
         .unwrap()
         .map(|entry| only(&entry.unwrap().path()).join("checks.sqlite"))
         .find(|path| *path != store)
@@ -240,19 +292,16 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     );
     let empty = fs::read(&cloned).unwrap();
     fs::copy(&store, &cloned).unwrap();
-    let refused = || {
+    let refused = |reason: &str| {
         let out = lab.fyrr(&clone, &["check", "files"]).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
-        assert!(
-            text(&out).1.contains("the private check store failed"),
-            "{out:?}"
-        );
+        assert!(text(&out).1.contains(reason), "{out:?}");
         assert!(!clone.join("stamp").exists());
     };
-    refused();
+    refused("checks.sqlite\" belongs to another repository");
     fs::write(&cloned, empty).unwrap();
     fs::set_permissions(&cloned, fs::Permissions::from_mode(0o644)).unwrap();
-    refused();
+    refused("checks.sqlite\" must be a file that only you can access");
 
     let later = lab
         .fyrr(repo, &["check"])
@@ -348,15 +397,17 @@ fn an_interrupted_check_has_no_result() {
             "trap 'echo int' INT; echo up; read -r x; sleep 0.3; echo end; exit 2",
         ],
     );
-    let (mut terminal, side) = pty();
-    let mut command = lab.fyrr(&lab.repo, &["check", "tty"]);
-    command
-        .stdin(side.try_clone().unwrap())
-        .stdout(side.try_clone().unwrap())
-        .stderr(side);
-    lead_terminal(&mut command);
-    let mut child = command.spawn().unwrap();
-    drop(command);
+    let in_terminal = |name: &str| {
+        let (terminal, side) = pty();
+        let mut command = lab.fyrr(&lab.repo, &["check", name]);
+        command
+            .stdin(side.try_clone().unwrap())
+            .stdout(side.try_clone().unwrap())
+            .stderr(side);
+        lead_terminal(&mut command);
+        (terminal, command.spawn().unwrap())
+    };
+    let (mut terminal, mut child) = in_terminal("tty");
     let mut shown = Vec::new();
     let mut read_until = |terminal: &mut fs::File, end: &str| {
         let mut byte = [0];
@@ -372,6 +423,61 @@ fn an_interrupted_check_has_no_result() {
     assert_eq!(child.wait().unwrap().code(), Some(2));
     let latest = lab.latest(&lab.repo);
     assert!(latest[0].starts_with("tty: no result. "), "{latest:?}");
+
+    // Once the command has ended, Ctrl-C only ends the wait for the store.
+    lab.approve(
+        "ends",
+        &["sh", "-c", "echo $$ > pid.ignored; read -r x; exit 3"],
+    );
+    let store = lab.store();
+    let end = |input: &mut dyn Write| {
+        let command = wait_for_pid(&pid(&lab.repo));
+        let locked = lock(&store);
+        input.write_all(b"\n").unwrap();
+        common::wait_until(
+            "the command ends",
+            Duration::from_secs(30),
+            Duration::from_millis(10),
+            || (!kill(command, 0)).then_some(()).ok_or("still running"),
+        );
+        fs::remove_file(pid(&lab.repo)).unwrap();
+        locked
+    };
+    fs::remove_file(pid(&lab.repo)).unwrap();
+    let (mut terminal, mut child) = in_terminal("ends");
+    let locked = end(&mut terminal);
+    let status = common::wait_until(
+        "Ctrl-C ends the wait",
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+        || {
+            let _ = terminal.write_all(b"\x03");
+            child.try_wait().unwrap().ok_or("still waiting")
+        },
+    );
+    assert_eq!(status.code(), Some(3));
+    drop(locked);
+    let latest = lab.latest(&lab.repo);
+    assert!(latest[0].starts_with("ends: no result. "), "{latest:?}");
+
+    // That wait is not part of the command's duration.
+    let clock = lab.sandbox.input("clock", "0");
+    let mut child = lab
+        .fyrr(&lab.repo, &["check", "ends"])
+        .env("FYRR_TEST_CLOCK_FILE", &clock)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let locked = end(&mut child.stdin.take().unwrap());
+    reach_the_wait();
+    fs::write(&clock, "3600000").unwrap();
+    drop(locked);
+    assert_eq!(child.wait().unwrap().code(), Some(3));
+    let latest = lab.latest(&lab.repo);
+    let took = latest[0]
+        .strip_suffix(" s.")
+        .and_then(|line| line.rsplit(' ').next()?.parse::<u32>().ok());
+    assert!(took.is_some_and(|seconds| seconds < 600), "{latest:?}");
 }
 
 #[allow(unsafe_code)]

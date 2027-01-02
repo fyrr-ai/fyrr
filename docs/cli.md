@@ -171,8 +171,13 @@ or `no result`. A check has no result while it runs, if the program did not star
 or if fyrr was killed first. The same applies if the command exited by itself after
 an interrupt, because many test runners then report a failure.
 
+fyrr waits up to 30 seconds for other checks to save theirs. Ctrl-C after the
+command has ended stops that wait. The exit code stays that of the command, but the
+check has no result.
+
 fyrr stores the name, a digest of the command, the result, both times, the worktree
 path, the branch or detached state, the commit and whether files differed from it.
+The last three are saved when the command ends, so a killed check lacks them.
 It never stores output or environment variables. The command itself is kept only
 with its approval. The first check or list after 24 hours deletes old results.
 

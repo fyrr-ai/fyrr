@@ -8,12 +8,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::env;
 use std::ffi::OsStr;
 use std::fmt::{self, Write};
-use std::fs;
-use std::io::{self, ErrorKind, IsTerminal};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, IsTerminal, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::thread;
 use std::time::Duration;
 
 const LIFETIME: i64 = 24 * 60 * 60;
@@ -80,6 +82,7 @@ pub struct Confirmed {
     pub started: i64,
     pub ended: Option<i64>,
     pub worktree: String,
+    /// What Git reported when the command started is known once it has ended.
     /// Full symbolic ref, or None for a detached HEAD.
     pub branch: Option<String>,
     pub revision: Option<String>,
@@ -91,13 +94,24 @@ pub struct Confirmed {
     pub same_state: Option<bool>,
 }
 
+fn failed(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(reason.into())
+}
+
 fn open(project: &Project) -> rusqlite::Result<Connection> {
     let path = project.shared.join("checks.sqlite");
-    if memory::create(&path).is_err() || !memory::is_private(&path) {
-        return Err(rusqlite::Error::InvalidPath(path));
+    memory::create(&path).map_err(failed)?;
+    if !memory::is_private(&path) {
+        return Err(failed(format!(
+            "{path:?} must be a file that only you can access, not a link"
+        )));
     }
-    let db = memory::connect(&path)?;
-    db.busy_timeout(Duration::from_secs(30))?;
+    let mut db = memory::connect(&path)?;
+    // Wait up to 30 s for other checks, or until the user interrupts.
+    db.busy_handler(Some(|tries| {
+        thread::sleep(Duration::from_millis(25));
+        tries < 1200 && !INTERRUPTED.load(Ordering::Relaxed)
+    }))?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS repository (owner TEXT NOT NULL) STRICT;
          CREATE TABLE IF NOT EXISTS approved (name TEXT PRIMARY KEY, argv TEXT NOT NULL) STRICT;
@@ -121,7 +135,7 @@ fn open(project: &Project) -> rusqlite::Result<Connection> {
     }
     // A file copied from another repository must not bring its approvals along.
     if stored()? != owner {
-        return Err(rusqlite::Error::InvalidPath(path));
+        return Err(failed(format!("{path:?} belongs to another repository")));
     }
     Ok(db)
 }
@@ -145,39 +159,55 @@ fn outcome(ended: Option<i64>, code: Option<i32>, signal: Option<i32>) -> Outcom
 /// The results of the last 24 hours in every worktree of the repository,
 /// latest start first. A started check without an end has no result.
 pub fn recent(project: &Project) -> rusqlite::Result<Vec<Confirmed>> {
-    let current = state(project).ok().map(|(state, _)| state);
     let db = open(project)?;
     expire(&db)?;
-    db.prepare(
-        "SELECT name, command, argv, started, ended, code, signal, worktree, branch,
+    let results = db
+        .prepare(
+            "SELECT name, command, argv, started, ended, code, signal, worktree, branch,
                     revision, dirty, state
              FROM results LEFT JOIN approved USING (name) ORDER BY results.rowid DESC",
-    )?
-    .query_map([], |row| {
-        let command: String = row.get("command")?;
-        let argv: Option<String> = row.get("argv")?;
-        let state: Option<String> = row.get("state")?;
-        let ended: Option<i64> = row.get("ended")?;
-        Ok(Confirmed {
-            name: row.get("name")?,
-            approved: argv.is_some_and(|argv| digest(argv.as_bytes()) == command),
-            outcome: outcome(ended, row.get("code")?, row.get("signal")?),
-            started: row.get("started")?,
-            ended,
-            worktree: row.get("worktree")?,
-            branch: row.get("branch")?,
-            revision: row.get("revision")?,
-            dirty: row.get("dirty")?,
+        )?
+        .query_map([], |row| {
+            let command: String = row.get("command")?;
+            let argv: Option<String> = row.get("argv")?;
+            let ended: Option<i64> = row.get("ended")?;
+            let result = Confirmed {
+                name: row.get("name")?,
+                approved: argv.is_some_and(|argv| digest(argv.as_bytes()) == command),
+                outcome: outcome(ended, row.get("code")?, row.get("signal")?),
+                started: row.get("started")?,
+                ended,
+                worktree: row.get("worktree")?,
+                branch: row.get("branch")?,
+                revision: row.get("revision")?,
+                dirty: row.get("dirty")?,
+                same_state: None,
+            };
+            Ok((result, row.get("state")?))
+        })?
+        .collect::<rusqlite::Result<Vec<(Confirmed, Option<String>)>>>()?;
+    // Git may report something else after a wait for the store.
+    let current = look(project).unwrap_or_default().state;
+    Ok(results
+        .into_iter()
+        .map(|(result, state)| Confirmed {
             same_state: state.zip(current.as_ref()).map(|(a, b)| a == *b),
+            ..result
         })
-    })?
-    .collect()
+        .collect())
 }
 
-/// A digest of the commit and changes that Git reports, with the contents of
-/// the changed files, and whether there are any.
-fn state(project: &Project) -> io::Result<(String, bool)> {
-    let bad = ErrorKind::InvalidData;
+/// What Git reports about a worktree at one moment.
+#[derive(Default)]
+struct Look {
+    branch: Option<String>,
+    revision: Option<String>,
+    dirty: Option<bool>,
+    /// A digest of the commit, the changes and the contents of changed files.
+    state: Option<String>,
+}
+
+fn look(project: &Project) -> io::Result<Look> {
     let status = git(
         &env::home_dir().unwrap_or_default(),
         &project.root,
@@ -194,8 +224,25 @@ fn state(project: &Project) -> io::Result<(String, bool)> {
             "--ignore-submodules=none",
         ],
     )?;
-    let (mut state, mut dirty, mut left) = (Vec::new(), false, MAX_CHANGED_BYTES);
-    for entry in status.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
+    let entries = || status.split(|b| *b == 0).filter(|entry| !entry.is_empty());
+    let header = |key: &str| {
+        let value = entries().find_map(|entry| entry.strip_prefix(key.as_bytes()))?;
+        String::from_utf8(value.to_vec()).ok()
+    };
+    Ok(Look {
+        branch: header("# branch.head ")
+            .filter(|branch| branch != "(detached)")
+            .map(|branch| format!("refs/heads/{branch}")),
+        revision: header("# branch.oid ").filter(|id| id != "(initial)"),
+        dirty: Some(entries().any(|entry| entry[0] != b'#')),
+        state: state(project, entries()).ok(),
+    })
+}
+
+fn state<'a>(project: &Project, entries: impl Iterator<Item = &'a [u8]>) -> io::Result<String> {
+    let bad = ErrorKind::InvalidData;
+    let (mut state, mut left) = (Vec::new(), MAX_CHANGED_BYTES);
+    for entry in entries {
         // The path is the last field and can contain spaces.
         let fields = match entry[0] {
             b'#' if entry.starts_with(b"# branch.oid ") => 0,
@@ -210,21 +257,31 @@ fn state(project: &Project) -> io::Result<(String, bool)> {
         if fields == 0 {
             continue;
         }
-        dirty = true;
         let path = entry.splitn(fields, |b| *b == b' ').last().ok_or(bad)?;
         let file = project.root.join(OsStr::from_bytes(path));
         // Git reports a deleted file, a submodule or a nested repository without contents.
         let data = match file.symlink_metadata() {
             Ok(meta) if meta.is_symlink() => fs::read_link(&file)?.into_os_string().into_vec(),
             Ok(meta) if meta.is_file() => {
+                // It may be a link or a pipe by now.
+                let file = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&file)?;
+                let meta = file.metadata()?;
+                if !meta.is_file() {
+                    return Err(bad.into());
+                }
                 left = left.checked_sub(meta.len()).ok_or(bad)?;
-                fs::read(&file)?
+                let mut data = Vec::new();
+                file.take(meta.len()).read_to_end(&mut data)?;
+                data
             }
             _ => continue,
         };
         state.extend_from_slice(digest(&data).as_bytes());
     }
-    Ok((digest(&state), dirty))
+    Ok(digest(&state))
 }
 
 #[allow(clippy::print_stderr)]
@@ -269,15 +326,22 @@ fn list(project: &Project) -> rusqlite::Result<ExitCode> {
         let branch = result.branch.as_deref().map_or("detached HEAD", |branch| {
             branch.strip_prefix("refs/heads/").unwrap_or(branch)
         });
+        text.push_str(".\n  ");
+        if let Some(dirty) = result.dirty {
+            let _ = write!(
+                text,
+                "{branch} at {}{}, ",
+                result.revision.as_deref().unwrap_or("no commit"),
+                if dirty {
+                    " with uncommitted changes"
+                } else {
+                    ""
+                }
+            );
+        }
         let _ = write!(
             text,
-            ".\n  {branch} at {}{}, {:?}\n  {}\n",
-            result.revision.as_deref().unwrap_or("no commit"),
-            match result.dirty {
-                Some(true) => " with uncommitted changes",
-                Some(false) => "",
-                None => ", uncommitted changes unknown",
-            },
+            "{:?}\n  {}\n",
             result.worktree,
             match result.same_state {
                 Some(true) => "Git reports the same commit and changes in this worktree.",
@@ -316,7 +380,7 @@ fn approve(
     argv: &[String],
     yes: bool,
 ) -> rusqlite::Result<ExitCode> {
-    if argv.first().is_none_or(String::is_empty) {
+    if argv.first().is_none_or(|program| program.trim().is_empty()) {
         return Ok(fail(exit::USAGE, "name the program to approve"));
     }
     let new = serde_json::json!(argv).to_string();
@@ -357,28 +421,24 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
              Approve one with `fyrr check NAME --approve -- PROGRAM ARGUMENTS`",
         ));
     };
-    let (before, dirty) = state(project).ok().unzip();
-    let id =
-        crate::random_hex_16().map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let id = crate::random_hex_16().map_err(failed)?;
     expire(&db)?;
     // Nobody may be left to report a kill. Only a later end makes this a result.
     db.execute(
-        "INSERT INTO results (id, name, command, started, worktree, branch, revision, dirty, state)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO results (id, name, command, started, worktree) VALUES (?, ?, ?, ?, ?)",
         params![
             id,
             name,
             digest(argv.as_bytes()),
             now().timestamp(),
-            project.root.to_str(),
-            project.branch,
-            project.revision,
-            dirty,
-            before
+            project.root.to_str()
         ],
     )?;
     drop(db);
     let argv: Vec<String> = serde_json::from_str(&argv).unwrap_or_default();
+    // No wait may come between this look and the start.
+    let before = look(project).unwrap_or_default();
+    let started = now().timestamp();
     let status = match start(project, &argv).and_then(wait) {
         Ok(status) => status,
         Err(e) => {
@@ -394,19 +454,25 @@ fn check(project: &Project, name: &str) -> rusqlite::Result<ExitCode> {
             ));
         }
     };
+    let ended = now().timestamp();
     // A test runner that is told to stop often exits as if a test had failed.
-    let code = status
-        .code()
-        .filter(|_| !INTERRUPTED.load(Ordering::Relaxed));
-    let after = state(project).ok().map(|(state, _)| state);
+    // A later interrupt only ends the wait for the store.
+    let interrupted = INTERRUPTED.swap(false, Ordering::Relaxed);
+    let code = status.code().filter(|_| !interrupted);
+    let after = look(project).unwrap_or_default().state;
     let saved = open(project).and_then(|db| {
         db.execute(
-            "UPDATE results SET ended = ?, code = ?, signal = ?, state = ? WHERE id = ?",
+            "UPDATE results SET started = ?, ended = ?, code = ?, signal = ?,
+                 branch = ?, revision = ?, dirty = ?, state = ? WHERE id = ?",
             params![
-                now().timestamp(),
+                started,
+                ended,
                 code,
                 status.signal(),
-                before.filter(|before| after.as_ref() == Some(before)),
+                before.branch,
+                before.revision,
+                before.dirty,
+                before.state.filter(|state| after.as_ref() == Some(state)),
                 id
             ],
         )
