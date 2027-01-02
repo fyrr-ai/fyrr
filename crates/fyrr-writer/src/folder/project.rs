@@ -45,10 +45,12 @@ pub(crate) fn git(home: &Path, cwd: &Path, args: &[&str]) -> io::Result<Vec<u8>>
         .arg(cwd)
         .args(args)
         .output()?;
-    if !output.status.success() {
-        return Err(ErrorKind::InvalidInput.into());
+    match output.status.code() {
+        Some(0) => Ok(output.stdout),
+        // `git grep` without a match.
+        Some(1) => Err(ErrorKind::NotFound.into()),
+        _ => Err(ErrorKind::InvalidInput.into()),
     }
-    Ok(output.stdout)
 }
 
 #[derive(Clone, Eq, PartialEq)]

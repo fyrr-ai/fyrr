@@ -5,6 +5,7 @@ pub use mcp::serve;
 
 use crate::code::{Lost, supported};
 use crate::project::Project;
+use evidence::Search;
 use fyrr_core::clock::now;
 use fyrr_core::limits::{Json, digest, digest_json, json_len};
 use fyrr_reader::cli::handoff::{Edit, Finding, valid_id};
@@ -373,25 +374,57 @@ fn record(db: &Connection, id: &str, checksum: &str) -> rusqlite::Result<Option<
     Ok(serde_json::from_str(&record).ok())
 }
 
-/// Whether every citation still has its recorded hash. Otherwise the reply to the
-/// owner, which gives a reason only if all cited whole files are unchanged.
-fn unchanged(project: &Project, refs: &[String], hashes: &[String]) -> Result<(), Value> {
-    let found = evidence::revisions(&project.root, refs)
-        .filter(|found| found.len() == hashes.len())
-        .ok_or_else(withheld)?;
-    let mut lost = None;
-    for ((cited, hash), found) in refs.iter().zip(hashes).zip(found) {
-        let why = match found {
-            Ok(found) if found == *hash => continue,
-            _ if !cited.contains(':') => return Err(withheld()),
-            Ok(_) => Lost::Changed,
-            Err(why) => why,
-        };
-        lost = Some(lost.map_or(why, |other| why.min(other)));
+/// Whether every citation still has its recorded hash, and which declarations have
+/// moved to another file since. Otherwise the reply to the owner, which gives a reason
+/// only if all cited whole files are unchanged.
+fn unchanged(
+    project: &Project,
+    refs: &[String],
+    hashes: &[String],
+    saved_at: &BTreeSet<&str>,
+    search: &mut Search,
+) -> Result<Vec<Value>, Value> {
+    let mut places = refs.to_vec();
+    let mut searched = false;
+    loop {
+        let found = evidence::revisions(&project.root, &places)
+            .filter(|found| found.len() == hashes.len())
+            .ok_or_else(withheld)?;
+        let mut lost = Vec::new();
+        for (at, (hash, found)) in hashes.iter().zip(found).enumerate() {
+            match found {
+                Ok(found) if found == *hash => {}
+                _ if !refs[at].contains(':') => return Err(withheld()),
+                Ok(_) => lost.push((at, Lost::Changed)),
+                Err(why) => lost.push((at, why)),
+            }
+        }
+        if lost.is_empty() {
+            let moved = refs.iter().zip(&places).filter(|(from, to)| from != to);
+            return Ok(moved
+                .map(|(from, to)| json!({"from":from,"to":to}))
+                .collect());
+        }
+        if !searched
+            && lost
+                .iter()
+                .all(|(_, why)| matches!(why, Lost::NoFile | Lost::Removed))
+        {
+            lost.retain_mut(|(at, why)| {
+                match search.find(project, &refs[*at], &hashes[*at], saved_at) {
+                    Ok(place) => places[*at] = place,
+                    Err(Lost::Removed) => return true,
+                    Err(other) => *why = other,
+                }
+                places[*at] == refs[*at]
+            });
+        }
+        if let Some(why) = lost.iter().map(|(_, why)| why).min() {
+            return Err(json!({"error":"withheld","declaration":why}));
+        }
+        // The search took time. Check every citation again, now at the new places.
+        searched = true;
     }
-    lost.map_or(Ok(()), |why| {
-        Err(json!({"error":"withheld","declaration":why}))
-    })
 }
 
 fn decide(
@@ -425,7 +458,7 @@ fn decide(
     {
         return Err(Stop::Expired(vec![(id.to_owned(), *expires)]));
     }
-    let hashes = match (&observed, action) {
+    let checked = match (&observed, action) {
         // Only the extension in a citation decides this, before any file is read.
         (None, Action::Remember(note))
             if note.evidence_refs.iter().any(|cited| {
@@ -438,13 +471,19 @@ fn decide(
         }
         (None, Action::Remember(note)) => evidence::revisions(&project.root, &note.evidence_refs)
             .and_then(|found| found.into_iter().collect::<Result<_, _>>().ok())
+            .map(|hashes| (hashes, Vec::new()))
             .ok_or_else(withheld),
         (Some((owner, _, _, Some(checksum))), _)
             if owner == actor && db.table_exists(Some("main"), "findings")? =>
         {
             match record(db, id, checksum)? {
-                Some(Record { note, hashes, .. }) => {
-                    unchanged(project, &note.evidence_refs, &hashes).map(|()| hashes)
+                Some(record) => {
+                    let refs = &record.note.evidence_refs;
+                    let mut search = Search::new();
+                    search.batch(refs.iter());
+                    let saved_at = BTreeSet::from([&*record.revision]);
+                    unchanged(project, refs, &record.hashes, &saved_at, &mut search)
+                        .map(|moved| (record.hashes, moved))
                 }
                 None => Err(withheld()),
             }
@@ -468,7 +507,7 @@ fn decide(
     if !withdraw && stored != observed {
         return Err(Stop::Changed);
     }
-    apply(tx, project, actor, id, action, stored, hashes)
+    apply(tx, project, actor, id, action, stored, checked)
 }
 
 fn expire(tx: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
@@ -490,7 +529,7 @@ fn apply(
     id: &str,
     action: &Action,
     stored: Option<Head>,
-    hashes: Result<Vec<String>, Value>,
+    checked: Result<(Vec<String>, Vec<Value>), Value>,
 ) -> Result<Value, Stop> {
     let Some(revision) = &project.revision else {
         return Ok(withheld());
@@ -499,8 +538,8 @@ fn apply(
         let Action::Remember(note) = action else {
             return Ok(withheld());
         };
-        let hashes = match hashes {
-            Ok(hashes) => hashes,
+        let hashes = match checked {
+            Ok((hashes, _)) => hashes,
             Err(reply) => return Ok(reply),
         };
         let record = Record {
@@ -551,17 +590,17 @@ fn apply(
     if now().timestamp() >= expires {
         return retired(tx);
     }
-    match hashes {
-        Ok(hashes) if hashes == record.hashes => {}
+    let moved = match checked {
+        Ok((hashes, moved)) if hashes == record.hashes => moved,
         Ok(_) => return Ok(withheld()),
         Err(reply) => return Ok(reply),
-    }
+    };
     match action {
-        Action::Inspect => Ok(finding(id, version, note)),
+        Action::Inspect => Ok(with_moved(finding(id, version, note), moved)),
         Action::Recall => {
             let mut reply = finding(id, version, note);
             reply["origin"] = record.origin(project);
-            Ok(reply)
+            Ok(with_moved(reply, moved))
         }
         Action::Remember(input) if version == 1 && note == input => Ok(saved(id, version)),
         Action::Replace(v, edit) if *v == version => {
@@ -647,34 +686,27 @@ fn list(
     let upper = bounds(db)?;
     let mut cursor = after.to_owned();
     let mut ids = Vec::new();
+    let mut search = Search::new();
     loop {
         // Drop the SQLite read before touching any file. Only a live receipt
         // can consume a page slot or supply the caller's next cursor.
         let batch = scan(db, actor, &cursor, &upper, newest)?;
-        let exhausted = batch.is_empty();
-        for id in batch {
-            cursor = id;
-            if valid_id(&cursor) && qualify(db, project, actor, &cursor)?.is_some() {
-                ids.push(cursor.clone());
-                if ids.len() == 8 {
-                    break;
-                }
+        if let Some(last) = batch.last() {
+            cursor.clone_from(last);
+            let rows = qualify(db, project, actor, &batch, 8 - ids.len(), &mut search)?;
+            ids.extend(rows.into_iter().map(|(id, _)| id));
+            if ids.len() < 8 {
+                continue;
             }
         }
-        if !exhausted && ids.len() < 8 {
-            continue;
-        }
+        let exhausted = batch.is_empty();
         // The scan may have been slow. Reopen the worktree and prove only
         // the bounded page again, then fence edits that raced those checks.
         let Some(current) = current_project(project) else {
             return Ok(withheld());
         };
-        let mut rows = Vec::new();
-        for id in ids.drain(..) {
-            if let Some(proof) = qualify(db, &current, actor, &id)? {
-                rows.push((id, proof));
-            }
-        }
+        let rows = qualify(db, &current, actor, &ids, 8, &mut Search::new())?;
+        ids.clear();
         let findings = finish_page(db, &current, actor, rows, newest)?;
         if exhausted || !findings.is_empty() {
             return Ok(json!({"findings":findings}));
@@ -686,6 +718,8 @@ fn list(
 struct Group {
     paths: Vec<String>,
     hashes: Vec<String>,
+    /// The commits at which the findings were saved.
+    saved_at: BTreeSet<String>,
     /// The requested finding comes first, then the others in ID order.
     rows: Vec<(String, Head)>,
     /// The last row does not fit in the reply.
@@ -724,6 +758,7 @@ fn group(db: &Connection, actor: &str, id: &str) -> Result<Option<Group>, Stop> 
     let mut group = Group {
         paths,
         hashes,
+        saved_at: BTreeSet::from([requested.revision.clone()]),
         rows: vec![(id.to_owned(), observed)],
         truncated: false,
     };
@@ -748,6 +783,7 @@ fn group(db: &Connection, actor: &str, id: &str) -> Result<Option<Group>, Stop> 
                 continue;
             }
             size += json_len(&finding(&cursor, head.1, &record.note), Json::Compact) + 1;
+            group.saved_at.insert(record.revision.clone());
             group.rows.push((cursor.clone(), head));
             // Keep this row. Only a finding that passes the final check may
             // reveal that the reply is incomplete.
@@ -766,16 +802,20 @@ fn finish_group(
     actor: &str,
     group: Group,
 ) -> Result<Value, Stop> {
-    let checked = unchanged(project, &group.paths, &group.hashes);
+    let mut search = Search::new();
+    search.batch(group.paths.iter());
+    let saved_at = group.saved_at.iter().map(String::as_str).collect();
+    let checked = unchanged(project, &group.paths, &group.hashes, &saved_at, &mut search);
     let count = group.rows.len();
     let mut rows = fence(db, actor, group.rows)?;
     // An edit, withdrawal or expiry raced the proof. Group them again.
     if rows.len() != count {
         return Err(Stop::Changed);
     }
-    if let Err(reply) = checked {
-        return Ok(reply);
-    }
+    let moved = match checked {
+        Ok(moved) => moved,
+        Err(reply) => return Ok(reply),
+    };
     if group.truncated {
         rows.pop();
     }
@@ -783,24 +823,37 @@ fn finish_group(
         .iter()
         .map(|(id, head, record)| finding(id, head.1, &record.note))
         .collect();
-    Ok(together(&group.paths, &findings, group.truncated))
+    let reply = together(&group.paths, &findings, group.truncated);
+    Ok(with_moved(reply, moved))
 }
 
 fn together(paths: &[String], findings: &[Value], truncated: bool) -> Value {
     json!({"evidence_refs":paths,"truncated":truncated,"findings":findings})
 }
 
+/// The first findings of a batch that the caller can read now, up to `max`.
 fn qualify(
     db: &Connection,
     project: &Project,
     actor: &str,
-    id: &str,
-) -> Result<Option<Head>, Stop> {
-    Ok(live(db, actor, id)?
-        .filter(|(_, Record { note, hashes, .. })| {
-            unchanged(project, &note.evidence_refs, hashes).is_ok()
-        })
-        .map(|(observed, _)| observed))
+    batch: &[String],
+    max: usize,
+    search: &mut Search,
+) -> Result<Vec<(String, Head)>, Stop> {
+    let mut rows = Vec::new();
+    for id in batch.iter().filter(|id| valid_id(id)) {
+        if let Some((head, record)) = live(db, actor, id)? {
+            rows.push((id, head, record));
+        }
+    }
+    search.batch(rows.iter().flat_map(|(_, _, r)| &r.note.evidence_refs));
+    let readable = rows.into_iter().filter(|(_, _, record)| {
+        let saved_at = BTreeSet::from([&*record.revision]);
+        let refs = &record.note.evidence_refs;
+        unchanged(project, refs, &record.hashes, &saved_at, search).is_ok()
+    });
+    let heads = readable.map(|(id, head, _)| (id.clone(), head));
+    Ok(heads.take(max).collect())
 }
 
 /// The caller's own intact finding before its deadline. Cited files are not
@@ -898,6 +951,14 @@ fn finding(id: &str, version: i64, note: &Finding) -> Value {
     })
 }
 
+/// Say where each moved declaration is now. The stored finding keeps the old place.
+fn with_moved(mut reply: Value, moved: Vec<Value>) -> Value {
+    if !moved.is_empty() {
+        reply["moved"] = moved.into();
+    }
+    reply
+}
+
 fn saved(id: &str, version: i64) -> Value {
     json!({"id":id,"version":version,"status":"saved"})
 }
@@ -986,6 +1047,11 @@ fn private_scope_and_expiry_survive_reopening() {
     let other = digest_json(&(&project.shared, "other"), Json::Compact);
     let mut db = open(&path, &guard).unwrap();
     let empty = Vec::<Value>::new();
+    let qualified = |db: &Connection, actor: &str, id: &String| {
+        let batch = std::slice::from_ref(id);
+        let rows = qualify(db, &project, actor, batch, 1, &mut Search::new());
+        rows.unwrap().pop().map(|(_, head)| head)
+    };
     for action in [
         Action::Withdraw(1),
         Action::Replace(
@@ -1001,8 +1067,8 @@ fn private_scope_and_expiry_survive_reopening() {
             decide(&mut db, &project, &owner, &id, &save()).unwrap(),
             saved(&id, 1)
         );
-        assert!(qualify(&db, &project, &other, &id).unwrap().is_none());
-        let row = qualify(&db, &project, &owner, &id).unwrap().unwrap();
+        assert!(qualified(&db, &other, &id).is_none());
+        let row = qualified(&db, &owner, &id).unwrap();
         let payload: String = db
             .query_row("SELECT record FROM main.findings WHERE id=?", [&id], |r| {
                 r.get(0)
@@ -1031,7 +1097,7 @@ fn private_scope_and_expiry_survive_reopening() {
     let newer = crate::random_hex_16().unwrap();
     decide(&mut db, &project, &owner, &newer, &save()).unwrap();
     let rows = [&id, &newer].map(|id| {
-        let row = qualify(&db, &project, &owner, id).unwrap().unwrap();
+        let row = qualified(&db, &owner, id).unwrap();
         (id.clone(), row)
     });
     clock.advance(chrono::Duration::seconds(LIFETIME - 5));
@@ -1042,7 +1108,7 @@ fn private_scope_and_expiry_survive_reopening() {
         [receipt]
     );
     clock.advance(chrono::Duration::seconds(-10));
-    assert!(qualify(&db, &project, &owner, &id).unwrap().is_none());
+    assert!(qualified(&db, &owner, &id).is_none());
 
     // A lower ID inserted later must wait for a new walk.
     let upper = bounds(&db).unwrap();
@@ -1198,7 +1264,7 @@ fn private_scope_and_expiry_survive_reopening() {
             let stop = match case {
                 "list" => list(db, &project, &owner, "", false).err(),
                 "page" => finish_page(db, &project, &owner, rows.into(), false).err(),
-                "proof" => qualify(db, &project, &owner, id).err(),
+                "proof" => qualify(db, &project, &owner, &ids[..1], 1, &mut Search::new()).err(),
                 _ => {
                     let tx = db.unchecked_transaction()?;
                     let stored = Some(observed(db, id));

@@ -12,6 +12,10 @@ use tree_sitter::{Language, Node};
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Lost {
     CannotCheck,
+    /// The file itself is gone, and no other one has the declaration.
+    #[serde(rename = "cannot_check")]
+    NoFile,
+    SeveralCopies,
     Removed,
     Changed,
 }
