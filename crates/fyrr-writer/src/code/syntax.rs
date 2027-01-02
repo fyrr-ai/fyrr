@@ -124,6 +124,16 @@ pub(super) fn definitions(
     grammar: &Language,
     language: &str,
 ) -> Result<Vec<(usize, Value)>, Reason> {
+    inspect(source, grammar, language, |_| {})
+}
+
+/// The same definitions. Also shows `visit` each node, in source order.
+pub(super) fn inspect(
+    source: &str,
+    grammar: &Language,
+    language: &str,
+    mut visit: impl FnMut(Node<'_>),
+) -> Result<Vec<(usize, Value)>, Reason> {
     if source.len() as u64 > MAX_SOURCE {
         return Err(Reason::ParseLimit);
     }
@@ -176,6 +186,7 @@ pub(super) fn definitions(
             return Err(Reason::ParseTimeout);
         }
         let node = cursor.node();
+        visit(node);
         match node.kind() {
             "type_declaration" => standalone = Some(node),
             "(" => standalone = None,

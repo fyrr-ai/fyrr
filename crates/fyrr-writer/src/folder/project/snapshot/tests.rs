@@ -58,7 +58,7 @@ fn charges_documents_and_checks_the_file_behind_each_record() {
     assert_eq!(map["ref"], "refs/heads/main");
     assert_eq!(map["commit_sha"], revision);
     assert_eq!(map["revision"], revision);
-    assert_eq!(doc.source_revision, Some(format!("git1:{revision}")));
+    assert_eq!(doc.source_revision, Some(format!("git2:{revision}")));
     assert_eq!(map["worktree_id"], project.worktree_id);
     assert_eq!(doc.readers, ["usr:me"]);
     assert_eq!(doc.sections[1].text, text);

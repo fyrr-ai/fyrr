@@ -3,6 +3,7 @@ use super::syntax::{self, Reason};
 use fyrr_core::connector::{Location, Section};
 use fyrr_core::limits::{Json, json_len};
 use serde_json::{Map, Value, json};
+use std::ops::Range;
 use std::path::Path;
 
 #[cfg(test)]
@@ -11,6 +12,8 @@ mod tests;
 const SECTION_BYTES: usize = 4096;
 // DocumentMetadata's connector_map limit, less status and author fields.
 const RECORD_BUDGET: usize = 16 * 1024 - 256;
+// The GitHub connector gives these names another language before it reads a shebang.
+const RESERVED: [&str; 5] = ["Makefile", "Dockerfile", "Gemfile", "Rakefile", ".bashrc"];
 
 fn section(text: &str, location: Location) -> Section {
     Section {
@@ -19,6 +22,35 @@ fn section(text: &str, location: Location) -> Section {
         readers: None,
         vector: None,
     }
+}
+
+/// Whether the first line starts Python, directly or through `env`. Python in a
+/// directory name, an argument of another program or a comment does not count.
+fn python_script(data: &[u8]) -> bool {
+    let line = data.split(|&b| b == b'\n').next().unwrap_or_default();
+    let Some(line) = str::from_utf8(line)
+        .ok()
+        .and_then(|line| line.strip_prefix("#!"))
+    else {
+        return false;
+    };
+    let mut words = line.split_ascii_whitespace();
+    let mut program = words.next().unwrap_or_default();
+    if program.rsplit('/').next() == Some("env") {
+        program = words
+            .find(|w| *w != "-S" && (w.starts_with('-') || !w.contains('=')))
+            .unwrap_or_default();
+    }
+    program
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.strip_prefix("python"))
+        .is_some_and(|version| version.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+}
+
+/// Whether only whitespace without an empty line separates two offsets.
+fn adjacent(source: &str, from: usize, to: usize) -> bool {
+    source[..to].trim_end().len() <= from && source[from..to].matches('\n').count() < 2
 }
 
 /// The caller supplies an authorized repo-relative path, immutable commit and
@@ -31,11 +63,12 @@ pub(crate) fn extract(
     data: &[u8],
     metadata: &mut Map<String, Value>,
 ) -> (Vec<Section>, bool) {
-    let extension = Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let file = Path::new(path);
+    let extension = match file.extension() {
+        None if !RESERVED.iter().any(|name| file.ends_with(name)) && python_script(data) => "py",
+        extension => extension.and_then(|ext| ext.to_str()).unwrap_or_default(),
+    }
+    .to_ascii_lowercase();
     let (language, grammar) = match (super::language(&extension), extension.as_str()) {
         (Some((language, grammar)), _) => (language, Some(grammar)),
         (None, text @ ("css" | "json" | "toml")) => (text, None),
@@ -78,9 +111,25 @@ pub(crate) fn extract(
             return (vec![status], false);
         }
     };
+    // Go comments that start on a line of their own. Those without an empty line
+    // between them count as one.
+    let mut comments: Vec<Range<usize>> = Vec::new();
     let symbols = grammar
         .ok_or(Reason::UnsupportedGrammar)
-        .and_then(|grammar| syntax::definitions(source, &grammar, language));
+        .and_then(|grammar| {
+            syntax::inspect(source, &grammar, language, |node| {
+                if language != "go" || node.kind() != "comment" {
+                    return;
+                }
+                let Range { start, end } = node.byte_range();
+                let before = source[..start].trim_end_matches([' ', '\t']);
+                match comments.last_mut() {
+                    Some(above) if adjacent(source, above.end, start) => above.end = end,
+                    _ if before.is_empty() || before.ends_with('\n') => comments.push(start..end),
+                    _ => {}
+                }
+            })
+        });
     let (symbols, mut reason) = match symbols {
         Ok(symbols) => (symbols, None),
         Err(reason) => (Vec::new(), Some(reason)),
@@ -91,19 +140,32 @@ pub(crate) fn extract(
     let name = |c: char| c == '_' || c.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&c);
 
     // Split at declaration starts. An enclosing definition can span many sections.
+    // A Go comment directly above joins if one section holds it and the signature.
     // Only the metadata prefix is bounded, never the source text.
     let mut budget = RECORD_BUDGET.saturating_sub(json_len(metadata, Json::Compact));
     let mut records = Vec::new();
     let mut sections = Vec::new();
-    let mut symbols = symbols.into_iter().peekable();
+    let mut symbols = symbols
+        .into_iter()
+        .map(|(at, definition)| {
+            let head = at + definition["signature"].as_str().map_or(0, str::len);
+            let above = comments[..comments.partition_point(|c| c.start < at)].last();
+            let from = above
+                .filter(|c| head - c.start <= SECTION_BYTES && adjacent(source, c.end, at))
+                .map_or(at, |c| c.start);
+            (from, head, definition)
+        })
+        .peekable();
     let mut start = 0;
     let mut line = 1u32;
     while start < source.len() {
-        let symbol = symbols.next_if(|(at, _)| *at == start);
-        let boundary = symbols.peek().map_or(source.len(), |(at, _)| *at);
+        let symbol = symbols.next_if(|(from, ..)| *from == start);
+        let boundary = symbols.peek().map_or(source.len(), |(from, ..)| *from);
         let mut end = boundary;
         if boundary - start > SECTION_BYTES {
-            let mid = source.ceil_char_boundary(start + SECTION_BYTES / 2);
+            // No cut before the end of the signature may split it off.
+            let head = symbol.as_ref().map_or(start, |(_, head, _)| *head);
+            let mid = head.max(source.ceil_char_boundary(start + SECTION_BYTES / 2));
             end = source.floor_char_boundary(start + SECTION_BYTES);
             let tail = &source[mid..end];
             if let Some(i) = tail.rfind('\n') {
@@ -122,7 +184,7 @@ pub(crate) fn extract(
             "start_byte": start, "end_byte": end,
             "start_line": line, "end_line": next_line - u32::from(text.ends_with('\n')),
         }});
-        if let Some((_, definition)) = symbol {
+        if let Some((.., definition)) = symbol {
             record["code_symbol"] = definition;
         }
         if let Some(left) = budget.checked_sub(json_len(&record, Json::Compact) + 1) {
