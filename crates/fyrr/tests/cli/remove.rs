@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::symlink;
 use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 
 const REMOVE: [&str; 3] = ["init", "--remove", "--delete-data"];
 
@@ -37,8 +37,11 @@ impl Lab {
 
     /// Starts a command on a terminal and waits until it asks.
     fn asking(&self, dir: &Path, args: &[&str]) -> (fs::File, Child) {
+        Self::asks(self.fyrr(dir, args))
+    }
+
+    pub(super) fn asks(mut command: Command) -> (fs::File, Child) {
         let (mut terminal, side) = pty();
-        let mut command = self.fyrr(dir, args);
         command.stdin(side.try_clone().unwrap());
         command.stdout(side.try_clone().unwrap()).stderr(side);
         let child = command.spawn().unwrap();
