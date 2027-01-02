@@ -8,6 +8,8 @@ use fyrr_core::http_api::QueryRequest;
 use fyrr_core::limits::{Json, json_len};
 use fyrr_core::mcp::{Lane, McpTime, SearchHit, SearchInput, SearchOutput};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "writer-support")]
+use std::io::IsTerminal;
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -91,21 +93,24 @@ impl ContextArgs {
 }
 
 /// The citation and name on stdin for a lookup in the caller's own Git index.
-/// Anything else that is valid needs a reader. Call this only without one.
+/// Anything else still fails for lack of a reader, and never waits for a terminal.
+/// Call this only without a reader configuration.
 #[cfg(feature = "writer-support")]
 pub fn local_definition(is_name: fn(&str) -> bool) -> Result<(String, String), ExitCode> {
-    let (uri, name) = match super::input(MAX_INPUT) {
-        Some(read::Input::Definition(input)) => (input.file_uri, input.definition),
-        Some(_) => return Err(fail(exit::CONFIG, "configuration_invalid")),
-        None => return Err(fail(exit::USAGE, "invalid_input")),
+    let input = if std::io::stdin().is_terminal() {
+        None
+    } else {
+        super::input(MAX_INPUT)
     };
-    if !uri.starts_with("fyrr-git://") {
-        return Err(fail(exit::CONFIG, "configuration_invalid"));
+    match input {
+        Some(read::Input::Definition(input)) if input.file_uri.starts_with("fyrr-git://") => {
+            if !is_name(&input.definition) {
+                return Err(fail(exit::USAGE, "invalid_input"));
+            }
+            Ok((input.file_uri, input.definition))
+        }
+        _ => Err(fail(exit::CONFIG, "configuration_invalid")),
     }
-    if !is_name(&name) {
-        return Err(fail(exit::USAGE, "invalid_input"));
-    }
-    Ok((uri, name))
 }
 
 fn dispatch(args: &ContextArgs, definition: Option<Definition>) -> ExitCode {

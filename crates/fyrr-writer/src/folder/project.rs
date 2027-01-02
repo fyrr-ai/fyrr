@@ -575,14 +575,20 @@ pub fn search(args: &fyrr_reader::cli::SearchArgs) -> ExitCode {
 
 /// Only the full binary's unconfigured `context read` reaches this path.
 /// None outside an initialized worktree, before reading stdin.
+#[allow(clippy::print_stdout)]
 pub fn definition() -> Option<ExitCode> {
-    open().ok()?;
+    let project = open().ok()?;
     // Do not hold the index lock on input.
     let input = fyrr_reader::cli::context::local_definition(crate::code::is_name);
-    Some(input.map_or_else(
-        |code| code,
-        |(uri, name)| run(Task::Definition(&uri, &name)),
-    ))
+    Some(match input {
+        Err(code) => code,
+        // Opening an index would create a missing one.
+        Ok((_, name)) if !project.state.join("index").is_dir() => {
+            println!("{}", crate::code::lookup(None, "", &name));
+            ExitCode::SUCCESS
+        }
+        Ok((uri, name)) => run(Task::Definition(&uri, &name)),
+    })
 }
 
 enum Task<'a> {

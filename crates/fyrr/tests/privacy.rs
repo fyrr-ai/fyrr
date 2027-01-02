@@ -555,12 +555,60 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
         (serde_json::json!({"file_uri":go}), 78),
         (serde_json::json!({"uri":go}), 78),
         (serde_json::json!({"file_uri":go,"definition":"Sip."}), 2),
-        (serde_json::json!({"file_uri":go,"name":"Sip"}), 2),
+        (serde_json::json!({"file_uri":go,"name":"Sip"}), 78),
+        (serde_json::json!(""), 78),
     ] {
         let output = read(command(&repo).args(plain), input);
         assert_eq!(output.status.code(), Some(code));
     }
+    let empty = command(&repo).args(plain).stdin(Stdio::null()).output();
+    assert_eq!(empty.unwrap().status.code(), Some(78));
+    // A configured reader gets no local citation, and the index no lookup.
+    let output = read(
+        command(&repo)
+            .args(plain)
+            .env("FYRR_READER", "http://127.0.0.1:9")
+            .env("FYRR_NAMESPACE", "notes")
+            .env("FYRR_API_KEY", format!("fyrr_key_{:064}", 1)),
+        input.clone(),
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    // A terminal would never end the input.
+    #[cfg(target_os = "linux")]
+    {
+        let output = Command::new("script")
+            .env_clear()
+            .env("HOME", &home)
+            .env("SHELL", "/bin/sh")
+            .env("BIN", &bin)
+            .env("FYRR", common::binary())
+            .current_dir(&repo)
+            .stdin(Stdio::null())
+            .args([
+                "-qec",
+                r#"PATH="$BIN" exec "$FYRR" context read"#,
+                "/dev/null",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(78));
+    }
+    // Without its receipt the index is still confirmed, but nothing is written.
+    let _ = fs::remove_file(&receipt);
+    assert_eq!(lookup(go, "Sip")["status"], "ok");
     assert_eq!(stored(), before);
+    // Only a search may replace what an older build rendered.
+    let cursor = state.join("index/namespaces/folder/cursors/folder-content.json");
+    let confirmed = fs::read_to_string(&cursor).unwrap();
+    let older = confirmed.replace("git2:", "git1:");
+    assert_ne!(older, confirmed);
+    fs::write(&cursor, &older).unwrap();
+    let outdated = stored();
+    assert_eq!(lookup(go, "Sip")["status"], "unavailable");
+    assert_eq!(stored(), outdated);
+    fs::write(&cursor, &confirmed).unwrap();
+    assert!(!receipt.exists());
 
     for (term, hits) in [("orangenectarine", 1), ("orange", 0), ("nectarine", 0)] {
         let output = command(&repo)
@@ -627,11 +675,21 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
     assert_eq!(top(), clean);
 
     run_git(&repo, &["checkout", "-q", "renamed"]);
-    // A citation of another commit must not index the one checked out now.
-    let before = stored();
-    assert_eq!(lookup(go, "Sip")["status"], "unavailable");
-    assert_eq!(stored(), before);
+    // Neither a citation of another commit nor one of this commit indexes it.
+    let head = common::text(&run_git(&repo, &["rev-parse", "HEAD"])).0;
+    let platby = go
+        .replace(revision.trim(), head.trim())
+        .replace("cup.go", "platby.rs");
+    let before = (stored(), fs::read(&receipt).ok());
+    for (uri, name) in [(go, "Sip"), (&platby, "charge_once")] {
+        assert_eq!(lookup(uri, name)["status"], "unavailable");
+    }
+    assert_eq!((stored(), fs::read(&receipt).ok()), before);
     search(&repo, "platby.rs");
+    assert_eq!(
+        lookup(&platby, "charge_once")["source_span"]["start_byte"],
+        10
+    );
 
     let linked = home.join("linked");
     run_git(&repo, &["worktree", "add", "-q", "--detach", "../linked"]);
@@ -683,6 +741,16 @@ fn init_binds_private_state_to_the_repository_and_worktree() {
 
     // Only the detached checkout ran init. Its peer builds a distinct index
     // lazily and returns its own revision even during a simultaneous search.
+    let output = read(
+        command(&repo)
+            .env("XDG_STATE_HOME", &isolated)
+            .args(["context", "read"]),
+        serde_json::json!({"file_uri":platby,"definition":"charge_once"}),
+    );
+    assert_eq!(
+        common::text(&output).0,
+        "{\"items\":[{\"status\":\"unavailable\"}]}\n"
+    );
     assert!(fs::read_dir(&reservation).unwrap().next().is_none());
     let start = |path: &Path| {
         command(path)

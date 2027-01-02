@@ -632,9 +632,14 @@ even an incomplete one, a `fyrr-git` URI is `invalid_input` or
 and unchanged since. For a file you edited or deleted, another commit or
 another worktree, the result is `unavailable`. A file without a supported
 grammar, over the parser's size limit or with a syntax error gives
-`incomplete`. `read_all` changes nothing here. Like a search, the lookup first checks the whole commit
-and may refresh the index. If that fails, the JSON `error` on stderr has the
-same code as the search would print.
+`incomplete`. `read_all` changes nothing here.
+
+The lookup repeats the checks of a search, but never builds or updates the
+index. Until a search or `fyrr init` has indexed the current commit, or has
+rebuilt the index after an [upgrade](#search-an-initialized-git-worktree) that
+splits files differently, the result is `unavailable`. If a check fails, the
+JSON `error` on stderr has the same code as the search would print. Pass the
+input through a pipe or a file, not a terminal.
 
 This mode needs a query and a local HEAD commit. Each search refreshes
 the private worktree index and checks the matching files before printing.

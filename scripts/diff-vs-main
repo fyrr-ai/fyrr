@@ -981,7 +981,7 @@ class Run:
         self.results = []
         self.unexpected = []
         self.step_env = {}
-        self.http_values = {}
+        self.saved_values = {}
         self.publications = {}
         self.step_name = ""
         self.launched = 0
@@ -1349,6 +1349,8 @@ fixture = "{self.root / "input.json"}"
             self.act(change, None, None, name)
         for call in step.get("fake", []):
             self.fake.call(call["op"], call.get("args", {}))
+        if ("stdin" in step or "save" in step) and ("run" not in step or "background" in step):
+            die(f"{name}: stdin and save need a `run` step that ends")
         result = {"step": name}
         if step.get("embeddings") == "hold":
             self.embeddings.released.clear()
@@ -1399,11 +1401,13 @@ fixture = "{self.root / "input.json"}"
             if self.keycloak:
                 self.keycloak.step(step.get("keycloak_events", []))
             argv, environment, cwd, record, proxy = self.command(step, name, events)
+            stdin = json.dumps(self.expanded(step["stdin"])) if "stdin" in step else None
             started = time.monotonic()
             child = subprocess.Popen(
                 ["bash", "-c", 'umask 022; exec "$@"', "fyrr", *argv],
                 cwd=cwd,
                 env=environment,
+                stdin=None if stdin is None else subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -1415,7 +1419,7 @@ fixture = "{self.root / "input.json"}"
                     target=self.gate, args=(gate, child, events, name), daemon=True
                 ).start()
             try:
-                stdout, stderr = child.communicate(timeout=step.get("timeout", STEP_TIMEOUT))
+                stdout, stderr = child.communicate(stdin, step.get("timeout", STEP_TIMEOUT))
             except subprocess.TimeoutExpired:
                 child.kill()
                 stdout, stderr = child.communicate()
@@ -1423,6 +1427,11 @@ fixture = "{self.root / "input.json"}"
             if proxy is not None:
                 proxy.shutdown()
                 proxy.server_close()
+            if "save" in step:
+                try:
+                    self.save(step["save"], json.loads(stdout))
+                except ValueError:
+                    die("save needs one JSON document on stdout")
             result.update(
                 exit=child.returncode,
                 report=report_of(stdout),
@@ -1586,7 +1595,7 @@ fixture = "{self.root / "input.json"}"
         `variables`, taken earlier), and `{"$vector": n}` (or `[n, dimensions]`)
         as the vector the Rust tests' `vector(n)` makes."""
         if variables is None:
-            variables = {**self.environment, **self.step_env, **self.http_values}
+            variables = {**self.environment, **self.step_env, **self.saved_values}
         if isinstance(value, dict):
             if set(value) == {"$vector"}:
                 n, dimensions = (
@@ -1660,7 +1669,12 @@ fixture = "{self.root / "input.json"}"
             if "save" in request:
                 die("save needs a JSON response")
             return status, text(body.decode("utf-8", "replace")), kept
-        # Later conditional writes need the original identifiers, before normalization.
+        self.save(saved, answer)
+        return status, normalized(answer), kept
+
+    def save(self, saved, answer):
+        """Keep string fields of a JSON answer for `$VAR` in later steps, which
+        need the original identifiers, before normalization."""
         for name, field in saved.items():
             value = answer
             for key in field.split("."):
@@ -1669,9 +1683,8 @@ fixture = "{self.root / "input.json"}"
                 else:
                     value = value.get(key) if isinstance(value, dict) else None
             if not isinstance(value, str):
-                die(f"{field} in the HTTP response is not a string")
-            self.http_values[name] = value
-        return status, normalized(answer), kept
+                die(f"{field} in the JSON answer is not a string")
+            self.saved_values[name] = value
 
     def server(self, request):
         name = request.get("server") or next(iter(self.background), None)
@@ -1721,7 +1734,7 @@ fixture = "{self.root / "input.json"}"
         record, port = self.server(request)
         outcome = concurrent.futures.Future()
         # The step's env as it is now: the thread may start after the step ended.
-        variables = {**self.environment, **self.step_env, **self.http_values}
+        variables = {**self.environment, **self.step_env, **self.saved_values}
         start = record.stat().st_size if record.exists() else 0
 
         def send():
@@ -2321,6 +2334,7 @@ STEP = {
             *("name", "host", "run", "bin", "input", "files", "record", "snapshot"),
             *("snapshot_parts", "requests", "ignore_messages", "ignore_requests", "timeout"),
             *("env", "embeddings", "wait_held", "sleep", "background", "port", "stop"),
+            *("stdin", "save"),
             "connector",
             "lookup_aliases",
             "collect",

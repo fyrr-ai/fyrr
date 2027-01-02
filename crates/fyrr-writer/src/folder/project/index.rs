@@ -84,7 +84,7 @@ impl Index {
     pub(super) async fn refresh(&self) -> Result<snapshot::Snapshot> {
         self.verify()?;
         crate::commit::create(&self.loaded.config).await?;
-        let tree = Box::pin(snapshot::refresh(self)).await?;
+        let tree = Box::pin(snapshot::refresh(self, true)).await?;
         self.verify()?;
         Ok(tree)
     }
@@ -128,11 +128,15 @@ impl Index {
     }
 
     /// Look up one exact name in the file that a search of this commit cited.
-    /// The refresh repeats the checks of a search. No reader is opened.
+    /// This repeats the checks of a search but opens no reader and writes nothing.
     pub(super) async fn definition(&self, uri: &str, name: &str) -> Result<String> {
-        // Never index a new commit only to refuse a citation of an older one.
         let file = if snapshot::is_current(&self.project, uri) {
-            self.refresh().await?.cited(&self.project, uri)?
+            match Box::pin(snapshot::refresh(self, false)).await {
+                Ok(tree) => tree.cited(&self.project, uri)?,
+                // Only a search or `fyrr init` may publish this commit.
+                Err(WriterError::PublicationUnavailable) => None,
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };

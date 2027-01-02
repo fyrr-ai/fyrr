@@ -671,8 +671,10 @@ impl Snapshot {
     }
 }
 
-/// The caller holds the project lock and has created the private namespace.
-pub(super) async fn refresh(index: &Index) -> Result<Snapshot> {
+/// The caller holds the project lock. To `update`, it has also created the private
+/// namespace. Otherwise this writes nothing, and a commit that is not published
+/// as this build renders it is an error.
+pub(super) async fn refresh(index: &Index, update: bool) -> Result<Snapshot> {
     let (project, loaded) = (&index.project, &index.loaded);
     let current = reopen(project)?;
     check_config(&current, &loaded.config)?;
@@ -694,12 +696,13 @@ pub(super) async fn refresh(index: &Index) -> Result<Snapshot> {
     // A receipt can only confirm. Anything else is decided by a full scan.
     if let Some(receipt) = &receipt
         && inputs.as_ref() == Some(&receipt.inputs)
-        && let Ok((snapshot, _)) = Box::pin(publish(index, origin.clone(), Some(receipt))).await
+        && let Ok((snapshot, _)) =
+            Box::pin(publish(index, origin.clone(), Some(receipt), update)).await
     {
         return Ok(snapshot);
     }
-    let (snapshot, next) = Box::pin(publish(index, origin, None)).await?;
-    if let (Some(inputs), Some(mut next)) = (inputs, next) {
+    let (snapshot, next) = Box::pin(publish(index, origin, None, update)).await?;
+    if update && let (Some(inputs), Some(mut next)) = (inputs, next) {
         next.inputs = inputs;
         if receipt.as_ref() != Some(&next) {
             // Losing the receipt only costs the next search a full scan.
@@ -710,13 +713,15 @@ pub(super) async fn refresh(index: &Index) -> Result<Snapshot> {
 }
 
 /// Scan the whole commit and confirm that exactly this tree is served. With a
-/// receipt, confirm its publication instead of rendering and publishing. An
-/// index that never had a file to publish leaves no receipt.
+/// receipt, confirm its publication instead of rendering and publishing. Without
+/// `update`, render only to confirm. An index that never had a file to publish
+/// leaves no receipt.
 #[allow(clippy::print_stderr)]
 async fn publish(
     index: &Index,
     origin: Origin,
     receipt: Option<&Receipt>,
+    update: bool,
 ) -> Result<(Snapshot, Option<Receipt>)> {
     let (project, loaded) = (&index.project, &index.loaded);
     let (current, config) = (reopen(project)?, loaded.config.clone());
@@ -756,6 +761,10 @@ async fn publish(
         crate::python::check_git_snapshot(loaded, RENDERERS, &snapshot.revision, &receipt.cursor)
             .await?;
         (receipt.cursor.clone(), receipt.rows, false)
+    } else if !update {
+        let end = crate::python::tree_cursor(RENDERERS, &snapshot.revision, &documents);
+        crate::python::check_git_snapshot(loaded, RENDERERS, &snapshot.revision, &end).await?;
+        (end, scanned, false)
     } else {
         let (end, published) =
             crate::python::sync_git_snapshot(loaded, RENDERERS, &snapshot.revision, documents)
