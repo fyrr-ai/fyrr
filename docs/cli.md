@@ -179,7 +179,8 @@ fyrr stores the name, a digest of the command, the result, both times, the workt
 path, the branch or detached state, the commit and whether files differed from it.
 The last three are saved when the command ends, so a killed check lacks them. They
 are also missing if the commit, branch or files changed while fyrr read them or
-while the command ran. A change that is undone between two reads stays unseen.
+while the command ran. This includes a report that the command writes, such as
+`junit.xml`, unless you add it to `.gitignore` or `.git/info/exclude`.
 It never stores output or environment variables. The command itself is kept only
 with its approval. The first check or list after 24 hours deletes old results.
 
@@ -188,6 +189,10 @@ reported when the check ran: the commit, each changed or untracked file and its
 content. A new commit or staging a file counts as a difference. If anything
 changes during the check, or more than 256 MiB of files are changed or untracked,
 the list says that they cannot be compared.
+
+fyrr reads Git's state and the files one after another, so edits made during a
+check or a list can lead to a wrong comparison. If the result matters, run the
+check again after you finish editing.
 
 The same commit and changes do not prove that all files are the same. Git reports
 nothing about ignored files, files left out by a sparse checkout or line endings
