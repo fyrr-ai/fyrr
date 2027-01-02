@@ -122,7 +122,7 @@ and records how it ended. A client hook cannot confirm that. Run
 
 | Command | Effect |
 | --- | --- |
-| `check NAME --approve [--yes] -- COMMAND...` | Shows the program and its arguments, asks, then approves them under this name. `--yes` skips the question and is required without a terminal. |
+| `check NAME --approve [--yes] -- COMMAND…` | Shows the program and its arguments, asks, then approves them under this name. `--yes` skips the question and is required without a terminal. |
 | `check NAME` | Runs the approved command. |
 | `check` | Lists the latest 20 results from the last 24 hours, from all worktrees of the repository. |
 
