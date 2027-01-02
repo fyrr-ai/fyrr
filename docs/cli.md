@@ -82,6 +82,7 @@ times. Setup skips siblings with non-UTF-8 paths.
 | Command | Effect |
 | --- | --- |
 | `init` | Creates or checks the private directories that [`fyrr remember`](#private-findings-in-git) and `fyrr recall` need. Learning stays off. |
+| `init --yes` | Also [connects Claude Code and Codex](#connect-claude-code-and-codex) without a question. |
 
 Run `fyrr init` once for a new repository. This also reserves private
 directories for your existing, readable linked worktrees with verified
@@ -111,9 +112,56 @@ directory into the writable layer and change its identity. Check out the
 repository at runtime or keep it on a persistent volume before running
 `fyrr init`.
 
-This command does not index files, start a service or change client settings.
+This command does not index files or start a service.
 Search local code with `rg`, because `fyrr search` needs a configured reader.
 For local folder search, see [`fyrr mcp`](#fyrr-mcp).
+
+### Connect Claude Code and Codex
+
+`fyrr init` looks for `claude` and `codex` on `PATH` and reads their settings
+to see whether there is an entry named `fyrr`. It then shows the commands that
+add a missing entry and asks once for all of them. It runs neither client
+before you agree. Without a terminal it adds nothing unless you pass `--yes`.
+
+| Command | Settings file | Where the entry applies |
+| --- | --- | --- |
+| `claude mcp add --scope local fyrr -- fyrr mcp` | `~/.claude.json`, or `.claude.json` in `CLAUDE_CONFIG_DIR` | This repository and its linked worktrees |
+| `codex mcp add fyrr -- fyrr mcp` | `~/.codex/config.toml`, or `config.toml` in `CODEX_HOME` | **All repositories** you open with Codex |
+
+fyrr reads these files and never edits them. Both entries start `fyrr mcp` in the
+folder of the session. In a repository without `fyrr init`, Codex warns that
+fyrr did not start and continues without it. Restart open sessions after
+connecting. Gemini CLI is not supported yet.
+
+Codex does not pass `XDG_STATE_HOME` to `fyrr mcp`. If you set it, add
+`env_vars = ["XDG_STATE_HOME"]` to `[mcp_servers.fyrr]` in `config.toml`.
+
+The entries contain the name `fyrr` and no path, so they survive an upgrade.
+This needs a `fyrr` on `PATH` in every shell. `uvx` and an activated virtual
+environment offer it only for one command or shell, so `fyrr init` asks you to
+install it first, for example with `uv tool install fyrr`. It also refuses a
+`fyrr` inside the repository, after a relative folder on `PATH` or from
+another installation.
+
+Run `fyrr init` again to see which clients are connected. An entry named
+`fyrr` that is already there stays as it is, even if it is disabled or starts
+something else. "Connected" means that the entry is there. fyrr does not start
+the client to test it.
+
+Claude Code would prefer the new entry to one in `.mcp.json`, so fyrr does not
+add it if that file has `fyrr` at the root of any current worktree, in the
+current folder or in a folder above it. Claude Code asks you to approve that
+entry instead. fyrr cannot see other subfolders, or a worktree or branch that
+adds one later.
+
+If a file cannot be read or a client adds no entry, the output names the
+command to run yourself. fyrr does not repeat the client's message, because it
+can quote your settings. The other client still connects and the exit code
+stays 0. fyrr stops a client that hangs, but not the processes that the client
+started.
+
+To disconnect, run `claude mcp remove --scope local fyrr` in the repository or
+`codex mcp remove fyrr`.
 
 ## `fyrr check`
 

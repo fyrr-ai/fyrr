@@ -46,7 +46,6 @@ host = "git"
 run = ["recall", "0123456789abcdef0123456789abcdef"]
 want = 1
 
-# Once main has no local index, this matches nothing and can go.
 [[expect]]
-match = '^init \| (report\[\d\]: .*|(request|requests by kind) (GET|HEAD|LIST|PUT) .*: \d+ -> 0)$'
-why = "setup builds no index and names findings instead"
+match = '^init \| report\[\d+\]: '
+why = "setup lists the coding agents found on PATH and offers to connect them"

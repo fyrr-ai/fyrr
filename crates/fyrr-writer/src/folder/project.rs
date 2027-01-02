@@ -13,6 +13,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod clients;
+
 /// The current worktree and its private, user-owned state directory.
 #[derive(Debug)]
 pub struct Project {
@@ -478,16 +480,18 @@ pub fn open() -> io::Result<Project> {
     resolve(false)
 }
 
-/// Prepare local state without starting a writer or changing client settings.
+/// Prepare local state without starting a writer, then offer to connect the
+/// installed clients. `yes` connects them without asking.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
-pub fn init() -> ExitCode {
+pub fn init(yes: bool) -> ExitCode {
     match resolve(true) {
-        Ok(_) => {
+        Ok(project) => {
             println!(
                 "Private state is ready. Use `fyrr remember` and `fyrr recall` to share findings\n\
                  between the worktrees of this repository. Each finding lasts 24 hours.\n\
-                 Learning is off. Setup does not index files or connect clients."
+                 Learning is off. Setup does not index files."
             );
+            clients::connect(yes, &project.root);
             ExitCode::SUCCESS
         }
         Err(error) => {

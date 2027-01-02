@@ -94,9 +94,13 @@ enum Command {
     /// On a terminal, leave out the query to search as you type.
     #[command(visible_alias = "s")]
     Search(fyrr_reader::cli::SearchArgs),
-    /// Set up private findings for the worktrees of this Git repository. Does not index files.
+    /// Set up private findings for the worktrees of this Git repository and connect Claude Code and Codex. Does not index files.
     #[cfg(feature = "writer")]
-    Init,
+    Init {
+        /// Connect the clients without asking. The Codex entry applies to all repositories.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Run a command that you approved once by name, and keep its result for 24 hours.
     #[cfg(feature = "writer")]
     Check(fyrr_writer::confirmed::CheckArgs),
@@ -213,7 +217,7 @@ fn main() -> ExitCode {
             fyrr_reader::cli::run(&ReaderCommand::Search(args.clone()), &cli.config)
         }
         #[cfg(feature = "writer")]
-        Command::Init => fyrr_writer::project::init(),
+        Command::Init { yes } => fyrr_writer::project::init(*yes),
         #[cfg(feature = "writer")]
         Command::Check(args) => fyrr_writer::confirmed::run(args),
         #[cfg(feature = "writer")]

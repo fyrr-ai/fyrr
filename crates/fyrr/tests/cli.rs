@@ -3,7 +3,7 @@
 //! service's required configuration, and the reader-only build's missing writer.
 
 #[cfg(feature = "writer")]
-mod check;
+pub(crate) mod check;
 
 use crate::common;
 use common::ReplaceExactly;
