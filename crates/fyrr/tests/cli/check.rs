@@ -504,6 +504,57 @@ fn another_client_continues_after_the_first_one_dies() {
     let (_, line, work) = lab.session(repo, &[]);
     assert!(line.contains("check \"test\" has no result yet or was interrupted. "));
     assert_eq!(work.unwrap()["check"]["result"], "no result");
+    // Nor does an earlier run come back once the last one has expired. The earlier
+    // one ends an hour later here, by a clock that moved back or by an overlap.
+    note(&mut lab.session(repo, &ahead).0, json!({"goal":"Hotovo?"}));
+    lab.approve(
+        "test",
+        &["sh", "-c", "echo up; read -r code; exit \"$code\""],
+    );
+    let begin = |env: &[(&str, &Path)]| {
+        let mut check = lab.fyrr(repo, &["check", "test"]);
+        check.envs(env.iter().copied());
+        let mut check = check
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        check
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut [0; 3])
+            .unwrap();
+        check
+    };
+    let end = |mut check: Child, code: &str| {
+        let mut stdin = check.stdin.take().unwrap();
+        stdin.write_all(format!("{code}\n").as_bytes()).unwrap();
+        check.wait().unwrap();
+    };
+    for (earlier, last, overlap) in [("0", "1", false), ("1", "0", false), ("1", "0", true)] {
+        fs::write(&clock, if overlap { "0" } else { "3600000" }).unwrap();
+        let first = begin(&ahead);
+        if overlap {
+            end(begin(&[]), last);
+            fs::write(&clock, "3600000").unwrap();
+            end(first, earlier);
+        } else {
+            end(first, earlier);
+            end(begin(&[]), last);
+        }
+        let result = ["passed", "failed with exit code 1"][usize::from(last == "1")];
+        assert_eq!(lab.session(repo, &[]).2.unwrap()["check"]["result"], result);
+        fs::write(&clock, "87000000").unwrap();
+        let work = lab.session(repo, &ahead).2.unwrap();
+        assert_eq!(
+            (&work["goal"], work.get("check")),
+            (&json!("Hotovo?"), None)
+        );
+        assert!(lab.ok(repo, &["check"]).starts_with("No check ran "));
+    }
+    note(&mut third, json!({"goal":""}));
+    fs::write(&clock, "3600000").unwrap();
     for name in ["a", "b"] {
         lab.git(&["worktree", "add", "-q", "--detach", &format!("../{name}")]);
     }

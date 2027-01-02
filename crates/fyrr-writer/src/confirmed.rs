@@ -154,8 +154,15 @@ fn open(project: &Project) -> rusqlite::Result<Connection> {
 
 fn expire(db: &Connection) -> rusqlite::Result<()> {
     let end = now().timestamp() - LIFETIME;
+    // An expired run takes the earlier ones of its check along, also if they ended
+    // later. Otherwise one that it replaced would count as the last run again.
     db.execute(
-        "DELETE FROM results WHERE coalesce(ended, started) <= ?",
+        "DELETE FROM results WHERE EXISTS (
+             SELECT 1 FROM results AS later
+             WHERE later.name = results.name AND later.worktree = results.worktree
+                 AND later.rowid >= results.rowid
+                 AND coalesce(later.ended, later.started) <= ?
+         )",
         [end],
     )?;
     db.execute("DELETE FROM notes WHERE noted <= ?", [end])?;
