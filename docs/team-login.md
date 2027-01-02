@@ -281,6 +281,13 @@ disabled to prevent another first login. The same pull and publication
 delays apply. A failed pull leaves the last grants in force. For urgent
 removal, [block access immediately](security.md#end-access-at-once).
 
+**How long a sign-in lasts.** The sample realm keeps it for 10 hours, also
+after a pause, so each person signs in about once per working day in each
+client. Someone who is disabled only at Google or Microsoft can therefore
+keep access until those 10 hours end. To shorten this time, lower **Realm
+settings → Sessions → SSO Session Idle** and **SSO Session Max** in Keycloak.
+An existing realm keeps its own values.
+
 In [one local run](assets/team-login-run.json), first search results took
 24 seconds from account creation and sign-in. An existing token was refused
 after 30 seconds from disabling the account. These are observations on five
