@@ -623,7 +623,7 @@ pub(crate) struct Room {
 }
 pub(crate) use stdio::serve_stdio;
 #[cfg(feature = "writer-support")]
-pub use stdio::{serve_diagnostics, serve_folder};
+pub use stdio::{serve_folder, serve_tools};
 
 #[cfg(test)]
 use stdio::StdioTransport;

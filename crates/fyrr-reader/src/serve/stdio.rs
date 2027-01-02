@@ -152,25 +152,62 @@ fn stdin() -> BoundedStdin<tokio::io::Stdin> {
 }
 
 /// A separate stdio session for the full build. Never part of the reader's
-/// router or service. Admit only one blocking operator command at a time.
+/// router or service. Runs one blocking call at a time. Another one waits if
+/// `queue` is set and is refused as busy otherwise. The instructions are built
+/// for each reply that holds them.
 #[cfg(feature = "writer-support")]
-pub async fn serve_diagnostics(
+pub async fn serve_tools(
+    name: &'static str,
+    instructions: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    queue: bool,
     catalog: Value,
     call: impl Fn(String, Value) -> std::result::Result<Value, Value> + Send + 'static,
 ) -> Result<()> {
-    struct Diagnostics<F> {
+    struct Tools<F> {
+        name: &'static str,
+        instructions: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+        queue: bool,
         tools: ListToolsResult,
         call: Arc<tokio::sync::Mutex<F>>,
     }
-    impl<F> ServerHandler for Diagnostics<F>
+    impl<F> Tools<F> {
+        async fn instructions(&self) -> std::result::Result<Option<String>, rmcp::ErrorData> {
+            let Some(build) = self.instructions.clone() else {
+                return Ok(None);
+            };
+            let text = tokio::task::spawn_blocking(move || build()).await;
+            text.map(Some)
+                .map_err(|_| rmcp::ErrorData::internal_error("runtime_unavailable", None))
+        }
+    }
+    impl<F> ServerHandler for Tools<F>
     where
         F: Fn(String, Value) -> std::result::Result<Value, Value> + Send + 'static,
     {
         fn get_info(&self) -> ServerConfig {
             let mut info = ServerConfig::default();
             info.capabilities = ServerCapabilities::builder().enable_tools().build();
-            info.server_info = Implementation::new("fyrr-writer", env!("CARGO_PKG_VERSION"));
+            info.server_info = Implementation::new(self.name, env!("CARGO_PKG_VERSION"));
             info
+        }
+        async fn initialize(
+            &self,
+            request: InitializeRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> std::result::Result<InitializeResult, rmcp::ErrorData> {
+            let mut result = self.negotiate_initialize(&request)?;
+            context.peer.set_peer_info(request);
+            result.instructions = self.instructions().await?;
+            Ok(result)
+        }
+        async fn discover(
+            &self,
+            _: RequestContext<RoleServer>,
+        ) -> std::result::Result<DiscoverResult, rmcp::ErrorData> {
+            let versions = self.supported_protocol_versions().into_owned();
+            let mut result = DiscoverResult::from_server_info(versions, self.get_info());
+            result.instructions = self.instructions().await?;
+            Ok(result)
         }
         async fn list_tools(
             &self,
@@ -184,7 +221,11 @@ pub async fn serve_diagnostics(
             request: CallToolRequestParams,
             _: RequestContext<RoleServer>,
         ) -> std::result::Result<CallToolResponse, rmcp::ErrorData> {
-            let Ok(call) = self.call.clone().try_lock_owned() else {
+            let call = if self.queue {
+                self.call.clone().lock_owned().await
+            } else if let Ok(call) = self.call.clone().try_lock_owned() {
+                call
+            } else {
                 return Ok(CallToolResult::structured_error(
                     json!({"code":"busy","next":"Retry after the current check."}),
                 )
@@ -205,7 +246,10 @@ pub async fn serve_diagnostics(
             .into())
         }
     }
-    Diagnostics {
+    Tools {
+        name,
+        instructions,
+        queue,
         tools: serde_json::from_value(catalog).map_err(|_| TransportUnavailable)?,
         call: Arc::new(tokio::sync::Mutex::new(call)),
     }

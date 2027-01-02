@@ -1109,6 +1109,9 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
         run(&save, &finding, EXIT_CONFIG)["error"],
         "configuration_invalid"
     );
+    let out = command(&repo).arg("mcp").output().unwrap();
+    assert_eq!(out.status.code(), Some(EXIT_CONFIG));
+    assert!(out.stdout.is_empty() && text(&out).1.contains("run `fyrr init`"));
     for dir in [&linked, &clone] {
         assert!(command(dir).arg("init").output().unwrap().status.success());
     }
@@ -1150,9 +1153,11 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
     }
     assert_eq!(run(&list, "", 0), first);
     for (name, value) in [("FYRR_HANDOFF", ""), ("FYRR_HANDOFF_KEY", "partial")] {
-        let out = command(&repo).env(name, value).args(list).output().unwrap();
-        assert_eq!(out.status.code(), Some(EXIT_CONFIG));
-        assert!(out.stdout.is_empty());
+        for args in [&list[..], &["mcp"]] {
+            let out = command(&repo).env(name, value).args(args).output().unwrap();
+            assert_eq!(out.status.code(), Some(EXIT_CONFIG));
+            assert!(out.stdout.is_empty());
+        }
     }
     // A project config and a team reader do not select a handoff transport.
     fs::write(repo.join("fyrr.toml"), "invalid config").unwrap();
@@ -1173,7 +1178,97 @@ fn handoff_local_rechecks_evidence_across_worktrees_and_retires_ids() {
     assert_eq!(run_at(&clone, &recall, "", 1), denied);
     // Only the detached worktree ran init in this repository.
     assert_eq!(run(&recall, "", 0)["text"], "Čaj 📦");
+    // An MCP session starts with the findings of its own worktree and repeats
+    // every check of the two commands at every call.
+    let session = |dir: &Path| {
+        let mut command = command(&dir.join("src"));
+        let mut mcp = crate::dense_path::mcp::Mcp::connect(command.arg("mcp"), None);
+        let brief = mcp.initialize("2025-03-26")["instructions"].take();
+        (mcp, brief.as_str().unwrap().to_owned())
+    };
+    // The brief in the reply to either way of opening a session.
+    let hello = |method: &str| {
+        json!({
+            "jsonrpc":"2.0","id":method,"method":method,
+            "params":{
+                "protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"fyrr-tests","version":"1"},
+                "_meta":if method == "initialize" { json!({}) } else { json!({
+                    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities":{},
+                    "io.modelcontextprotocol/clientInfo":{"name":"fyrr-tests","version":"1"}
+                }) }
+            }
+        })
+    };
+    let greet = |mcp: &mut crate::dense_path::mcp::Mcp, method: &str| {
+        mcp.send(hello(method));
+        let reply = mcp.read();
+        let brief = reply["result"]["instructions"].as_str();
+        brief.unwrap_or_else(|| panic!("{reply}")).to_owned()
+    };
+    let advice = |brief: &str| -> Vec<Value> {
+        let lines = brief.lines().skip(2);
+        lines.map(|l| serde_json::from_str(l).unwrap()).collect()
+    };
+    let (mut mcp, brief) = session(&repo);
+    assert!(brief.contains("open it by ID with open_finding"));
+    assert_eq!(
+        advice(&brief),
+        [from(
+            json!({"id":id,"text":"Čaj 📦","reason":"timeout"}),
+            false,
+            None
+        )]
+    );
+    let open = json!({"id":id});
+    for (tool, arguments, expected) in [
+        ("list_findings", json!({}), first.clone()),
+        ("list_findings", json!({"after":id}), empty.clone()),
+        ("open_finding", open.clone(), run(&recall, "", 0)),
+    ] {
+        // Calls of one session wait for each other.
+        for id in [1, 2] {
+            mcp.send(json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":tool,"arguments":arguments},
+            }));
+        }
+        for _ in 0..2 {
+            assert_eq!(mcp.read()["result"]["structuredContent"], expected);
+        }
+    }
+    let refused = |mcp: &mut crate::dense_path::mcp::Mcp, arguments: &Value, code: &str| {
+        let result = mcp.call("open_finding", arguments.clone());
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["code"], code);
+        assert!(!result.to_string().contains("Čaj"));
+    };
+    refused(&mut mcp, &json!({"id":"bad"}), "invalid_request");
+    refused(&mut mcp, &json!({"id":id,"after":id}), "invalid_request");
+    assert!(advice(&session(&clone).1).is_empty());
+    let connect =
+        |command: &mut Command| crate::dense_path::mcp::Mcp::connect(command.arg("mcp"), None);
+    let mut early = connect(&mut command(&repo));
+    assert_eq!(advice(&greet(&mut early, "server/discover")).len(), 1);
+    // A session stays in its worktree, even if its directory moves to another.
+    fs::create_dir(repo.join("moved")).unwrap();
+    let mut moved = connect(&mut command(&repo.join("moved")));
+    assert_eq!(advice(&greet(&mut moved, "initialize")).len(), 1);
     fs::write(&source, "different in this checkout").unwrap();
+    fs::rename(repo.join("moved"), linked.join("moved")).unwrap();
+    refused(&mut moved, &open, "configuration_invalid");
+    assert!(advice(&greet(&mut moved, "server/discover")).is_empty());
+    fs::remove_dir(linked.join("moved")).unwrap();
+    // The brief is built for each reply, not once at the start.
+    for method in ["server/discover", "initialize"] {
+        assert!(advice(&greet(&mut early, method)).is_empty());
+    }
+    refused(&mut mcp, &open, "withheld");
+    let none = mcp.call("list_findings", json!({}));
+    assert_eq!(none["structuredContent"], empty);
+    assert!(advice(&session(&repo).1).is_empty());
+    assert_eq!(advice(&session(&linked).1).len(), 1);
     assert_eq!(run(&list, "", 0), empty);
     let own = json!({"findings":[from(saved.clone(), true, None)]});
     assert_eq!(run_at(&linked, &list, "", 0), own);
@@ -1214,15 +1309,7 @@ PATH=${PATH#*:} exec git "$@"
     let paths =
         std::iter::once(gate.parent().unwrap().to_owned()).chain(std::env::split_paths(&path));
     let path = std::env::join_paths(paths).unwrap();
-    let pause = |args: [&str; 2], checks: &str| {
-        fs::write(home.join("checks"), checks).unwrap();
-        let paused = command(&repo)
-            .env("PATH", &path)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+    let paused = || {
         common::wait_until(
             "Git check",
             Duration::from_secs(10),
@@ -1235,8 +1322,29 @@ PATH=${PATH#*:} exec git "$@"
             },
         );
         fs::remove_file(home.join("paused")).unwrap();
-        paused
     };
+    let pause = |args: [&str; 2], checks: &str| {
+        fs::write(home.join("checks"), checks).unwrap();
+        let child = command(&repo)
+            .env("PATH", &path)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        paused();
+        child
+    };
+    // A file that changes during the last check of the worktree.
+    fs::write(home.join("checks"), "4\n").unwrap();
+    let mut late = connect(command(&repo).env("PATH", &path));
+    late.send(hello("initialize"));
+    paused();
+    fs::write(&source, "late change").unwrap();
+    fs::write(home.join("release"), "").unwrap();
+    assert!(!late.read().to_string().contains("Čaj"));
+    fs::remove_file(home.join("release")).unwrap();
+    fs::write(&source, "evidence").unwrap();
     let paused = pause(["recall", paused_id], "2\n");
     let listing = pause(list, "3\n");
     let withdrawn = command(&linked)
@@ -1308,11 +1416,13 @@ PATH=${PATH#*:} exec git "$@"
     fs::write(&database, corrected).unwrap();
     assert_eq!(run(&list, "", 0), empty);
     assert_eq!(run(&recall, "", 1), denied);
+    refused(&mut mcp, &open, "withheld");
     assert_eq!(run(&withdraw, "", 0)["status"], "withdrawn");
     assert_eq!(run(&save, &finding, 1), denied);
 
-    // A whole batch of unavailable IDs must not hide a later page.
-    for i in 1..=41 {
+    // A whole batch of unavailable IDs must not hide a later page, nor an
+    // unavailable batch saved last the older findings in the brief.
+    for i in (33..=41).chain(1..=32) {
         let key = format!("{i:032x}");
         let body = if i <= 32 { finding.as_str() } else { FINDING };
         run(&["remember", "--id", &key], body, 0);
@@ -1330,6 +1440,17 @@ PATH=${PATH#*:} exec git "$@"
         ),
         json!({"findings":[here(item(41))]})
     );
+    // The brief holds the findings saved last, as many as fit.
+    let briefed = || -> Vec<Value> {
+        let findings = advice(&session(&repo).1);
+        findings
+            .iter()
+            .map(|finding| finding["id"].clone())
+            .collect()
+    };
+    let ids =
+        |range: &[u32]| -> Vec<Value> { range.iter().map(|n| item(*n)["id"].clone()).collect() };
+    assert_eq!(briefed(), ids(&[41, 40, 39, 38, 37, 36, 35]));
     let note = |n: u32, text: &str| {
         let mut note = item(n);
         note["text"] = json!(text);
@@ -1360,6 +1481,9 @@ PATH=${PATH#*:} exec git "$@"
     );
     assert_eq!(run(&["recall", &last], "", 0), here(note(42, "opposite")));
     assert_eq!(group(&clone, 42, 1), denied);
+    assert_eq!(briefed(), ids(&[42, 32, 31, 30, 29, 28, 27]));
+    let newest = advice(&session(&repo).1);
+    assert_eq!(newest[0]["origin"], here(item(42))["origin"]);
     // A large finding is left out whole, or returned whole when requested.
     let long = "x".repeat(9000);
     let edit = json!({"text":long,"reason":"timeout"}).to_string();

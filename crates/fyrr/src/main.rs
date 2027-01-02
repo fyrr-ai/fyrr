@@ -100,16 +100,19 @@ enum Command {
     /// Run a command that you approved once by name, and keep its result for 24 hours.
     #[cfg(feature = "writer")]
     Check(fyrr_writer::confirmed::CheckArgs),
-    /// Search a local folder over MCP stdio for yourself only. Do not serve a team this way.
+    /// Give an agent this repository's findings, or search a local folder, over MCP stdio.
+    ///
+    /// For yourself only. Do not serve a team this way.
     #[cfg(feature = "writer")]
     Mcp {
-        /// Directory to index and follow.
-        folder: PathBuf,
+        /// Directory to index and follow. Without it, serve the findings of the
+        /// current Git repository after `fyrr init`.
+        folder: Option<PathBuf>,
         /// Allow indexing your home directory or any of its parents, including /.
-        #[arg(long)]
+        #[arg(long, requires = "folder")]
         allow_broad: bool,
         /// Include build directories, .env files and private key files.
-        #[arg(long)]
+        #[arg(long, requires = "folder")]
         include_excluded: bool,
     },
     /// Read-only serving (the fyrr-reader image).
@@ -214,8 +217,10 @@ fn main() -> ExitCode {
         #[cfg(feature = "writer")]
         Command::Check(args) => fyrr_writer::confirmed::run(args),
         #[cfg(feature = "writer")]
+        Command::Mcp { folder: None, .. } => fyrr_writer::memory::serve(),
+        #[cfg(feature = "writer")]
         Command::Mcp {
-            folder,
+            folder: Some(folder),
             allow_broad,
             include_excluded,
         } => {

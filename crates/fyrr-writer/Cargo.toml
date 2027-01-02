@@ -20,7 +20,8 @@ chrono.workspace = true
 clap.workspace = true
 fyrr-core.workspace = true
 jsonschema.workspace = true
-regex.workspace = true
+# The Unicode tables are already in the graph through Lance.
+regex = { workspace = true, features = ["unicode-bool", "unicode-gencat"] }
 libc.workspace = true
 rustix.workspace = true
 rusqlite.workspace = true

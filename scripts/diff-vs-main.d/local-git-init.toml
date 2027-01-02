@@ -23,6 +23,12 @@ stdin = { text = "Brew it once 🍵", reason = "test", evidence_refs = ["čaj.py
 want = 0
 
 [[step]]
+name = "list"
+host = "git"
+run = ["remember", "--list"]
+want = 0
+
+[[step]]
 name = "recall"
 host = "git"
 run = ["recall", "0123456789abcdef0123456789abcdef"]

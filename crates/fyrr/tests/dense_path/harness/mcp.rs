@@ -44,14 +44,15 @@ impl Mcp {
         client.initialize("2025-03-26");
         client
     }
-    pub(super) fn initialize(&mut self, version: &str) {
+    pub(crate) fn initialize(&mut self, version: &str) -> Value {
         self.send(json!({"jsonrpc":"2.0","id":"ready","method":"initialize","params":{"protocolVersion":version,"capabilities":{},"clientInfo":{"name":"fyrr-tests","version":"1"}}}));
-        let ready = self.read();
+        let mut ready = self.read();
         assert_eq!(ready["id"], "ready");
         assert_eq!(ready["result"]["protocolVersion"], version);
         self.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        ready["result"].take()
     }
-    pub(super) fn connect(command: &mut Command, log: Option<&Path>) -> Self {
+    pub(crate) fn connect(command: &mut Command, log: Option<&Path>) -> Self {
         static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
         let stderr_log = log.map(Path::to_owned).unwrap_or_else(|| {
             crate::common::target_tmp().join(format!(
@@ -92,12 +93,12 @@ impl Mcp {
             stderr_log,
         }
     }
-    pub(super) fn send(&mut self, value: Value) {
+    pub(crate) fn send(&mut self, value: Value) {
         let input = self.child.stdin.as_mut().unwrap();
         writeln!(input, "{value}").unwrap();
         input.flush().unwrap();
     }
-    pub(super) fn read(&mut self) -> Value {
+    pub(crate) fn read(&mut self) -> Value {
         let line = self
             .output
             .recv_timeout(std::time::Duration::from_secs(120))
