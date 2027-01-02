@@ -28,6 +28,7 @@ fyrr reader search "refund policy" --limit 5
 | --- | --- |
 | Validate or inspect the configuration | [`fyrr config`](#fyrr-config) |
 | Set up private findings for a Git repository | [`fyrr init`](#fyrr-init) (needs v0.3.0) |
+| Run an approved command and keep its confirmed result | [`fyrr check`](#fyrr-check) (needs v0.3.0) |
 | Search one local folder from an agent | [`fyrr mcp`](#fyrr-mcp) (needs v0.3.0) |
 | Give a worker cited passages from a shared reader | [`fyrr context`](#fyrr-context) (needs v0.3.0) |
 | Save a private task note or send a finding to a worker | [`fyrr remember`](#fyrr-remember), [`fyrr send`](#fyrr-send), [`fyrr recall`](#fyrr-recall) (needs v0.3.0) |
@@ -44,7 +45,7 @@ fyrr reader search "refund policy" --limit 5
 ## Global options and exit codes
 
 - **`--config FILE`**, or the variable `FYRR_CONFIG`, names the configuration file. The
-  default is `fyrr.toml`. The `init`, `mcp`, `context`, `remember`, `send` and `recall` commands ignore this file.
+  default is `fyrr.toml`. The `init`, `check`, `mcp`, `context`, `remember`, `send` and `recall` commands ignore this file.
 - **`fyrr --version`** prints the version and the build: `full build` or
   `reader-only build`.
 - **`--help`** works on every command.
@@ -112,6 +113,74 @@ repository at runtime or keep it on a persistent volume before running
 This command does not index files, start a service or change client settings.
 Search local code with `rg`, because `fyrr search` needs a configured reader.
 For local folder search, see [`fyrr mcp`](#fyrr-mcp).
+
+## `fyrr check`
+
+**Needs v0.3.0.** The full binary runs a command that you approved once by name
+and records how it ended. A client hook cannot confirm that. Run
+[`fyrr init`](#fyrr-init) in the worktree first.
+
+| Command | Effect |
+| --- | --- |
+| `check NAME --approve [--yes] -- COMMAND...` | Shows the program and its arguments, asks, then approves them under this name. `--yes` skips the question and is required without a terminal. |
+| `check NAME` | Runs the approved command. |
+| `check` | Lists the latest 20 results from the last 24 hours, from all worktrees of the repository. |
+
+```sh
+fyrr check test --approve -- cargo test --workspace
+fyrr check test
+fyrr check
+```
+
+The list shows the result, the worktree it ran in and whether the files still match.
+
+```text
+test: failed with exit code 101. Started 2027-01-02 07:11:41 UTC, took 12 s.
+  feat/retries at 4213bfb03fa4382f5c643a836f6b67d009f52423 with uncommitted changes, "/work/pay"
+  This worktree has the same files.
+```
+
+**Approval.** It applies to this repository and its linked worktrees on this
+computer. It is stored with the private state from `fyrr init`, outside the
+worktrees. No file in the repository can add or change one. A separate clone
+starts without any. To change a command, approve the name again.
+
+An approval covers the program and its arguments, not the files they read. An
+edited test, build script or `./run-tests` runs with the next check, as it would
+if you started it yourself. `--yes` is not a security boundary. An agent that can
+run commands under your account can approve one too, or edit the private state.
+
+fyrr passes the arguments on exactly as shown, without a shell. For pipes,
+variables or `&&`, approve the shell itself.
+
+```sh
+fyrr check lint --approve -- sh -c 'npm run lint && npm run types'
+```
+
+**Running.** The command starts at the root of the current worktree, even from a
+subdirectory, with your environment, terminal and standard input. fyrr adds
+nothing to its output and ends with its exit code or signal. It exits with `127`
+for a missing program, `126` for one it cannot start and `78` without an approval.
+
+Ctrl-C and signals sent to fyrr reach the command. If fyrr itself is killed with
+`SIGKILL`, Linux kills the command too. Processes that the command started itself
+are not included. On macOS the command keeps running.
+
+**Results.** A result is `passed`, `failed with exit code N`, `killed by signal N`
+or `no result`. A check has no result while it runs, if the program did not start,
+or if fyrr was killed first. The same applies if the command exited by itself after
+an interrupt, because many test runners then report a failure.
+
+fyrr stores the name, a digest of the command, the result, both times, the worktree
+path, the branch or detached state, the commit and whether files differed from it.
+It never stores output or environment variables. The command itself is kept only
+with its approval. Results are deleted on the first use after 24 hours.
+
+A digest of all tracked and untracked files shows whether a result still applies.
+Staging or committing the same content keeps the match. Ignored files and the
+contents of nested repositories are not compared. If files change during the check,
+more than 1 GiB of them differ from the commit or a submodule is modified, the list
+says that they cannot be compared.
 
 ## `fyrr mcp`
 

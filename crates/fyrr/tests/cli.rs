@@ -2,6 +2,9 @@
 //! connector providers and the dry-run sync (full build), the standing writer
 //! service's required configuration, and the reader-only build's missing writer.
 
+#[cfg(feature = "writer")]
+mod check;
+
 use crate::common;
 use common::ReplaceExactly;
 
