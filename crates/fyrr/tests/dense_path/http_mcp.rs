@@ -751,7 +751,7 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
         .insert_both(query, root.embedding.vector(text));
     let id = document_id("incremental", "cited");
     let mut reader = Reader::start_appended(&worker, &root, |address, base| {
-        format!("\n[identity.oidc]\nissuer='{0}'\naudience='{base}/mcp'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nuser_requests_per_minute=4\n", issuer.url)
+        format!("\n[identity.oidc]\nissuer='{0}'\naudience='{base}/mcp'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\noauth_client_id=\"tým & <app> ' \\\"\"\nuser_requests_per_minute=4\n", issuer.url)
     }).await;
     let token = |subject, path: &str| {
         issuer.token(
@@ -791,8 +791,15 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
             .json()
             .await
             .unwrap();
-        assert_eq!(info["resource"], format!("{}{path}", reader.base));
-        assert_eq!(info["authorization_servers"], json!([issuer.url]));
+        // Public, so it holds nothing else from the configuration.
+        let public = json!({
+            "resource": format!("{}{path}", reader.base),
+            "authorization_servers": [issuer.url],
+            "scopes_supported": ["fyrr:read"],
+            "bearer_methods_supported": ["header"],
+            "fyrr_oauth_client_id": "tým & <app> ' \"",
+        });
+        assert_eq!(info, public);
         let owner = token("subject-0", path);
         let listed = rpc(&owner, "tools/list", json!({}))
             .await
@@ -1192,6 +1199,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
         .await
         .unwrap();
     assert_eq!(metadata["resource"], format!("{}/mcp", reader.base));
+    assert_eq!(metadata.get("fyrr_oauth_client_id"), None);
     let tools = reader
         .rpc(&tokens[0], 1, "tools/list", json!({}))
         .await

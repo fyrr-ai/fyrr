@@ -1315,7 +1315,7 @@
             "string",
             "null"
           ],
-          "description": "Public OAuth client ID for the connect page. Never a client secret.",
+          "description": "Public OAuth client ID that the connect page and the OIDC resource\nmetadata show. Never a client secret.",
           "minLength": 1,
           "maxLength": 2048
         },

@@ -1249,10 +1249,15 @@ async fn metadata(State(state): State<Arc<HttpState>>) -> axum::Json<serde_json:
     } else {
         &state.http().public_url
     };
-    axum::Json(json!({"resource":resource,
+    let mut metadata = json!({"resource":resource,
             "authorization_servers":[oidc.authorization_server.as_ref().unwrap_or(&oidc.issuer)],
             "scopes_supported":[oidc.advertised_scope.as_ref().unwrap_or(&oidc.scope)],
-            "bearer_methods_supported":["header"]}))
+            "bearer_methods_supported":["header"]});
+    // Not a registered name. Clients ignore it, and a setup tool can read it.
+    if let Some(id) = &state.http().oauth_client_id {
+        metadata["fyrr_oauth_client_id"] = json!(id);
+    }
+    axum::Json(metadata)
 }
 async fn readiness(State(state): State<Arc<HttpState>>) -> Response {
     if let Some(auth) = &state.auth {
