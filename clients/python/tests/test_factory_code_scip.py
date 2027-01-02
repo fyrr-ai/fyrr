@@ -186,18 +186,8 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch, tmp_path:
         assert after != before and sources == {**original, "public.ts": edited}
         assert fetch(ann, old.syntax) == (after, sources)
 
-        # Publish the extractor's sections under one repository grant. Keep the
-        # symbol map with the producer, keyed by path and immutable Git blob.
-        extract = import_module("fyrr_connectors.github.code_extract").extract
-        tree = {}
-        symbols = {}
-        for path, data in sources.items():
-            meta: dict[str, Any] = {}
-            sections = extract(path, data, "", meta)
-            assert meta["extraction_status"] == "parsed"
-            blob = blob_sha(data)
-            tree[path] = File(blob, tuple(section.text for section in sections))
-            symbols[path, blob] = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
+        # Publish the files under one repository grant.
+        tree = {path: File(blob_sha(data), (data.decode(),)) for path, data in sources.items()}
         source = Source(tmp_path / "web")
         source.initialize(writer)
         source.access(writer, 1, ["usr:ann", "usr:bob"], minimum=1)
@@ -261,18 +251,8 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch, tmp_path:
 
         live, fetched = published(bob, version)
         assert fetched == sources
-        # The extractor can omit the export prefix. Join by name-token containment.
         for site in [binding, rebound, *(call.caller for call in calls)]:
             assert site in live.definitions
-            _, path, (lo, hi) = site
-            data = fetched[path]
-            (symbol,) = [
-                s
-                for s in symbols[path, blob_sha(data)]
-                if s["kind"] in ("function", "method")
-                and s["source_span"]["start_byte"] <= lo < hi <= s["source_span"]["end_byte"]
-            ]
-            assert symbol["qualified_name"].split(".")[-1] == data[lo:hi].decode()
         assert [e for e in live.edges if e.target == rebound] == [
             e for e in current.edges if e.target == rebound
         ]

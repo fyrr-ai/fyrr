@@ -12,8 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "connectors/tests/g
 from fake_github import FakeGitHub, FakeServer  # type: ignore[import-not-found]
 from github_kit import Index  # type: ignore[import-not-found]
 
-PATHS = ("*.py", "*.rs", "*.ts")
-
 
 def producer(world):
     index = Index(world, mode="sync")
@@ -26,7 +24,6 @@ def producer(world):
             pull_requests=False,
             prose=False,
             code=True,
-            code_paths=list(PATHS),
         )
     ]
     return index
@@ -51,9 +48,7 @@ def scan(world, index, request):
     head = world.heads.get((1, "main"))
     manifest = world.commits[head] if head is not None else {}
     expected = {
-        path: sha
-        for path, sha in manifest.items()
-        if eligible(path, prose=False, code=True, code_paths=PATHS)
+        path: sha for path, sha in manifest.items() if eligible(path, prose=False, code=True)
     }
     if "fail" in request:
         blob = expected[request["fail"]]
@@ -68,7 +63,6 @@ def scan(world, index, request):
     files = {}
     for doc in index.published.values():
         meta = doc["metadata"]["connector_map"]
-        assert meta["extraction_status"] == "parsed"
         files[meta["path"]] = (meta["blob_sha"], [s["text"] for s in doc["sections"]])
     return {"head": head, "expected": expected, "files": files, "changes": len(changes)}
 

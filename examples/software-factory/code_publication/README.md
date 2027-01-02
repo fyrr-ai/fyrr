@@ -55,5 +55,5 @@ The next pass reconciles it before computing the remaining changes.
 If the key expires or local state is lost, retire the old directory.
 Rebuild from a verified tree and grants in
 a fresh directory. Remove the retired namespace through the writer once
-no process uses it. The replay uses frozen inputs. Integration with the
-source extractor remains unverified.
+no process uses it. The replay takes its files from the GitHub connector
+against a [local GitHub](producer.py).

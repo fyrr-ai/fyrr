@@ -111,11 +111,8 @@ the checked class and method identities and every alias reference.
 It adds no invocation or traversal edge.
 
 The [publication replay](../code_publication/README.md) uses one grant for
-the whole tree. After the edit, the HTTP test publishes the
-[extracted sections](../code_symbols/README.md) of all eight files in a
-separate namespace. For each caller and both declarations, it finds the
-symbol in the same path and Git blob whose range contains the SCIP name
-token. The producer keeps this symbol map. The test checks a
+the whole tree. After the edit, the HTTP test publishes all eight files in a
+separate namespace. The test checks a
 grant change and a lost acknowledgement between two deletions. After retry,
 the previous generation is unavailable and its compiler index is stale.
 
@@ -415,7 +412,7 @@ callee tokens in source order, checking the enclosing function, literal
 arguments and unique definitions. It does not handle arbitrary control
 flow, rebinding or inlining. The shell sample has syntax evidence only.
 Component templates, schema and query languages, build files and
-infrastructure formats retain their [declaration and text coverage](../code_index/README.md).
+infrastructure formats stay searchable as text.
 
 ### Coverage and cost
 

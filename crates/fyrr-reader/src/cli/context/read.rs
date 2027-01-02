@@ -174,6 +174,8 @@ fn start(
                     .ok_or(Error::Invalid)?,
             );
             page.fetch.uri = Some(file_uri);
+            // Before the answer for a file without a parser, which needs no request.
+            page.fetch.validate().map_err(|_| Error::Invalid)?;
         }
         Input::Source { uri } => page.fetch.uri = Some(uri),
         Input::File { file_uri } => {
@@ -202,7 +204,13 @@ fn text_bytes(doc: &FetchedDocument) -> u64 {
     doc.records.iter().map(|r| r.text.len() as u64).sum()
 }
 
-/// Join the file's remaining pages. The reader authorizes each one again.
+/// The most text of a file to join. The connector can put the path and two line
+/// breaks above the source, and a path is never longer than its URI of 4096 bytes.
+const MAX_TEXT: u64 = MAX_SOURCE + 4096 + 2;
+
+/// Join the file's remaining pages. The reader authorizes each one again. A page has
+/// no limit of its own, because `post` accepts at most 16 MiB and one page over
+/// `MAX_TEXT` ends the loop.
 /// A page that does not continue the file leaves `next_cursor` set, and the
 /// lookup then withholds the result.
 async fn finish(
@@ -222,7 +230,7 @@ async fn finish(
             || !meta.degraded.is_empty()
             || file.document_changed
             || file.window.is_some()
-            || text_bytes(doc).saturating_add(meta.omitted_bytes.max(1)) > MAX_SOURCE
+            || text_bytes(doc).saturating_add(meta.omitted_bytes.max(1)) > MAX_TEXT
         {
             break;
         }
@@ -236,7 +244,7 @@ async fn finish(
             return Err(Error::Stale);
         }
         if let [next] = page.documents.as_mut_slice() {
-            if text_bytes(doc) + text_bytes(next) > MAX_SOURCE {
+            if text_bytes(doc) + text_bytes(next) > MAX_TEXT {
                 break;
             }
             let mut records = std::mem::take(&mut doc.records);

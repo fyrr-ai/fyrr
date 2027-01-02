@@ -493,6 +493,7 @@ async fn context_definition_uses_one_complete_file() {
         json!({"uri":uri,"read_all":true}),
         json!({"cursor":"x","read_all":true}),
         json!({"file_uri":"https://github.com/team/project/blob/main/x.rs","definition":"Cup"}),
+        json!({"file_uri":uri_of(&format!("{}.java", "x".repeat(4096))),"definition":"Cup"}),
     ] {
         assert_eq!(ask(bad).status.code(), Some(2));
     }
@@ -613,7 +614,7 @@ async fn context_definition_uses_one_complete_file() {
         assert_eq!(item, json!({"status":"incomplete"}), "{path}");
     }
     // No request can help where fyrr has no parser.
-    for path in ["Cup.java", "Dockerfile"] {
+    for path in ["Cup.java", "Dockerfile", "src/.rs"] {
         let out = ask(json!({"file_uri":uri_of(path),"definition":"Cup","read_all":true}));
         let item = r#"{"items":[{"status":"unsupported_language"}]}"#;
         assert_eq!(text(&out), (format!("{item}\n"), String::new()), "{path}");
@@ -925,14 +926,21 @@ async fn context_definition_uses_one_complete_file() {
     let exact = "6544ce16e98b30be0ca83755cc6c4221a2df29f0";
     let over = "70cd25b789f323ff043e48815e350ff75c31e006";
     let long = "b12dcadad6f3c55bf89a9888b3d8b75ade275ace";
-    for (size, blob, status) in [
-        (262_144, exact, "ok"),
-        (262_145, over, "incomplete"),
-        (326_028, long, "incomplete"),
+    // The path above the source does not count toward the limit.
+    for (heading, size, blob, status) in [
+        ("", 262_144, exact, "ok"),
+        ("č.rs\n\n", 262_144, exact, "ok"),
+        ("", 262_145, over, "incomplete"),
+        ("č.rs\n\n", 262_145, over, "incomplete"),
+        ("", 326_028, long, "incomplete"),
     ] {
         let end = "\nimpl Cup { fn brew() {} }";
         let fill = size - 2 - end.len();
-        let source = format!("//{}{}{end}", "🍵".repeat(fill / 4), "x".repeat(fill % 4));
+        let source = format!(
+            "{heading}//{}{}{end}",
+            "🍵".repeat(fill / 4),
+            "x".repeat(fill % 4)
+        );
         let (mut parts, mut rest) = (Vec::new(), source.as_str());
         while !rest.is_empty() {
             let (part, after) = rest.split_at(rest.floor_char_boundary(4096));
@@ -966,7 +974,11 @@ async fn context_definition_uses_one_complete_file() {
         full["documents"][0]["records"] = json!(records);
         pages.push(full);
         let (posts, item) = follow("Cup.brew", &pages);
-        assert_eq!((posts, &item["status"]), (5, &json!(status)), "{size}");
+        assert_eq!(
+            (posts, &item["status"]),
+            (5, &json!(status)),
+            "{heading}{size}"
+        );
     }
     // An endless file stops at 64 requests.
     let mut endless = vec![page(&rows[..1], 0, Some("more")); 65];

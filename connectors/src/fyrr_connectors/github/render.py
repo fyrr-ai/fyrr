@@ -17,18 +17,20 @@ from .._filters import name as field_name
 from ..arrow import Location, Metadata, Section
 from ..local_files import _FRONTMATTER_TITLE, _frontmatter, _strip_inline_comment
 from ..validate import MAX_ATTRIBUTES, MAX_LABELS, MAX_METADATA_VALUE_BYTES
-from . import code_extract
 from .client import instant
 from .feeds import ConversationRef, Repository
-from .tree import FileRef
+from .tree import CODE, FileRef
 
 FORMAT = "1"
 #: How a file becomes sections; a new value republishes every file once.
-FILE_FORMAT = "3"
+FILE_FORMAT = "4"
 #: Include the short SHA as a separate term for the default analyzer.
 COMMIT_FORMAT = "2"
 #: The files split at their Markdown headings; any other file is one section.
 MARKDOWN = {".md", ".markdown"}
+#: The bytes of one piece of a source file. A smaller piece ranks closer to the
+#: place a question asks about and costs more rows and vectors.
+PIECE_BYTES = 1024
 
 
 class InvalidDocument(Exception):
@@ -297,35 +299,59 @@ def file_sections(path: str, source: str, limit: int) -> list[Section]:
     return sections
 
 
-def oversized(ref: FileRef, limit: int) -> bool:
-    # Use the same tree information before and after the blob read, even if size is absent.
-    return ref.size is not None and ref.size > min(limit, code_extract.PARSE_BYTES)
+def pieces(source: str) -> list[str]:
+    """Cut after a blank line, else after a line, a sentence or a word, in the
+    second half of the piece. The pieces join to the exact source."""
+    data, start = source.encode(), 0
+    result: list[str] = []
+    while start < len(data):
+        head = data[start : start + PIECE_BYTES]
+        if start + PIECE_BYTES < len(data):
+            # Do not end inside a character.
+            head = head.decode("utf-8", "ignore").encode()
+            for marks in ((b"\n\n", b"\n\r\n"), (b"\n",), (b". ",), (b" ",)):
+                end = max(at + len(mark) if (at := head.rfind(mark)) >= 0 else 0 for mark in marks)
+                if end > len(head) // 2:
+                    head = head[:end]
+                    break
+        piece = head.decode()
+        if result and not piece.strip():
+            # An embedding service can refuse a text without a word.
+            result[-1] += piece
+        else:
+            result.append(piece)
+        start += len(head)
+    return result
+
+
+def code_sections(path: str, source: str, limit: int) -> list[Section]:
+    """The exact bytes of a source file, so that `fyrr context read` can check them
+    against the blob ID. Only the path above the first piece is added."""
+    if not source.removeprefix("\ufeff").strip():
+        return []
+    header = f"{path}\n\n"
+    if len(header.encode()) + len(source.encode()) > limit:
+        header = ""
+    sections, line = [], 1
+    for number, piece in enumerate(pieces(source), 1):
+        # The writer stores the line with the record. Pieces of one long line share
+        # it, so their number keeps the locations apart.
+        location = Location(kind="line", label=f"piece {number}", index=line)
+        sections.append(Section(text=header + piece, location=location))
+        line += piece.count("\n")
+        header = ""
+    return sections
 
 
 def file(
-    repo: Repository, ref: FileRef, data: bytes | None, commit: dict[str, Any] | None, limit: int
+    repo: Repository, ref: FileRef, data: bytes, commit: dict[str, Any] | None, limit: int
 ) -> Rendered:
-    fields: dict[str, Any] = {
-        "repository_id": repo.id,
-        "branch": ref.branch,
-        "path": ref.path,
-        "blob_sha": ref.blob,
-        "commit_sha": ref.commit,
-    }
-    if ref.language is not None:
-        fields.update(
-            tenant=f"github.com:{repo.owner_id}", repo=repo.id, ref=ref.branch, revision=ref.commit
-        )
-        sections = code_extract.extract(
-            ref.path, data, ref.language, fields, oversized=oversized(ref, limit)
-        )
-    else:
-        assert data is not None
-        try:
-            source = text(data.decode("utf-8"), limit)
-        except UnicodeError:
-            raise InvalidDocument from None
-        sections = file_sections(ref.path, source, limit)
+    try:
+        source = text(data.decode("utf-8"), limit)
+    except UnicodeError:
+        raise InvalidDocument from None
+    cut = code_sections if PurePosixPath(ref.path).suffix.lower() in CODE else file_sections
+    sections = cut(ref.path, source, limit)
     facts = commit.get("commit") if isinstance(commit, dict) else None
     author = facts.get("author") if isinstance(facts, dict) else None
     committer = facts.get("committer") if isinstance(facts, dict) else None
@@ -336,7 +362,13 @@ def file(
         project=repo.name,
         author=fit(text(author.get("name"), 320)) if isinstance(author, dict) else None,
         updated_at=instant(committer.get("date")) if isinstance(committer, dict) else None,
-        connector_map=fields,
+        connector_map={
+            "repository_id": repo.id,
+            "branch": ref.branch,
+            "path": ref.path,
+            "blob_sha": ref.blob,
+            "commit_sha": ref.commit,
+        },
     )
     return replace(
         finish(metadata, sections, ref.blob, limit),

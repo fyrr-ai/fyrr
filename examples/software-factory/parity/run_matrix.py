@@ -35,7 +35,6 @@ for project in ("connectors", "clients/python"):
     venv = HERE.parents[2] / project / ".venv"
     site.addsitedir(sysconfig.get_path("purelib", vars={"base": str(venv)}))
 
-code_extract = import_module("fyrr_connectors.github.code_extract")
 tree = import_module("fyrr_connectors.github.tree")
 
 protocol = import_module("eval.replay")
@@ -245,60 +244,6 @@ SIGNATURES = {
     "query.py": "Needle",
     "query.sh": "Needle",
 }
-
-
-def extract(path, data, info):
-    # The frozen C++ header contains no distinguishing C++ syntax.
-    override = "cpp" if path == "include/a.h" else ""
-    return code_extract.extract(path, data, override, info)
-
-
-def syntax(path, data, info):
-    """Match the declaration in the original UTF-8 blob, including its line bounds."""
-    start = data.index(SIGNATURES[path].encode())
-    suffix = {
-        "a.vue": b"</script>",
-        "a.svelte": b"</script>",
-        "a.astro": b"\n---",
-        "a.sql": b";",
-        ".github/workflows/job.yml": b"}",
-        "deploy.yaml": b", labels: {id: Needle}}",
-        "query.py": b'")',
-        "query.sh": b"'",
-    }
-    end = len(data.removesuffix(suffix.get(path, b"")))
-    if path == NOTEBOOK:
-        end = start + len(b"def Needle(): return 42")
-    gold = lookup.location(data, start, end)
-    kind = "class" if SIGNATURES[path] == "class Needle" else "function"
-    kind = {
-        "a.sql": "table",
-        "a.tf": "variable",
-        "a.tfvars": "attribute",
-        "a.hcl": "attribute",
-        "Makefile": "target",
-        "Dockerfile": "stage",
-        ".github/workflows/job.yml": "job",
-        "deploy.yaml": "resource",
-        "a.md": "heading",
-        "query.py": "table_reference",
-        "query.sh": "table_reference",
-    }.get(path, kind)
-    name = "job" if path == "deploy.yaml" else "Needle"
-    expected = (name, SIGNATURES[path], kind, *gold.values())
-    symbols = [s["code_symbol"] for s in info["sections"] if "code_symbol" in s]
-    found = [
-        (s["qualified_name"], s["signature"], s["kind"], *(s["source_span"][k] for k in gold))
-        for s in symbols
-    ]
-    row = check(
-        2237, "Wrong definition, qualified name, signature or byte range", [expected], found
-    )
-    row["metrics"]["span_accuracy"] = [int([s["source_span"] for s in symbols] == [gold]), 1]
-    # Shell gets SQL names but no definitions of its own.
-    if info["extraction_status"] != ("text_fallback" if path == "query.sh" else "parsed"):
-        row["status"] = "failed"
-    return row
 
 
 SCIP = FACTORY / "code_scip/fixtures"
@@ -1818,15 +1763,6 @@ def revisions(rows, files, docs, queries, work, writer, ann, ben, statuses):
     for path, data in original.items():
         fetched = read(upstream, ben, first, path)
         checks[path] = dict(original=fetched == [data])
-        if path not in SIGNATURES:
-            continue
-        info: dict = {}
-        extract(path, b"".join(fetched or []), info)
-        row = rows[f"fyrr/{path}/syntax"]
-        variant = syntax(path, data, info)
-        if fetched != [data] or variant["status"] != "passed":
-            row["status"] = "failed"
-        row["metrics"]["unicode"] = variant["metrics"]
     before = read(upstream, ben, first, "a.rs")
     separate = dict(
         upstream=before == [original["a.rs"]],
@@ -1944,31 +1880,18 @@ REV = "a" * 40
 TEAM = ["usr:ann", "usr:ben"]
 
 
-def symbol_file(path, data, repo="demo", reader="usr:ann"):
-    info: dict = {}
-    extract(path, data, info)
+def symbol_file(path, language, data, *symbols, repo="demo", reader="usr:ann"):
+    """Hand labels: qualified name, signature and the exact text of each declaration."""
     facts = []
-    for section in info["sections"]:
-        if symbol := section.get("code_symbol"):
-            span = symbol["source_span"]
-            fact = labels.symbol(
-                info["language"],
-                symbol["qualified_name"],
-                symbol["signature"],
-                (span["start_byte"], span["end_byte"]),
-                kind=symbol["kind"],
-            )
-            fact["enclosing_symbol"] = symbol["enclosing_symbol"] or ""
-            facts.append(fact)
-    return labels.File(
-        path,
-        data,
-        facts,
-        repo,
-        reader,
-        version=info["extractor_version"],
-        coverage="ok" if info["extraction_status"] == "parsed" else "partial",
-    )
+    for name, signature, text in symbols:
+        start = data.index(text)
+        parent = name.rpartition(".")[0]
+        kind = "method" if language == "java" else "function"
+        facts.append(
+            labels.symbol(language, name, signature, (start, start + len(text)), kind=kind)
+            | {"enclosing_symbol": parent}
+        )
+    return labels.File(path, data, facts, repo, reader)
 
 
 def symbol_pin(reader, namespace, files, revision=REV):
@@ -1984,15 +1907,26 @@ def symbol_checks(rows, writer, ann, ben):
     nested = (
         '# π\r\ndef outer():\r\n    def inner():\r\n        return "čaj"\r\n    return inner()\r\n'
     ).encode()
+    inner = nested[24:59]
+    python = [("outer", "def outer():", nested[6:79]), ("outer.inner", "def inner():", inner)]
     java = b"class B { void run() {} void run(int x) {} }"
+    runs = [
+        ("B.run", "void run()", b"void run() {}"),
+        ("B.run", "void run(int x)", b"void run(int x) {}"),
+    ]
     payload = "π" * 450
     bodies = [f'def f{i}(): return "{payload}"' for i in range(4)]
     files = [
-        symbol_file("B.java", java),
-        symbol_file("comments.py", b"# def run(): pass"),
-        symbol_file("nested.py", nested),
-        symbol_file("large.py", "\n".join(bodies).encode()),
-        symbol_file("B.java", java, "other", "usr:ben"),
+        symbol_file("B.java", "java", java, *runs),
+        symbol_file("comments.py", "python", b"# def run(): pass"),
+        symbol_file("nested.py", "python", nested, *python),
+        symbol_file(
+            "large.py",
+            "python",
+            "\n".join(bodies).encode(),
+            *((f"f{i}", f"def f{i}():", body.encode()) for i, body in enumerate(bodies)),
+        ),
+        symbol_file("B.java", "java", java, *runs, repo="other", reader="usr:ben"),
     ]
     docs = [doc for f in files for doc in lookup.documents(f, sections=True)]
     settings = dict(write_api=dict(open=False), attributes=lookup.attributes(True))
@@ -2063,8 +1997,8 @@ def symbol_checks(rows, writer, ann, ben):
             len(lookup.encode(p)) <= 4096 for p in (methods, outline, inner, short, first, second)
         ),
     )
-    # Feed the connector a frozen Git tree, including excluded and unmatched controls.
-    paths = ("src/tool", "src/a.kt", "src/generated/b.kt", "outside.py")
+    # Feed the connector a frozen Git tree with a file outside its suffix list.
+    paths = ("src/tool", "src/a.kt", "outside.py")
     entries = [dict(path=p, sha=REV, mode="100644", type="blob") for p in paths]
     repo = tree.Repository(1, "demo/shop", "private", 1, "Organization", False)
     listing = tree.Tree(
@@ -2083,13 +2017,11 @@ def symbol_checks(rows, writer, ann, ben):
         by_pattern=False,
         default_branch=False,
         history_depth=0,
-        code_paths=("src/*",),
-        code_exclude=("src/generated/*",),
     )
     task(
         rows,
         "file_selection",
-        globs=[f.path for f in listing.files(repo, scope, REV)] == ["src/tool", "src/a.kt"],
+        suffixes=[f.path for f in listing.files(repo, scope, REV)] == ["src/a.kt", "outside.py"],
         scoped=ask(repo="other", path="B.java") == dict(state="missing", items=[])
         and ask(ben, repo="other", path="B.java")["state"] == "ok"
         and {i["repo"] for i in methods.get("items", [])} == {"demo"},
@@ -2100,7 +2032,13 @@ def history_checks(rows, writer, ann, ben):
     project, old, path = "demo/shop", "src/účtuj.py", "src/pay.py"
     declaration = 'def účtuj(): return "platba"'
     fix = "4" * 40
-    handler = symbol_file(path, declaration.encode(), project)
+    handler = symbol_file(
+        path,
+        "python",
+        declaration.encode(),
+        ("účtuj", "def účtuj():", declaration.encode()),
+        repo=project,
+    )
     (doc,) = lookup.documents(handler, sections=True)
     doc["readers"] = TEAM
     reason = "Retrying a payment can charge the customer twice."
@@ -3837,48 +3775,22 @@ def run(binary, download=False):
     files, docs, queries = {}, {}, {}
     for path, row, text, query in fixtures(download):
         rows.update(language_rows(path, row))
-        selected = tree.eligible(path, prose=True, code=True, code_paths=("*",))
+        selected = tree.eligible(path, prose=True, code=True)
         files[path] = dict(
             language=row["language"],
             compiler=row["compiler"],
             eligible=1,
             selected=int(selected),
             skipped=int(not selected),
-            skip_reason=None if selected else "GitHub path filter",
-            legacy_selected=int(tree.eligible(path, prose=True, code=True)),
-            partial=None,
-            fallback=None,
-            failed=None,
-            span_accuracy=None,
+            skip_reason=None if selected else "GitHub suffix list",
             incorrect_exact_edges=None,
             freshness=None,
         )
         rows[f"fyrr/{path}/discovery"] = check(
-            2235, f"Skip {path}", [path], [path] if selected else []
+            2235, f"Skip {path}", [path], [path], available=selected
         )
         if text is None:
             continue
-        info: dict = {}
-        sections = extract(path, text.encode(), info)
-        status = info["extraction_status"]
-        files[path].update(
-            partial=int(status == "partial"),
-            failed=int(
-                status == "text_fallback"
-                and path != "query.sh"
-                and (path in SIGNATURES or info["reason"] != "unsupported_grammar")
-            ),
-            fallback=int(status == "text_fallback"),
-            reason=info.get("reason"),
-            extraction=status,
-            grammar=info["language"],
-        )
-        if "".join(s.text for s in sections) != text:
-            raise ValueError(f"{path}: extraction changed source")
-        if path in SIGNATURES:
-            result = syntax(path, text.encode(), info)
-            rows[f"fyrr/{path}/syntax"] = result
-            files[path]["span_accuracy"] = result["metrics"]["span_accuracy"]
         queries[path] = query
         docs[path] = dict(id=path, text=text, section=path, readers=["usr:ann", "usr:ben"])
     docs["ForbiddenRepo"] = dict(
@@ -3927,7 +3839,7 @@ def run(binary, download=False):
     with binary.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
     verdict = release(rows)
-    if any(f["failed"] for f in files.values()) or not all(r["valid"] for r in runs):
+    if not all(r["valid"] for r in runs):
         verdict = "blocked"
     return dict(
         release=verdict,

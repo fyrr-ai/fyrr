@@ -11,6 +11,7 @@ use fyrr_reader::cli::context::Lookup;
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::path::Path;
 use tree_sitter::Language;
 
 /// The `status` of a lookup item. Never a writer error code.
@@ -112,7 +113,15 @@ pub fn definition(uri: &str, name: String) -> Option<Result<Lookup, Value>> {
         return None;
     }
     let path = decode_path(parts.next()?)?;
-    let Some((language, grammar)) = language(&path) else {
+    let extension = Path::new(&path).extension().and_then(|e| e.to_str());
+    let known = match extension.map(str::to_ascii_lowercase).as_deref() {
+        // A file called just `.rs` has no extension.
+        None => None,
+        // `language` is also the list of the files whose declarations a finding can cite.
+        Some("mts" | "cts") => language(".ts"),
+        Some(_) => language(&path),
+    };
+    let Some((language, grammar)) = known else {
         return Some(Err(reply(&json!({"status":Status::UnsupportedLanguage}))));
     };
     let file = File {

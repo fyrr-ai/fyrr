@@ -12,26 +12,8 @@ def rows():
     report = matrix.run(binary)
     assert report["release"] == "open"
     assert len(report["rows"]) == 3448
-    parsed = {p for p, f in report["files"].items() if f.get("extraction") == "parsed"}
-    assert parsed == {*matrix.SIGNATURES, "templates/job.yaml"} - {"query.sh"}
-    expected = {"C++": "cpp", "C#": "csharp", "PythonSQL": "python"}
-    expected.update(
-        {
-            "Terraform": "hcl",
-            "Docker": "dockerfile",
-            "CI": "yaml",
-            "Kubernetes": "yaml",
-            "Helm": "yaml",
-        }
-    )
-    for path in parsed:
-        file = report["files"][path]
-        grammar = expected.get(file["language"], file["language"].lower())
-        assert file["grammar"] == ("ipynb" if path == "a.ipynb" else grammar)
     for path, file in report["files"].items():
-        assert file["freshness"] == ("passed" if file.get("extraction") else None), path
-        if file.get("extraction") and path not in parsed:
-            assert (file["extraction"], file["reason"]) == ("text_fallback", "unsupported_grammar")
+        assert file["freshness"] in ("passed", None), path
     versions = [run["binary"] for run in report["readers"]]
     assert versions[0].endswith("(full build)")
     if len(matrix.readers(binary)) == 2:
@@ -43,34 +25,14 @@ def rows():
 
 
 def test_reader(rows):
-    original = {"a.rs", "a.py", "a.pyi", "py-script", "a.ts", "a.tsx"}
-    added = {"a.js", "a.mjs", "a.cjs", "a.jsx", "a.go", "A.java", "A.cs", "A.kt", "A.kts", "a.php"}
-    added.update(
-        {
-            "a.pyw",
-            "a.ipynb",
-            "a.vue",
-            "a.svelte",
-            "a.astro",
-            "a.sql",
-            "query.py",
-            "query.sh",
-            "a.md",
-            ".github/workflows/job.yml",
-            "deploy.yaml",
-            "a.tf",
-            "a.tfvars",
-            "a.hcl",
-            "Makefile",
-            "Dockerfile",
-        }
-    )
     resolved = {"a.rs", "a.py", "a.ts", "a.tsx", "a.js", "a.jsx", "a.c", "a.cpp", "a.go"}
     resolved.update({"A.java", "A.cs", "A.kt", "A.scala", "a.swift", "a.php", "a.lua"})
     for path, row, source, _ in matrix.fixtures(False):
-        if row["language"] in {"C", "C++", "Scala", "Swift", "Ruby", "Lua"}:
-            added.add(path)
-        assert rows[f"fyrr/{path}/discovery"]["status"] == "passed"
+        # The connector selects files by their suffix and parses none of them.
+        selected = Path(path).suffix in matrix.tree.CODE | matrix.tree.PROSE
+        found = "passed" if selected else "unavailable"
+        assert rows[f"fyrr/{path}/discovery"]["status"] == found
+        assert rows[f"fyrr/{path}/syntax"]["status"] != "passed"
         freshness = "passed" if source is not None else "untested"
         assert rows[f"fyrr/{path}/freshness"]["status"] == freshness, path
         for arm in ("native", "Loom"):
@@ -84,11 +46,7 @@ def test_reader(rows):
                 cpp_status = "passed" if (arm, path) == ("fyrr", "a.cpp") else "untested"
                 for kind in ("inherit", "override"):
                     assert rows[f"{arm}/{path}/{kind}"]["status"] == cpp_status
-        for capability, paths in (
-            ("syntax", original | added),
-            ("resolved", resolved),
-        ):
-            assert (rows[f"fyrr/{path}/{capability}"]["status"] == "passed") == (path in paths)
+        assert (rows[f"fyrr/{path}/resolved"]["status"] == "passed") == (path in resolved)
         if "call" in row["edges"].split():
             assert (rows[f"fyrr/{path}/call"]["status"] == "passed") == (
                 path in resolved | {"a.rb", "a.sh"}
@@ -546,20 +504,6 @@ def test_release_controls(rows, monkeypatch, tmp_path):
                 else:
                     assert changed[resolved]["status"] == "passed"
             assert matrix.release(clean | {key: changed[key]}) == "blocked"
-
-    data = "// π\r\nfn Needle() {}".encode()
-    name = "fyrr/a.rs/syntax"
-    info: dict = {}
-    matrix.code_extract.extract("a.rs", data, "", info)
-    info["sections"][1]["code_symbol"]["source_span"]["start_byte"] -= 1
-    assert matrix.release(clean | {name: matrix.syntax("a.rs", data, info)}) == "blocked"
-    monkeypatch.delitem(matrix.code_extract._grammars(), "rust")
-    fallback: dict = {}
-    sections = matrix.code_extract.extract("a.rs", data, "", fallback)
-    assert fallback["extraction_status"] == "text_fallback"
-    assert "Needle" in "".join(s.text for s in sections)
-    assert rows["fyrr/a.rs/text"]["status"] == "passed"
-    assert matrix.release(clean | {name: matrix.syntax("a.rs", data, fallback)}) == "blocked"
 
     load = matrix.graph.load
 
@@ -1427,10 +1371,10 @@ def combined_faults(monkeypatch):
 
     files = matrix.tree.Tree.files
 
-    def include_generated(tree, repo, scope, commit):
-        return files(tree, repo, replace(scope, code_exclude=()), commit)
+    def without_code(tree, repo, scope, commit):
+        return files(tree, repo, replace(scope, code=False), commit)
 
-    monkeypatch.setattr(matrix.tree.Tree, "files", include_generated)
+    monkeypatch.setattr(matrix.tree.Tree, "files", without_code)
     monkeypatch.setattr(matrix.graph, "load", stale_index)
     monkeypatch.setattr(matrix.graph.View, "__init__", name_only)
     monkeypatch.setattr(matrix.graph.View, "walk", miss_alias)
@@ -1489,7 +1433,7 @@ def combined_faults(monkeypatch):
         ("outline", "spans"),
         ("enclosing", "inner"),
         ("read", "bounded"),
-        ("file_selection", "globs"),
+        ("file_selection", "suffixes"),
         ("edit_context", "exact"),
         ("tests_for", "selected"),
         ("coverage_claim", "cochange"),
