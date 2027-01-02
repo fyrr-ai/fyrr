@@ -87,6 +87,9 @@ and its `[[sources]]` block, with these differences:
   `handbook`. The source needs the path inside the container. Its results have
   [no link that other people can open](connectors/local-files.md#documents).
 
+**To search source code on GitHub, keep `code = true`** from the connector's block. Without
+that line, fyrr leaves the source files out.
+
 A GitHub App key has several lines. Single quotes keep them together. With company sign-in,
 write to `.env.keys` here too.
 
