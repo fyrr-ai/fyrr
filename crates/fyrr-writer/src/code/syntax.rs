@@ -181,6 +181,8 @@ pub(super) fn inspect(
     // The Go types that a declaration names, also in parentheses. The methods of
     // an anonymous interface belong to no name.
     let mut named = HashSet::new();
+    // The Bats tests whose closing brace has not come yet.
+    let mut tests = 0_usize;
     'walk: loop {
         if Instant::now() >= deadline {
             return Err(Reason::ParseTimeout);
@@ -193,6 +195,19 @@ pub(super) fn inspect(
             "type_spec" | "type_alias" => {
                 let target = node.child_by_field_name("type").and_then(bare);
                 named.extend(target.map(|target| target.id()));
+            }
+            // The Bash grammar misreads a group after `time`, `!` or `coproc`. The `}`
+            // of the group then ends the function, and the function's own `}` is left
+            // over as a command. Without an error, only that shows the wrong span.
+            // The `}` of a Bats test is always left over, and its `{` is an argument.
+            "command" if language == "shell" => {
+                let test = source[node.byte_range()].strip_prefix("@test");
+                tests += usize::from(
+                    test.is_some_and(|t| t.starts_with([' ', '\t']) && t.ends_with('{')),
+                );
+            }
+            "command_name" if language == "shell" && &source[node.byte_range()] == "}" => {
+                tests = tests.checked_sub(1).ok_or(Reason::IncompleteParse)?;
             }
             _ => {}
         }

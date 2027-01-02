@@ -400,6 +400,13 @@ although the shell calls it `inner`. Functions that a script creates with `eval`
 or sources from another file are not found, and a Bats `@test` block is not a
 function.
 
+Some valid Bash cannot be parsed reliably and makes the whole file `incomplete`:
+
+- A group in braces after `time`, `!` or `coproc`, such as `time { make; }`.
+- A here-string after another redirect of the same command, such as
+  `cmd >/dev/null <<<"$x"`. With the here-string first, as in
+  `cmd <<<"$x" >/dev/null`, the file can be read.
+
 ## `fyrr remember`
 
 **Needs v0.3.0.** The full binary saves private findings locally after

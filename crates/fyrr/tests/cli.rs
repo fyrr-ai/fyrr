@@ -693,6 +693,15 @@ async fn context_definition_uses_one_complete_file() {
             "function 'a b' { :; }",
             "c183d7b0a9fc302b7535516bf424a30964028001",
         ),
+        // Valid, but the grammar ends the function at the first brace.
+        (
+            "brew() {\n  time { :; }\n  :\n}",
+            "7ae1f197a271b5550ac46849a5ed9066daf53ae1",
+        ),
+        (
+            "@test \"č\" {\n  time { :; }\n}",
+            "54aec4f1a83a7c8698f3e15c4ed71ba53b4545f8",
+        ),
     ] {
         let uri = uri_of("cup.sh");
         let parts = [(1, format!("čaj() {{ :; }}\n{last}\n"))];
