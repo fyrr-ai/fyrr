@@ -201,9 +201,10 @@ pub(super) fn inspect(
             // over as a command. Without an error, only that shows the wrong span.
             // The `}` of a Bats test is always left over, and its `{` is an argument.
             "command" if language == "shell" => {
-                let test = source[node.byte_range()].strip_prefix("@test");
+                let text = |node: Node| &source[node.byte_range()];
                 tests += usize::from(
-                    test.is_some_and(|t| t.starts_with([' ', '\t']) && t.ends_with('{')),
+                    node.child(0).is_some_and(|name| text(name) == "@test")
+                        && node.children(&mut node.walk()).any(|arg| text(arg) == "{"),
                 );
             }
             "command_name" if language == "shell" && &source[node.byte_range()] == "}" => {

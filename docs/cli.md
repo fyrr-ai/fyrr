@@ -403,6 +403,7 @@ function.
 Some valid Bash cannot be parsed reliably and makes the whole file `incomplete`:
 
 - A group in braces after `time`, `!` or `coproc`, such as `time { make; }`.
+- Any group in braces inside a Bats `@test` block that is written on one line.
 - A here-string after another redirect of the same command, such as
   `cmd >/dev/null <<<"$x"`. With the here-string first, as in
   `cmd <<<"$x" >/dev/null`, the file can be read.
