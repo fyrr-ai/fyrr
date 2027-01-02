@@ -89,14 +89,11 @@ fn brief(newest: &Value) -> String {
     if findings.is_empty() {
         return format!("{NONE}\n{CODE}");
     }
-    let least = if newest["last"] == true {
-        ""
-    } else {
-        "at least "
+    // Files can change while the page is read, so no number is exact.
+    let count = match findings.len() {
+        1 => "at least 1 finding".to_owned(),
+        n => format!("at least {n} findings"),
     };
-    let count = findings.len();
-    let s = if count == 1 { "" } else { "s" };
-    let count = format!("{least}{count} finding{s}");
     let mut brief = format!(
         "Earlier agents left {count} about this repository. Call list_findings and \
          open_finding before you start.\n{CODE} {LEAD}"

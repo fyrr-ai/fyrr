@@ -306,7 +306,7 @@ pub fn run(args: &CheckArgs) -> ExitCode {
         Err(_) => return fail(exit::CONFIG, "run `fyrr init` in this Git worktree first"),
     };
     let store = project.shared.join(STORE);
-    if store.exists()
+    if memory::is_private(&store)
         && let Err(e) = crate::project::writable(&store)
     {
         return fail(exit::CONFIG, e);

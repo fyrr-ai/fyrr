@@ -340,8 +340,10 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     };
     refused("checks.sqlite\" belongs to another repository");
     fs::write(&cloned, empty).unwrap();
-    fs::set_permissions(&cloned, fs::Permissions::from_mode(0o644)).unwrap();
-    refused("checks.sqlite\" must be a file that only you can access");
+    for mode in [0o644, 0o444] {
+        fs::set_permissions(&cloned, fs::Permissions::from_mode(mode)).unwrap();
+        refused("checks.sqlite\" must be a file that only you can access");
+    }
 
     let later = lab
         .fyrr(repo, &["check"])

@@ -649,13 +649,7 @@ fn list(
         }
         let findings = finish_page(db, &current, actor, rows, newest)?;
         if exhausted || !findings.is_empty() {
-            let mut page = json!({"findings":findings});
-            if newest {
-                // A page that is not the last can lack a finding that changed
-                // after its first check, even if another one could follow.
-                page["last"] = json!(exhausted);
-            }
-            return Ok(page);
+            return Ok(json!({"findings":findings}));
         }
     }
 }
