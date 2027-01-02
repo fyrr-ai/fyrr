@@ -273,3 +273,34 @@ class Source:
                 version.namespace,
                 {"source_id": "_api", "root_id": "file:" + path, "consistency": "strong"},
             )
+
+    def fetch_pages(
+        self, user: Client, code: Client, version: Generation, path: str, *, max_pages: int
+    ) -> Iterator[str]:
+        """Yield one guarded page of source text on demand, without exposing the cursor."""
+        cursor = None
+        for _ in range(max_pages):
+            if cursor is None:
+                page = self.fetch(user, code, version, path)
+            else:
+                with self._guard(user, version):
+                    page = code.fetch(
+                        version.namespace, {"cursor": cursor, "consistency": "strong"}
+                    )
+            cursor = page["next_cursor"]
+            meta = page["metadata"]
+            docs = page["documents"]
+            if (
+                page["document_changed"]
+                or meta["stale_version"]
+                or meta["degraded"]
+                or (meta["omitted_bytes"] and cursor is None)
+                or len(docs) != 1
+                or docs[0]["source_id"] != "_api"
+                or docs[0]["root_id"] != "file:" + path
+            ):
+                raise Unavailable
+            yield "".join(record["text"] for record in docs[0]["records"])
+            if cursor is None:
+                return
+        raise Unavailable
