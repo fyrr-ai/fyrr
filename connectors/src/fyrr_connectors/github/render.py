@@ -34,6 +34,10 @@ MARKDOWN = {".md", ".markdown"}
 #: The bytes of one piece of a source file. A smaller piece ranks closer to the
 #: place a question asks about and costs more rows and vectors.
 PIECE_BYTES = 1024
+#: The writer stores a longer section as several records and cuts it itself.
+MAX_RECORD_BYTES = 16384
+#: White space that could fill a piece of its own.
+GAP = re.compile(rf"(\s{{{PIECE_BYTES},}})")
 
 
 class InvalidDocument(Exception):
@@ -302,7 +306,7 @@ def file_sections(path: str, source: str, limit: int) -> list[Section]:
     return sections
 
 
-def pieces(source: str) -> list[str]:
+def cut(source: str) -> list[str]:
     """Cut after a blank line, else after a line, a sentence or a word, in the
     second half of the piece. The pieces join to the exact source."""
     data, start = source.encode(), 0
@@ -327,6 +331,40 @@ def pieces(source: str) -> list[str]:
     return result
 
 
+def pieces(header: str, source: str) -> list[str]:
+    """The source in short pieces, the first below the header. An embedding service can
+    refuse a record without text. So long white space goes to the text on both sides, and
+    gets records of its own only if it is longer than two records."""
+
+    def size(text: str) -> int:
+        return len(text.encode())
+
+    first, *rest = GAP.split(source)
+    result = cut(first) or [""]
+    result[0] = header + result[0]
+    for gap, text in zip(rest[::2], rest[1::2], strict=True):
+        last, after = result.pop(), cut(text) or [""]
+        room = MAX_RECORD_BYTES * (bool(last.strip()) + bool(text))
+        # The last character of a record may not fit.
+        if size(last + gap + after[0]) > room - 4:
+            # One character on each side leaves the most room for the white space.
+            if last[-1:].strip() and last[:-1].strip():
+                result.append(last[:-1])
+                last = last[-1]
+            if text[1:].strip():
+                after = [text[0], *cut(text[1:])]
+        if last.strip():
+            fits = gap.encode()[: MAX_RECORD_BYTES - size(last)].decode("utf-8", "ignore")
+            result.append(last + fits)
+            gap = gap[len(fits) :]
+        while size(gap + after[0]) > MAX_RECORD_BYTES:
+            result.append(gap.encode()[:MAX_RECORD_BYTES].decode("utf-8", "ignore"))
+            gap = gap[len(result[-1]) :]
+        after[0] = gap + after[0]
+        result += filter(None, after)
+    return result
+
+
 def is_source(path: str) -> bool:
     return PurePosixPath(path).suffix.lower() in SOURCE
 
@@ -339,14 +377,14 @@ def code_sections(path: str, source: str, limit: int) -> list[Section]:
     header = f"{path}\n\n"
     if len(header.encode()) + len(source.encode()) > limit:
         header = ""
-    sections, line = [], 1
-    for number, piece in enumerate(pieces(source), 1):
+    # The path is not part of the file, whose lines are counted here.
+    sections, line = [], 1 - header.count("\n")
+    for number, piece in enumerate(pieces(header, source), 1):
         # The writer stores the line with the record. Pieces of one long line share
         # it, so their number keeps the locations apart.
-        location = Location(kind="line", label=f"piece {number}", index=line)
-        sections.append(Section(text=header + piece, location=location))
+        location = Location(kind="line", label=f"piece {number}", index=max(line, 1))
+        sections.append(Section(text=piece, location=location))
         line += piece.count("\n")
-        header = ""
     return sections
 
 

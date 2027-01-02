@@ -529,7 +529,9 @@ error exits are the same as for search. The URI byte limit is 4096.
 `{"file_uri":"https://example.org/src/main.rs"}` to `fyrr context read`.
 Use the exact source URI. Each invocation makes one strong `/fetch` request
 and returns one item. The same 8192-byte and 15-minute limits apply, and a file
-can take 128 pages.
+can take 128 pages. That is more than the [120 requests a minute](reader-writer.md#request-limits)
+a reader accepts from one user by default. If a quick read fails with
+`reader_unavailable`, wait a minute and send the same cursor again.
 
 An `ok` item groups the ordered `parts` under one `committed_at` and, when
 available, `updated_at` and `uri`. Each part has `record_id`, `revision` and

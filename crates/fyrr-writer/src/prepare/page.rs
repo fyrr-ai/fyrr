@@ -222,21 +222,8 @@ pub(crate) fn section_texts<'a>(config: &Config, changes: &'a [ContentChange]) -
         .filter(|change| change.op == ChangeOp::Upsert)
         .flat_map(|change| change.sections.iter())
         .filter(|section| section.vector.is_none())
-        .flat_map(|section| {
-            let mut chunks = crate::chunk::chunks(&section.text);
-            if has_word(&chunks) {
-                chunks.retain(|text| !text.trim().is_empty());
-            }
-            chunks
-        })
+        .flat_map(|section| crate::chunk::chunks(&section.text))
         .collect()
-}
-
-/// Whether the blank chunks of a section take the vector of the chunk before
-/// them, or of the first with a word: an embedding service can refuse a text
-/// of only white space, and that would quarantine the document.
-fn has_word(chunks: &[&str]) -> bool {
-    chunks.iter().any(|text| !text.trim().is_empty())
 }
 
 /// The texts that [`stage`] embeds for `changes` and `attributes`, in the
@@ -390,7 +377,7 @@ impl PageRows {
         &mut self,
         page: &Page<'_>,
         change: ContentChange,
-        embedded: &mut std::vec::IntoIter<Vec<f32>>,
+        embedded: &mut impl Iterator<Item = Vec<f32>>,
     ) -> Result<()> {
         let (mut change, verdict, condition) = match change {
             ContentChange::Write(Judged { change, verdict }, condition) => {
@@ -697,7 +684,7 @@ impl RowColumns {
         &mut self,
         page: &Page<'_>,
         rows: &DocumentRows<'_>,
-        embedded: &mut std::vec::IntoIter<Vec<f32>>,
+        embedded: &mut impl Iterator<Item = Vec<f32>>,
     ) -> Result<u32> {
         let config = page.config;
         let source = page.source;
@@ -736,19 +723,15 @@ impl RowColumns {
             let mut line = (section.location.as_ref())
                 .filter(|location| location.kind == "line")
                 .and_then(|location| location.index);
-            let chunks = crate::chunk::chunks(&section.text);
-            let has_word = has_word(&chunks);
-            for (chunk_number, text) in chunks.into_iter().enumerate() {
+            for (chunk_number, text) in crate::chunk::chunks(&section.text).into_iter().enumerate()
+            {
                 if !config.embedding.omitted {
-                    let blank = has_word && text.trim().is_empty();
-                    let vector = match &section.vector {
-                        Some(vector) => Some(vector.clone()),
-                        None if blank && chunk_number > 0 => self.vectors.last().cloned(),
-                        None if blank => embedded.as_slice().first().cloned(),
-                        None => embedded.next(),
-                    };
-                    self.vectors
-                        .push(vector.ok_or(WriterError::EmbeddingBatchInvalid)?);
+                    let vector = section
+                        .vector
+                        .clone()
+                        .or_else(|| embedded.next())
+                        .ok_or(WriterError::EmbeddingBatchInvalid)?;
+                    self.vectors.push(vector);
                 }
                 self.sources.push(source.id.clone());
                 self.roots.push(change.root_id.clone());
@@ -975,13 +958,13 @@ mod tests {
         };
         let rows = DocumentRows::new(&page, &change).unwrap();
         let mut columns = RowColumns::default();
-        let mut embedded = vec![vec![0.0; 4]; 5].into_iter();
+        let mut embedded = std::iter::repeat_n(vec![0.0; 4], 5);
         assert_eq!(columns.append(&page, &rows, &mut embedded).unwrap(), 5);
         // A row of a document without its revision is not staged.
         let mut unrevised = change.clone();
         unrevised.source_revision = None;
         let rows = DocumentRows::new(&page, &unrevised).unwrap();
-        let mut embedded = vec![vec![0.0; 4]; 2].into_iter();
+        let mut embedded = [vec![0.0; 4], vec![0.0; 4]].into_iter();
         assert_eq!(
             RowColumns::default()
                 .append(&page, &rows, &mut embedded)

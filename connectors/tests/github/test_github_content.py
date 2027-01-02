@@ -593,6 +593,9 @@ def test_source_files_keep_their_bytes_in_short_pieces(github, index):
         "one-word.json": "茶" * 3000 + "\n\n\nx",
         "spaces.kt": "a\n" + " \n" * 2000 + "b",
         "late.php": "\n" * 2100 + "<?php",
+        "gap.ts": "let brew" + "\n" * 17500 + "let tea",
+        # Only one character on each side leaves room for so much.
+        "wide.ts": "let brew" + "\n" * 32760 + "let tea",
         "short.cs": "class Čaj {}",
     }
     github.branch(1, files | {"blank.go": "\ufeff\r\n \n", "main.tf": "x"})
@@ -612,13 +615,18 @@ def test_source_files_keep_their_bytes_in_short_pieces(github, index):
                 "label": f"piece {number}",
                 "index": 1 + before.count("\n"),
             }
-            assert text.strip()
+            assert section["text"].strip()
+            # A longer section is cut again by the writer.
+            assert len(section["text"].encode()) <= 16384
             # Only blank space makes a piece longer.
             assert len(text.strip().encode()) <= render.PIECE_BYTES
             before += text
         ends = {"crlf.py": "\r\n\r\n", "lines.rs": "\n", "minified.js": ""}.get(path, "")
         assert all(text.endswith(ends) for text in texts)
         assert len(texts) <= 1 + 2 * len(source.encode()) // render.PIECE_BYTES
+    # A file as large as a document may be has no room for the path.
+    source = "\n" * 16000 + "x"
+    assert [s.text for s in render.code_sections("a.py", source, len(source))] == [source]
 
 
 def test_control_character_in_an_inline_comment_path_only_changes_the_label(github, index):

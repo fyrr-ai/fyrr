@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from fyrr_connectors.github.client import ApiError
-from fyrr_connectors.github.tree import eligible
+from fyrr_connectors.github.tree import SOURCE, eligible
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "connectors/tests/github"))
 from fake_github import FakeGitHub, FakeServer  # type: ignore[import-not-found]
@@ -48,7 +48,9 @@ def scan(world, index, request):
     head = world.heads.get((1, "main"))
     manifest = world.commits[head] if head is not None else {}
     expected = {
-        path: sha for path, sha in manifest.items() if eligible(path, prose=False, code=True)
+        path: sha
+        for path, sha in manifest.items()
+        if eligible(path, prose=False, code=True, suffixes=SOURCE)
     }
     if "fail" in request:
         blob = expected[request["fail"]]

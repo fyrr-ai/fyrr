@@ -193,21 +193,14 @@ fn embedding_refusals_isolate_documents_on_storage() {
             record
         );
     }
-    // The service refuses a text of only white space. None reaches it: not as
-    // the first or a middle chunk, nor as half of a chunk over its limit.
-    let gap = "\n".repeat(35_000);
-    std::fs::write(notes.join("gaps.txt"), format!("brew{gap}tea")).unwrap();
-    std::fs::write(notes.join("late.txt"), format!("\u{feff}{gap}late")).unwrap();
-    let gaps = run(sync);
-    assert_eq!(gaps["stats"]["upserts"], 2);
-    assert_eq!(gaps["stats"]["quarantined"], 0);
+    // The first chunk is over the limit, and its second half is only white space,
+    // which the service refuses.
+    let gap = "\n".repeat(17_000);
+    std::fs::write(notes.join("gap.txt"), format!("brew{gap}tea")).unwrap();
+    let halved = run(sync);
+    assert_eq!(halved["stats"]["upserts"], 1);
+    assert_eq!(halved["stats"]["quarantined"], 0);
     run(commit);
-    for (query, record) in [("tea", "gaps.txt:2"), ("late", "late.txt:2")] {
-        assert_eq!(
-            run(&["reader", "search", query])["hits"][0]["record_id"],
-            record
-        );
-    }
     limit.store(1, SeqCst);
     std::fs::write(notes.join("new.txt"), "different").unwrap();
     let out = sandbox.configured(&config, sync, &[]);
