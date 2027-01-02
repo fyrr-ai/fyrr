@@ -4,12 +4,11 @@ pub mod context;
 pub mod handoff;
 
 use crate::error::*;
-use crate::search::PreparedReader;
 use clap::{Args, Subcommand};
 use fyrr_core::config::{LoadedConfig, ProcessEnvironment, Severity};
 use fyrr_core::exit;
-use fyrr_core::http_api::{Object, QueryRequest};
-use fyrr_core::mcp::{Excerpt, OutputMode, SearchHit, SearchOutput};
+use fyrr_core::http_api::Object;
+use fyrr_core::mcp::{OutputMode, SearchHit, SearchOutput};
 use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::process::ExitCode;
@@ -85,90 +84,6 @@ pub struct SearchArgs {
     /// Text per hit.
     #[arg(long, default_value = "excerpt", value_parser = output_mode())]
     output: OutputMode,
-}
-
-impl SearchArgs {
-    /// Convert a non-interactive CLI query to the reader's request format.
-    pub fn request(&self) -> Result<QueryRequest> {
-        let query = self.query.as_ref().ok_or(InvalidArgument)?;
-        serde_json::from_value(serde_json::json!({
-            "query": query, "limit": self.limit, "output": self.output,
-        }))
-        .map_err(|_| InvalidArgument)
-    }
-
-    /// Whether `--limit` is one that [`Self::request`] can pass to a search.
-    #[cfg(feature = "writer-support")]
-    pub fn limit_in_range(&self) -> bool {
-        (1..=fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize).contains(&self.limit)
-    }
-
-    /// Keep a private one-shot answer buffered until the caller checks the
-    /// source files and the reader rechecks the publication and its grants.
-    /// The answer reports `skipped` files that the request already filters out.
-    #[cfg(feature = "writer-support")]
-    pub async fn checked_search(
-        &self,
-        reader: &mut PreparedReader,
-        mut request: QueryRequest,
-        skipped: usize,
-        authorize: impl FnOnce(&mut [SearchHit]) -> bool,
-    ) -> Result<String> {
-        let observed = reader.head.clone();
-        let publication = reader.manifest.publication_id.clone();
-        let terminal = std::io::stdout().is_terminal();
-        if terminal && !self.json && self.output == OutputMode::Excerpt {
-            // Only local terminal excerpts need the analyzer's record-relative offsets.
-            request.members.fields.get_or_insert_default().highlights = true;
-        }
-        let mut output = one_search(reader, &request).await?;
-        if output.metadata.stale_version
-            || output.metadata.publication_id != publication
-            || reader.head != observed
-        {
-            return Err(PublicationUnavailable);
-        }
-        if !authorize(&mut output.hits) {
-            return Err(AuthorizationUnavailable);
-        }
-        let text = if skipped == 0 {
-            search_text(&output, terminal, self.json)?
-        } else if !terminal || self.json {
-            // Only this local answer can be partial. Keep the shared schema.
-            #[derive(serde::Serialize)]
-            struct Partial<'a> {
-                #[serde(flatten)]
-                output: &'a SearchOutput,
-                skipped_files: usize,
-            }
-            serde_json::to_string(&Partial {
-                output: &output,
-                skipped_files: skipped,
-            })
-            .map_err(|_| StorageUnavailable)?
-        } else {
-            let unit = if skipped == 1 { "file" } else { "files" };
-            format!(
-                "{}\n\nSkipped {skipped} {unit} missing or changed since the commit.",
-                search_text(&output, terminal, self.json)?
-            )
-        };
-        if reader.fresh_head().await? != observed {
-            return Err(AuthorizationUnavailable);
-        }
-        reader.authorization()?;
-        Ok(text)
-    }
-}
-
-async fn one_search(reader: &mut PreparedReader, args: &QueryRequest) -> Result<SearchOutput> {
-    let mut output = reader.search(args).await?;
-    crate::serve::fit_search(
-        &mut output,
-        reader.namespace.config.reader.max_response_bytes,
-        crate::response_budget::Sent::Json,
-    )?;
-    Ok(output)
 }
 
 /// Whether someone can type a query and see its results.
@@ -284,18 +199,33 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
             }
             ReaderCommand::Serve if serving_http => crate::http::serve(reader, None).await,
             ReaderCommand::Serve => crate::serve::serve_stdio(reader).await,
-            ReaderCommand::Search(args) => {
-                let output = if args.query.is_some() {
-                    one_search(&mut reader, &args.request()?).await?
+            ReaderCommand::Search(SearchArgs {
+                query,
+                limit,
+                json,
+                output,
+            }) => {
+                let output = if let Some(query) = query {
+                    let args = serde_json::from_value(
+                        serde_json::json!({"query": query, "limit": limit, "output": output}),
+                    )
+                    .map_err(|_| InvalidArgument)?;
+                    let mut output = reader.search(&args).await?;
+                    crate::serve::fit_search(
+                        &mut output,
+                        reader.namespace.config.reader.max_response_bytes,
+                        crate::response_budget::Sent::Json,
+                    )?;
+                    output
                 } else {
-                    match crate::serve::search_as_you_type(reader, args.limit, args.output).await? {
+                    match crate::serve::search_as_you_type(reader, *limit, *output).await? {
                         Some(output) => output,
                         None => return Ok(()),
                     }
                 };
                 println!(
                     "{}",
-                    search_text(&output, std::io::stdout().is_terminal(), args.json)?
+                    search_text(&output, std::io::stdout().is_terminal(), *json)?
                 );
                 Ok(())
             }
@@ -315,45 +245,6 @@ pub(crate) fn title(hit: &SearchHit) -> &str {
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .unwrap_or(&hit.root_id)
-}
-
-/// Up to 240 characters of a passage, from its beginning. If the match that a
-/// local hit cites ends later, from up to 80 characters before that match, or
-/// fewer if a long match needs the room.
-fn preview(excerpt: &Excerpt) -> String {
-    let text = excerpt.text.trim_end();
-    let skip = |from: usize, chars: usize| {
-        let next = text[from..].char_indices().nth(chars);
-        next.map_or(text.len(), |(i, _)| from + i)
-    };
-    let cited = excerpt.highlights.as_deref().and_then(<[_]>::first);
-    let [from, to] = cited.map_or([0; 2], |range| {
-        range.map(|at| skip(0, at.saturating_sub(excerpt.start) as usize))
-    });
-    let mut start = text.len() - text.trim_start().len();
-    let mut end = skip(start, 240);
-    if to > end {
-        let room = 240_usize.saturating_sub(text[from..to].chars().count());
-        let before = text[..from].char_indices().rev().take(room.min(80)).last();
-        start = before.map_or(from, |(i, _)| i);
-        start += text[start..from].find(char::is_whitespace).unwrap_or(0);
-        end = skip(start, 240);
-    }
-    // Leave out a word that the limit cuts, but no part of the match.
-    if text[end..].starts_with(|c: char| !c.is_whitespace())
-        && let Some(i) = text[start..end].rfind(char::is_whitespace)
-        && i > (end - start) / 2
-        && start + i >= to
-    {
-        end = start + i;
-    }
-    let head = if text[..start].trim().is_empty() {
-        ""
-    } else {
-        "…"
-    };
-    let tail = if end < text.len() { "…" } else { "" };
-    format!("{head}{}{tail}", line(text[start..end].trim()))
 }
 
 fn search_text(output: &SearchOutput, terminal: bool, json: bool) -> Result<String> {
@@ -386,9 +277,16 @@ fn search_text(output: &SearchOutput, terminal: bool, json: bool) -> Result<Stri
                 let _ = write!(list, "\n   {}", line(part));
             }
         } else if let Some(excerpt) = &hit.excerpt {
-            let text = preview(excerpt);
-            if !text.is_empty() {
-                let _ = write!(list, "\n   {text}");
+            let text = excerpt.text.trim();
+            if let Some((end, next)) = text.char_indices().nth(240) {
+                let prefix = &text[..end];
+                let cut = prefix
+                    .rfind(char::is_whitespace)
+                    .filter(|&i| !next.is_whitespace() && i > end / 2)
+                    .unwrap_or(end);
+                let _ = write!(list, "\n   {}…", line(prefix[..cut].trim_end()));
+            } else if !text.is_empty() {
+                let _ = write!(list, "\n   {}", line(text));
             }
         }
     }
@@ -483,46 +381,6 @@ mod tests {
         let words = "žluťoučký ".repeat(23);
         output.hits[0].excerpt.as_mut().unwrap().text = format!("{words}nepřerušovat");
         assert!(display(&output).contains(&format!("{}…", words.trim_end())));
-        // A local hit marks the match that its line number cites.
-        let (water, ice) = ("voda ".repeat(100), "led ".repeat(100));
-        for (text, cited, shown) in [
-            (
-                format!(" {water}u čaj\x1b[2J šálek {ice}"),
-                [503, 506],
-                format!(
-                    "…{}u čaj [2J šálek {}…",
-                    &water[..75],
-                    ice[..148].trim_end()
-                ),
-            ),
-            (
-                format!("{water}čaj\n"),
-                [500, 503],
-                format!("…{}čaj", &water[425..]),
-            ),
-            // A long match takes the room before it.
-            (
-                format!("{}{}omega", "pad ".repeat(75), "alpha ".repeat(32)),
-                [300, 497],
-                format!("…{}{}omega", "pad ".repeat(10), "alpha ".repeat(32)),
-            ),
-            (
-                "界".repeat(500),
-                [300, 303],
-                format!("…{}…", "界".repeat(240)),
-            ),
-            (
-                format!("{}šest,{}", "a ".repeat(118), "b".repeat(50)),
-                [236, 240],
-                format!("{}šest…", "a ".repeat(118)),
-            ),
-        ] {
-            let excerpt = output.hits[0].excerpt.as_mut().unwrap();
-            excerpt.text = text;
-            excerpt.start = 7;
-            excerpt.highlights = Some(vec![cited.map(|at| at + 7)]);
-            assert!(display(&output).contains(&format!("\n   {shown}\ndegraded")));
-        }
         let hit = &mut output.hits[0];
         hit.title = None;
         hit.source_uri.clear();

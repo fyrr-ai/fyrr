@@ -27,7 +27,7 @@ fyrr reader search "refund policy" --limit 5
 | You want to | Go to |
 | --- | --- |
 | Validate or inspect the configuration | [`fyrr config`](#fyrr-config) |
-| Index a Git worktree privately | [`fyrr init`](#fyrr-init) (needs v0.3.0) |
+| Set up private findings for a Git repository | [`fyrr init`](#fyrr-init) (needs v0.3.0) |
 | Search one local folder from an agent | [`fyrr mcp`](#fyrr-mcp) (needs v0.3.0) |
 | Give a worker cited passages from a shared reader | [`fyrr context`](#fyrr-context) (needs v0.3.0) |
 | Save a private task note or send a finding to a worker | [`fyrr remember`](#fyrr-remember), [`fyrr send`](#fyrr-send), [`fyrr recall`](#fyrr-recall) (needs v0.3.0) |
@@ -79,7 +79,7 @@ times. Setup skips siblings with non-UTF-8 paths.
 
 | Command | Effect |
 | --- | --- |
-| `init` | Sets up private repository state and indexes the current Git commit. Learning stays off. |
+| `init` | Creates or checks the private directories that [`fyrr remember`](#private-findings-in-git) and `fyrr recall` need. Learning stays off. |
 
 Run `fyrr init` once for a new repository. This also reserves private
 directories for your existing, readable linked worktrees with verified
@@ -109,16 +109,12 @@ directory into the writable layer and change its identity. Check out the
 repository at runtime or keep it on a persistent volume before running
 `fyrr init`.
 
-Setup indexes only committed text in the current worktree. After indexing,
-even on repeat runs, it reports the commit ID and the number of indexed
-files. If there is text to search, it suggests a
-[first search](#search-an-initialized-git-worktree).
+This command does not index files, start a service or change client settings.
+Search local code with `rg`. To search a folder of notes from an agent, see
+[`fyrr mcp`](#fyrr-mcp).
 
-Without a commit, setup only prepares private state. Run `fyrr init`
-again after the first commit. Each eligible linked worktree builds its
-own index on its first search.
-Setup starts no service and leaves client settings unchanged.
-For local folder search over MCP, see [`fyrr mcp`](#fyrr-mcp).
+If a development build indexed a worktree, run `fyrr init` there once more.
+It waits for processes that use that index, then deletes it and keeps your findings.
 
 ## `fyrr mcp`
 
@@ -574,167 +570,12 @@ contacts a runner and exits with code 78 if either handoff variable is set.
 
 | Command | Effect |
 | --- | --- |
-| `search [QUERY] [--limit N] [--output metadata\|excerpt\|content] [--json]` | Runs one [search](#search-from-the-command-line) (needs v0.3.0). On a configured reader, omit the query to [search as you type](#search-as-you-type). `--limit` (default `50`) bounds the documents, at most 75, `--output` (default `excerpt`) selects the text of each hit. |
+| `search [QUERY] [--limit N] [--output metadata\|excerpt\|content] [--json]` | Runs one [search](#search-from-the-command-line) (needs v0.3.0). Without a query, [searches as you type](#search-as-you-type). `--limit` (default `50`) bounds the documents, at most 75, `--output` (default `excerpt`) selects the text of each hit. |
 
 `fyrr s` is short for `fyrr search`. Before v0.3.0, use `fyrr reader search QUERY`.
 
-### Search an initialized Git worktree
-
-With Git and the full development binary on `PATH`, run these commands
-from the repository root or a subdirectory. Replace `charge_once` with
-a function name in your latest local commit.
-
-```sh
-fyrr init
-fyrr search charge_once
-```
-
-On a terminal, the default excerpt shows `path:line`, including in plain
-text files. It is the first line of the passage with your whole query as
-written, such as `charge_once` but not `charge_once_more`. If the passage
-has none, the line number points to the earliest matching token in it.
-Line numbers start at 1. Without a verified match position, the title
-shows just the path. The link still identifies the file at that commit.
-Use `--json` for the same structured output as a pipe.
-
-For Rust, Python, TypeScript, TSX, JavaScript, JSX and Go, the index uses
-Tree-sitter to split text at recognized declarations. To read the
-matching section, run `fyrr search charge_once --output content`.
-A file without an extension is read as Python if its first line starts
-Python directly or through `env`, such as `#!/usr/bin/env python3`.
-Use `#!/usr/bin/env -S python3 -u` for arguments on Linux. The index
-recognizes `env python3 -u` as Python too, but Linux passes `python3 -u`
-as one program name without `-S`. If options leave the program unclear,
-the file stays text.
-In Go, a comment directly above a declaration stays in its section unless
-it is too long. An empty line between them keeps it out.
-Other UTF-8 text stays searchable. When a file has no supported grammar,
-the terminal excerpt marks its verified line with `[text only, no grammar]`.
-A line number locates a matching term. It cannot prove which definition
-a caller uses.
-
-A caller can rank above the declaration, and a file gives only one hit.
-To find the declaration in the file of a hit, pass the hit's `source_uri`
-unchanged with the exact name. On a terminal, it is the `fyrr-git` link
-below the title. This example takes the first hit.
-
-```sh
-uri=$(fyrr search charge_once --limit 1 --output metadata --json |
-  jq -r '.hits[0].source_uri // empty')
-[ -n "$uri" ] &&
-  jq -nc --arg uri "$uri" '{file_uri:$uri,definition:"charge_once"}' |
-  fyrr context read
-```
-
-Without a hit, the example skips the lookup and exits silently with status 1. Run
-`fyrr search charge_once` to see whether edited or deleted files were skipped.
-
-`not_found_in_file` can mean that the first hit only calls the function. Choose
-the declaring file from the search results and replace the first command. A
-hit's `root_id` is the file's path from the repository root.
-
-```sh
-uri=$(fyrr search charge_once --output metadata --json |
-  jq -r '.hits[] | select(.root_id == "src/pay.rs").source_uri')
-```
-
-A search lists at most 50 files by default and does not say when more match.
-If a full list omits the file, add a word from the declaration to the search,
-as in `"charge_once cents"`, and keep `definition` exact. You can also add
-`--limit 75`, the maximum, but the search then reads up to 25 more files.
-Even then a matching file can be missing. fyrr ranks only the 200 best-matching
-sections, and one file can use several of them.
-
-Names, [results and limits](#find-a-declaration-in-one-indexed-github-file)
-are those of a GitHub file, but the lookup stays on this computer. It works
-only where `fyrr search` uses the worktree. With any reader configuration,
-even an incomplete one, a `fyrr-git` URI is `invalid_input` or
-`configuration_invalid`. The file must be in the index of the current commit
-and unchanged since. For a file you edited or deleted, another commit or
-another worktree, the result is `unavailable`. A file without a supported
-grammar, over the parser's size limit or with a syntax error gives
-`incomplete`. `read_all` changes nothing here.
-
-The lookup repeats the checks of a search, but never builds or updates the
-index. Until a search or `fyrr init` has indexed the current commit, or has
-rebuilt the index after an [upgrade](#search-an-initialized-git-worktree) that
-splits files differently, the result is `unavailable`. If a check fails, the
-JSON `error` on stderr has the same code as the search would print. Pass the
-input through a pipe or a file, not a terminal.
-
-This mode needs a query and a local HEAD commit. Each search refreshes
-the private worktree index and checks the matching files before printing.
-Uncommitted edits are outside the index. Files that you edited or deleted
-since the commit are left out before ranking, and the rest stays searchable.
-The terminal then ends with a line such as
-`Skipped 2 files missing or changed since the commit.` JSON adds
-`"skipped_files": 2`. Neither appears when nothing was skipped.
-The comparison is byte for byte, so line endings converted at checkout
-also count as a change. Restore or commit a file to search it again.
-
-If an indexed file is unreadable or replaced by a link or directory, or a
-matching file changes during the search, the command fails without
-displaying cached results.
-
-Search uses local text matching without an embedding model. Only nonempty
-UTF-8 files without NUL bytes are eligible. The default [folder exclusions](#fyrr-mcp)
-apply. The index also skips links, submodules and paths with a non-UTF-8
-name, a colon or a backslash. A name with leading or trailing whitespace
-or a final dot is skipped too. So is a path with a control character or
-over 512 bytes in UTF-8, counted from the repository root. Non-ASCII
-characters take more than one byte. fyrr does not list these files. These
-exclusions are separate from the count of files changed or deleted since
-the commit.
-
-A text file over 8 MiB stops indexing. Binary files are skipped, but
-their bytes still count toward the 1 GiB limit for scanned trees and files.
-If the first commit has no eligible text, `fyrr init` reports zero files.
-To start searching, commit a nonempty text file and run `fyrr search`
-again. If you later remove every indexed file, searches return no hits.
-
-Renaming a branch or detaching HEAD at the same commit reuses the publication.
-Each record retains its original branch or detached state. The search checks
-the current worktree and HEAD separately. A new commit updates citations even
-if the file contents did not change.
-
-Each new commit adds a copy of the worktree's index. After an index is an
-hour old, the first search or `fyrr init` at a new commit removes copies
-that were replaced over an hour ago, at most about once an hour. It first
-checks the new copy. It leaves Git, your files, private findings and the
-indexes of other worktrees alone. Reusing an index never starts cleanup.
-
-That one command takes longer, more so for a large index, and other
-searches in the worktree wait for it. If the cleanup stops early, the command
-prints a warning and some old copies may remain. The new copy is checked
-again before the search answers. If you interrupt a command while it updates
-the index, searches in this worktree can fail with `committer_busy` for up
-to a minute.
-
-**Upgrading a development build.** When a newer build splits files
-differently, its first search or `fyrr init` in each worktree rebuilds
-that worktree's index once, even at the same commit. That command takes
-longer and can also start the cleanup. From then on, an older development
-build refuses to search or update that index and stops with
-`cursor_invalid`. A new commit does not help: use the newer build in that
-worktree. No released version uses this index, and the rebuild does not
-touch team namespaces.
-
-A file that takes too long to parse is indexed as text. During a rebuild at
-the same commit, this applies only to files that the old index also held as
-text. Otherwise the command stops with `batch_invalid` and keeps the old
-index. Repeat it when the computer is less busy. If that does not help,
-make a new commit.
-
-Another build, or a lost `snapshot.json` in the worktree's private state,
-makes the next command parse every file again. If a file near the time limit
-then gives another result, the command stops with `changed_rows_invalid` and
-keeps the index. Repeat it, or make a new commit.
-
-An explicit `--config`, `FYRR_CONFIG`, an existing `fyrr.toml` in the
-current directory, or any of `FYRR_READER`, `FYRR_NAMESPACE` and
-`FYRR_API_KEY` keeps the configured behavior, even if the configuration
-is invalid. The reader-only binary and `fyrr reader search` always use
-the configured reader.
+The command needs a configured reader, also in a worktree set up with
+[`fyrr init`](#fyrr-init). Search local code with `rg`.
 
 ### Search from the command line
 
@@ -760,7 +601,7 @@ fyrr search "refund policy" --limit 5 --output metadata
 
 ### Search as you type
 
-With a configured reader, leave out the query on a terminal.
+Leave out the query on a terminal:
 
 ```sh
 fyrr s
@@ -785,7 +626,7 @@ at most `--limit`.
 | --- | --- |
 | `reader check` | Checks that the published version opens. [Details](#check-and-prewarm-a-reader). |
 | `reader prewarm` | Downloads the files of the served version into the local mirror, verifies them and prints readiness. It calls no provider. |
-| `reader search [QUERY] [--limit N] [--output metadata\|excerpt\|content] [--json]` | Uses the configured reader even in an initialized Git worktree. This was the name of [`fyrr search`](#fyrr-search) before v0.3.0. `--limit` (default `50`), `--output` (default `excerpt`). |
+| `reader search [QUERY] [--limit N] [--output metadata\|excerpt\|content] [--json]` | The same as [`fyrr search`](#fyrr-search), and its name before v0.3.0. `--limit` (default `50`), `--output` (default `excerpt`). |
 | `reader serve` | Serves MCP over stdio for `identity.stdio_user`. With `[reader.http]` it serves HTTP instead: MCP at `/mcp` and the [HTTP API](http-api.md). |
 
 ### Check and prewarm a reader

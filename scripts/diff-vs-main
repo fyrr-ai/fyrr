@@ -37,7 +37,6 @@ import argparse
 import base64
 import collections
 import concurrent.futures
-import contextlib
 import datetime
 import fcntl
 import hashlib
@@ -45,7 +44,6 @@ import hmac
 import http.client
 import http.server
 import inspect
-import io
 import json
 import math
 import os
@@ -79,14 +77,6 @@ NESTED_WARNING = 60
 def die(message):
     print(f"diff-vs-main: {message}", file=sys.stderr)
     sys.exit(2)
-
-
-def saved_fields(owner):
-    """The `save` table of a step or request, checked before anything runs."""
-    saved = owner.get("save", {})
-    if not isinstance(saved, dict) or not all(isinstance(v, str) for v in saved.values()):
-        die("save must map variable names to JSON field paths")
-    return saved
 
 
 def log(message):
@@ -991,7 +981,7 @@ class Run:
         self.results = []
         self.unexpected = []
         self.step_env = {}
-        self.saved_values = {}
+        self.http_values = {}
         self.publications = {}
         self.step_name = ""
         self.launched = 0
@@ -1062,39 +1052,8 @@ class Run:
         # Lease renewals (every third of the TTL) would make writes depend on time.
         settings = "# fyrr-test-head-check = every\n# fyrr-test-lease-ttl = 15m\n"
         self.configs = self.write_configs(fixture, store + settings)
-        self.home = self.root / "home"
-        if "git" in fixture:
-            self.commit_files(fixture["git"])
 
     # -- fixture
-
-    def commit_files(self, files):
-        """A repository with one commit of `files`, and empty home and temporary directories."""
-        repository = self.root / "git"
-        self.home.mkdir()
-        (self.root / "tmp").mkdir()
-        for name, content in files.items():
-            path = (repository / name).resolve()
-            if not path.is_relative_to(repository):
-                die(f"[fixture] git: {name} is outside the repository")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
-        identity = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test"]
-        for args in (
-            ["init", "-q", "--template="],
-            ["add", "."],
-            [*identity, "commit", "-qm", "fixture"],
-        ):
-            subprocess.run(["git", *args], cwd=repository, env=self.git_environment(), check=True)
-
-    def git_environment(self):
-        """Nothing of the caller's: no home, state, temporary files, Git or fyrr settings."""
-        return {
-            "HOME": str(self.home),
-            "TMPDIR": str(self.root / "tmp"),
-            "PATH": os.environ["PATH"],
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
 
     def write_configs(self, fixture, storage):
         sources = self.root / "sources"
@@ -1260,9 +1219,6 @@ fixture = "{self.root / "input.json"}"
 
     def object_name(self, raw):
         """An object's path below the storage root."""
-        if raw.startswith(f"{self.home}/".lstrip("/")):
-            # The worktree's index, in a state directory named by digests.
-            return raw.partition("/index/")[2] or raw
         if raw.startswith(self.copy_prefix + "/"):
             return "copy:" + raw[len(self.copy_prefix) + 1 :]
         return raw[len(self.prefix) + 1 :] if raw.startswith(self.prefix + "/") else raw
@@ -1291,14 +1247,6 @@ fixture = "{self.root / "input.json"}"
             self.launched += 1
             record = self.directory / "diagnostics" / f"{self.launched:03d}.jsonl"
             environment["FYRR_OBJECT_STORE_DIAGNOSTICS"] = str(record)
-        if host == "git":
-            # No `--config`: only the default one lets a command use the worktree.
-            environment = self.git_environment() | {
-                name: environment[name]
-                for name in ("FYRR_OBJECT_STORE_DIAGNOSTICS", *step.get("env", {}))
-                if name in environment
-            }
-            return [str(binary), *step["run"]], environment, self.root / "git", record, None
         config, proxy = self.configs[host], None
         if self.s3:
             proxy = S3Proxy(self, events)
@@ -1351,9 +1299,8 @@ fixture = "{self.root / "input.json"}"
 
     def one_step(self, step, prefix):
         name = prefix + step.get("name", " ".join(step.get("run", ["storage"])))
-        if ("stdin" in step or "save" in step) and ("run" not in step or "background" in step):
-            die(f"{name}: stdin and save need a `run` step that ends")
-        saved = saved_fields(step)
+        if "stdin" in step and ("run" not in step or "background" in step):
+            die(f"{name}: stdin needs a `run` step that ends")
         # A step's own `env`: for its process, and for `$VAR` in its requests.
         self.step_env = step.get("env", {})
         self.step_name = name
@@ -1438,11 +1385,6 @@ fixture = "{self.root / "input.json"}"
             if proxy is not None:
                 proxy.shutdown()
                 proxy.server_close()
-            if "save" in step:
-                try:
-                    self.save(saved, json.loads(stdout))
-                except ValueError:
-                    die("save needs one JSON document on stdout")
             result.update(
                 exit=child.returncode,
                 report=report_of(stdout),
@@ -1606,7 +1548,7 @@ fixture = "{self.root / "input.json"}"
         `variables`, taken earlier), and `{"$vector": n}` (or `[n, dimensions]`)
         as the vector the Rust tests' `vector(n)` makes."""
         if variables is None:
-            variables = {**self.environment, **self.step_env, **self.saved_values}
+            variables = {**self.environment, **self.step_env, **self.http_values}
         if isinstance(value, dict):
             if set(value) == {"$vector"}:
                 n, dimensions = (
@@ -1639,7 +1581,9 @@ fixture = "{self.root / "input.json"}"
         `response_headers` (none: not recorded). `raw` sends those bytes, holds
         the connection for `hold` seconds and drops it unanswered."""
         timeout = request.get("timeout", 120)
-        saved = saved_fields(request)
+        saved = request.get("save", {})
+        if not isinstance(saved, dict) or not all(isinstance(v, str) for v in saved.values()):
+            die("save must map variable names to JSON field paths")
         if "raw" in request:
             if "save" in request:
                 die("save needs a JSON response")
@@ -1678,12 +1622,7 @@ fixture = "{self.root / "input.json"}"
             if "save" in request:
                 die("save needs a JSON response")
             return status, text(body.decode("utf-8", "replace")), kept
-        self.save(saved, answer)
-        return status, normalized(answer), kept
-
-    def save(self, saved, answer):
-        """Keep string fields of a JSON answer for `$VAR` in later steps, which
-        need the original identifiers, before normalization."""
+        # Later conditional writes need the original identifiers, before normalization.
         for name, field in saved.items():
             value = answer
             for key in field.split("."):
@@ -1692,8 +1631,9 @@ fixture = "{self.root / "input.json"}"
                 else:
                     value = value.get(key) if isinstance(value, dict) else None
             if not isinstance(value, str):
-                die(f"{field} in the JSON answer is not a string")
-            self.saved_values[name] = value
+                die(f"{field} in the HTTP response is not a string")
+            self.http_values[name] = value
+        return status, normalized(answer), kept
 
     def server(self, request):
         name = request.get("server") or next(iter(self.background), None)
@@ -1743,7 +1683,7 @@ fixture = "{self.root / "input.json"}"
         record, port = self.server(request)
         outcome = concurrent.futures.Future()
         # The step's env as it is now: the thread may start after the step ended.
-        variables = {**self.environment, **self.step_env, **self.saved_values}
+        variables = {**self.environment, **self.step_env, **self.http_values}
         start = record.stat().st_size if record.exists() else 0
 
         def send():
@@ -1864,7 +1804,6 @@ fixture = "{self.root / "input.json"}"
             paths = set(self.paths)
         paths.update(self.store.list(self.prefix + "/"))
         paths.update(self.copy_store.list(self.copy_prefix + "/"))
-        paths.update(LocalStore(self.home).list(""))
         for raw in list(paths):
             parts = raw.split("/")
             paths.update("/".join(parts[:n]) for n in range(1, len(parts)))
@@ -2343,7 +2282,7 @@ STEP = {
             *("name", "host", "run", "bin", "input", "files", "record", "snapshot"),
             *("snapshot_parts", "requests", "ignore_messages", "ignore_requests", "timeout"),
             *("env", "embeddings", "wait_held", "sleep", "background", "port", "stop"),
-            *("stdin", "save"),
+            "stdin",
             "connector",
             "lookup_aliases",
             "collect",
@@ -2381,7 +2320,6 @@ SCENARIO = {
                 "nprobes",
                 *("reader", "reader_live", "mirror_max_bytes", "append", "env", "copy", "sibling"),
                 "unsynced",
-                "git",
             ]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
@@ -2482,21 +2420,6 @@ def self_test():
         failures.append(f"`want` judged {probe.unexpected}")
     if "self.check_exit(step, result)" not in inspect.getsource(Run.run_step):
         failures.append("run_step does not judge `want`")
-    # A malformed `save` stops a CLI step and an HTTP request before they run.
-    for save in ({"URI": 42}, ["hits"], "hits", None):
-        for refused in (
-            lambda save=save: Run.one_step(probe, {"run": ["search"], "save": save}, ""),
-            lambda save=save: Run.send(probe, {"path": "/", "save": save}, 0),
-        ):
-            try:
-                with contextlib.redirect_stderr(io.StringIO()) as message:
-                    refused()
-            except SystemExit:
-                if "save must map" in message.getvalue():
-                    continue
-            except Exception:  # The runner went on with it.
-                pass
-            failures.append(f"`save = {save}` runs")
     # Status exposes the per-run S3 prefix. The copy and namespace must stay distinct.
     base = "s3://bucket/diff-20261219T142911-12-write-api-reads-base"
     head = "s3://bucket/diff-20261219T142924-34-write-api-reads-head"

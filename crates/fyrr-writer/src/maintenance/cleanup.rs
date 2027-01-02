@@ -666,7 +666,6 @@ pub(super) async fn cleanup_versions(
     head: &ServingHead,
     kept: &[Arc<Kept>],
     chain: &mut Chain,
-    exclusive: bool,
 ) -> Result<(usize, usize, usize, DeleteOutcome)> {
     let deadline = StepDeadline::start(config);
     if head.content.is_none() {
@@ -686,6 +685,11 @@ pub(super) async fn cleanup_versions(
             let oldest = *versions
                 .first()
                 .ok_or(WriterError::PublicationUnavailable)?;
+            let policy = CleanupPolicy {
+                before_version: Some(oldest),
+                delete_unverified: false,
+                ..Default::default()
+            };
             // Native cleanup doesn't know prepared envelopes. Filter its candidates under
             // the namespace lease; protect every fragment of what no publication took.
             let mut objects = commit::envelope_objects(config).await?;
@@ -695,7 +699,7 @@ pub(super) async fn cleanup_versions(
                 !commit::envelope_id_of(&object.location).is_some_and(|id| taken.contains(id))
             });
             // Of each envelope, the files it names, kept as it is read.
-            let (named, unread) = commit::read_envelopes_with(config, &objects, |_, envelope| {
+            let (named, _) = commit::read_envelopes_with(config, &objects, |_, envelope| {
                 match envelope.payload {
                     EnvelopePayload::Content(payload) if !taken.contains(&envelope.envelope_id) => {
                         (payload.fragments.into_iter())
@@ -708,13 +712,6 @@ pub(super) async fn cleanup_versions(
             })
             .await?;
             let protected: BTreeSet<_> = named.into_iter().flatten().collect();
-            let policy = CleanupPolicy {
-                before_version: Some(oldest),
-                // A file that no version names may be another process's write in progress,
-                // or belong to an envelope that cannot be read.
-                delete_unverified: exclusive && unread.is_empty(),
-                ..Default::default()
-            };
             let plan = dataset
                 .cleanup(policy)
                 .with_max_candidate_files(MAX_CANDIDATES)

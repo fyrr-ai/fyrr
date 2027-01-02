@@ -46,8 +46,8 @@ use fyrr_core::connector::LastEnvelope;
 #[cfg(test)]
 use fyrr_core::limits::{MAX_ENVELOPE_BYTES, MAX_PENDING_CONTENT_ENVELOPES};
 pub(crate) use group::{
-    CommitMode, Outcome, change_schema, check_schema_change, commit_as, commit_one,
-    drop_attribute_indexes, part_before, switched_off,
+    Outcome, change_schema, check_schema_change, commit_as, commit_one, drop_attribute_indexes,
+    part_before, switched_off,
 };
 pub(crate) use indexes::{
     VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, needed_attribute_indexes,
@@ -457,9 +457,7 @@ async fn verify_lineage(dataset: &Dataset, lineage: &CommitLineage) -> Result<()
     Ok(())
 }
 
-pub(crate) fn fixed_grants(
-    config: &Config,
-) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+fn fixed_grants(config: &Config) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
     config
         .sources
         .iter()
