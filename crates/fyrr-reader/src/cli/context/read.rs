@@ -114,7 +114,7 @@ fn start(
     namespace: &str,
     url: &url::Url,
     key: &str,
-) -> Result<(Page, Option<super::Lookup>), Error> {
+) -> Result<(Page, Option<Result<super::Lookup, Value>>), Error> {
     let mut lookup = None;
     let now = fyrr_core::clock::now().timestamp();
     let mut page = Page {
@@ -170,7 +170,7 @@ fn start(
             }
             lookup = Some(
                 prepare
-                    .and_then(|f| f(&file_uri, definition, page.remaining))
+                    .and_then(|f| f(&file_uri, definition))
                     .ok_or(Error::Invalid)?,
             );
             page.fetch.uri = Some(file_uri);
@@ -202,23 +202,6 @@ fn text_bytes(doc: &FetchedDocument) -> u64 {
     doc.records.iter().map(|r| r.text.len() as u64).sum()
 }
 
-/// The size that the file has at least, when a cursor says that more follows.
-/// A connector map can end early, so the file may still be longer.
-fn known_bytes(doc: &FetchedDocument, omitted: u64) -> u64 {
-    let sections = doc
-        .connector_map
-        .as_ref()
-        .and_then(|map| map.get("sections")?.as_array());
-    let mapped = sections
-        .into_iter()
-        .flatten()
-        .filter_map(|section| section["source_span"]["end_byte"].as_u64())
-        .max();
-    text_bytes(doc)
-        .saturating_add(omitted.max(1))
-        .max(mapped.unwrap_or_default())
-}
-
 /// Join the file's remaining pages. The reader authorizes each one again.
 /// A page that does not continue the file leaves `next_cursor` set, and the
 /// lookup then withholds the result.
@@ -239,7 +222,7 @@ async fn finish(
             || !meta.degraded.is_empty()
             || file.document_changed
             || file.window.is_some()
-            || known_bytes(doc, meta.omitted_bytes) > MAX_SOURCE
+            || text_bytes(doc).saturating_add(meta.omitted_bytes.max(1)) > MAX_SOURCE
         {
             break;
         }
@@ -253,7 +236,6 @@ async fn finish(
             return Err(Error::Stale);
         }
         if let [next] = page.documents.as_mut_slice() {
-            // A short map can hide the size until this page has arrived.
             if text_bytes(doc) + text_bytes(next) > MAX_SOURCE {
                 break;
             }
@@ -301,6 +283,10 @@ pub(super) async fn run(
     let (mut page, lookup) = match start(input, prepare, namespace, &url, key) {
         Err(Error::Stale) => return Ok(stale()),
         other => other?,
+    };
+    let lookup = match lookup.transpose() {
+        Ok(lookup) => lookup,
+        Err(reply) => return Ok(reply),
     };
     // /fetch accepts each document once. Keep distinct windows of the same
     // document in separate requests, and join the replies in input order.

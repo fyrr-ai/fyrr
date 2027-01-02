@@ -399,12 +399,8 @@ the URI points to the intended file. Other files can declare the same name.
 If you know only the simple name,
 [search for it first](http-search.md#one-code-identifier).
 
-In the [GitHub connector](connectors/github.md) repository rule, set
-`code = true` and make sure a `code_paths` pattern matches the file when it
-is indexed. Without `code_paths`, even an indexed `.py` file is plain text
-and cannot answer. A nonempty `code_paths` replaces the default list of code
-suffixes. Include every code path you want to keep, and only approved files.
-Patterns match the whole case-sensitive path, and `*` also crosses directories.
+The file must be in the index. Set `code = true` in the
+[GitHub connector](connectors/github.md) repository rule to index source code.
 
 This example looks up `Cup.brew` in the file at `FILE_URI`.
 
@@ -413,12 +409,12 @@ jq -nc --arg uri "$FILE_URI" '{file_uri:$uri,definition:"Cup.brew"}' | fyrr cont
 ```
 
 This makes the same single strong file request. The name stays on the client.
-The client checks the complete delivered text against the indexed Git blob
-and parses Rust, Python, TypeScript, TSX, JavaScript (`.js`, `.mjs`, `.cjs`),
-JSX or Go. It needs the GitHub connector's code locations, but not its `code`
-extra. When their list stops at its size limit, the client still checks every
-delivered record. Without `read_all` it never follows a cursor, and the one
-response must hold the whole file, at most 32 records and 64 KiB of text.
+The client checks the complete delivered text against the ID of the indexed
+Git blob and parses Rust, Python, TypeScript, TSX, JavaScript (`.js`, `.mjs`,
+`.cjs`), JSX or Go. Any other file stays searchable as text, and a lookup in it
+answers `unsupported_language` without a request. Without `read_all` the client
+never follows a cursor, and the one response must hold the whole file, at most
+32 records and 64 KiB of text.
 
 If a longer file returns `incomplete`, add `"read_all":true` to read the rest of
 that file.
@@ -430,10 +426,8 @@ jq -nc --arg uri "$FILE_URI" '{file_uri:$uri,definition:"Cup.brew",read_all:true
 This sends one more strong request for each further reader page, 64 requests at
 most, and each counts toward your request limit. Every page checks your access
 again. The client answers only after all pages of one publication add up to the
-indexed Git blob. It parses at most 256 KiB and asks for no further page once a
-file is known to be longer. Usually the first page's code locations show that.
-If their list is cut short, the last page can pass the limit by less than one
-page (64 KiB of text) and the result is `incomplete`. `read_all` works only with
+indexed Git blob. It parses at most 256 KiB, asks for no further page once it
+has more than that, and then answers `incomplete`. `read_all` works only with
 `file_uri` and `definition`. If access ends or the index changes
 between pages, you get `unavailable`, `stale_cursor` or an error, and no part
 of the file.
@@ -452,10 +446,12 @@ recognized in JavaScript and JSX but not in TypeScript or TSX. In Go, the
 methods of an interface are recognized only when a type declaration names that
 interface, also in parentheses. Those of an anonymous interface, such as the
 type of a struct field, are left out. `incomplete` withholds results when the
-file or parse cannot be verified. One Go method whose receiver is not a single
-plain, pointer or generic type name, with or without parentheses, is enough, for
-example `func (x A, y B) M()` or `func (x **A) M()`. So is one Go statement
-outside a function. Existing access and stale response handling still apply.
+file or parse cannot be verified. The connector indexes a file with CRLF line
+breaks or a byte order mark without them, so the text no longer matches its Git
+blob. One Go method whose receiver is not a single plain, pointer or generic
+type name, with or without parentheses, is enough, for example
+`func (x A, y B) M()` or `func (x **A) M()`. So is one Go statement outside a
+function. Existing access and stale response handling still apply.
 
 ## `fyrr remember`
 

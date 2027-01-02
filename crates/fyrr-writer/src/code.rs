@@ -1,15 +1,10 @@
 //! Syntax in a single authorized GitHub file already delivered by the reader.
-//! Neither the connector map nor an indexed commit attests to the current branch.
+//! Nothing here attests to the current branch.
 mod syntax;
 
-use fyrr_core::connector::Location;
-use fyrr_core::limits::{
-    Json, check_id, digest, digest_json,
-    mcp::{FETCH_MAX_CONTENT_BYTES, FETCH_MAX_RECORDS},
-    record_revision,
-};
+use fyrr_core::limits::{check_id, digest};
 use fyrr_core::mcp::{FetchOutput, FetchedDocument, MCP_CONTRACT_VERSION};
-use fyrr_reader::cli::context::{Lookup, MAX_SOURCE};
+use fyrr_reader::cli::context::Lookup;
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -25,6 +20,11 @@ enum Status {
     NotFoundInFile,
     StaleCursor,
     Unavailable,
+    UnsupportedLanguage,
+}
+
+fn reply(item: &Value) -> Value {
+    json!({"items":[item]})
 }
 
 /// The language of a file extension and the grammar that parses it.
@@ -49,7 +49,6 @@ struct File {
     path: String,
     language: &'static str,
     grammar: Language,
-    pages: u64,
 }
 
 // GitHub's renderer quotes the UTF-8 path, leaving slashes and unreserved bytes.
@@ -85,8 +84,8 @@ fn is_name(name: &str) -> bool {
 }
 
 /// Prepare an exact lookup before the usual strong URI request. The name stays local.
-/// The file can be joined from at most `pages` responses.
-pub fn definition(uri: &str, name: String, pages: u8) -> Option<Lookup> {
+/// A file without a parser needs no request, and the error is its answer.
+pub fn definition(uri: &str, name: String) -> Option<Result<Lookup, Value>> {
     if !is_name(&name) {
         return None;
     }
@@ -110,7 +109,10 @@ pub fn definition(uri: &str, name: String, pages: u8) -> Option<Lookup> {
         return None;
     }
     let path = decode_path(parts.next()?)?;
-    let (language, grammar) = language(&path.rsplit_once('.')?.1.to_ascii_lowercase())?;
+    let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    let Some((language, grammar)) = extension.and_then(|e| language(&e)) else {
+        return Some(Err(reply(&json!({"status":Status::UnsupportedLanguage}))));
+    };
     let file = File {
         uri: uri.into(),
         project: format!("{owner}/{repo}"),
@@ -118,14 +120,11 @@ pub fn definition(uri: &str, name: String, pages: u8) -> Option<Lookup> {
         path,
         language,
         grammar,
-        pages: pages.into(),
     };
-    Some(Box::new(move |output| {
-        let item = file
-            .find(output, &name)
-            .unwrap_or_else(|status| json!({"status":status}));
-        json!({"items":[item]})
-    }))
+    Some(Ok(Box::new(move |output| {
+        let item = file.find(output, &name);
+        reply(&item.unwrap_or_else(|status| json!({"status":status})))
+    })))
 }
 
 impl File {
@@ -197,16 +196,12 @@ impl File {
         Ok(item)
     }
 
+    /// The file's own bytes, proven by the blob ID alone.
     fn text(&self, doc: &FetchedDocument) -> Option<String> {
         let map = doc.connector_map.as_ref()?;
         let repo = map.get("repository_id")?.as_u64()?;
         let branch = map.get("branch")?.as_str()?;
         let blob = map.get("blob_sha")?.as_str()?;
-        let spans = map.get("sections")?.as_array()?;
-        // A full map lists only the first records. All of them are still checked below.
-        let prefix = map.get("extraction_status").is_some_and(|s| s == "partial")
-            && map.get("reason").is_some_and(|r| r == "metadata_limit");
-        check_id("source", &doc.source_id).ok()?;
         let root = format!(
             "github:repo:{repo}:file:{}:{}",
             &digest(branch.as_bytes())[7..39],
@@ -218,62 +213,33 @@ impl File {
             || doc.project.as_ref() != Some(&self.project)
             || doc.source_uri != self.uri
             || doc.root_id != root
-            || branch.is_empty()
-            || repo == 0
-            || map.get("repo")? != repo
-            || map.get("ref")? != branch
             || map.get("path")? != &self.path
             || map.get("commit_sha")? != &self.commit
-            || map.get("revision")? != &self.commit
-            || map.get("language")? != self.language
             || blob.len() != self.commit.len()
-            || spans.is_empty()
-            || spans.len() > doc.records.len()
-            || (spans.len() < doc.records.len() && !prefix)
-            || doc.records.len() as u64 > self.pages * u64::from(FETCH_MAX_RECORDS)
         {
             return None;
         }
-        let max = MAX_SOURCE.min(self.pages * u64::from(FETCH_MAX_CONTENT_BYTES));
-        let mut text = String::new();
-        let mut line = 1u32;
-        for (index, row) in doc.records.iter().enumerate() {
-            let start = text.len();
-            let end = start + row.text.len();
-            if end as u64 > max
-                || !(1..=4096).contains(&row.text.len())
-                || row.record_uri.is_some()
-                || row.text.contains('\0')
-            {
-                return None;
-            }
-            let location = Location {
-                kind: "code".into(),
-                label: Some(format!("bytes {start}-{end}")),
-                index: Some(line),
-            };
-            let id = digest_json(&(&root, location), Json::Compact);
-            let next = line + u32::try_from(row.text.matches('\n').count()).ok()?;
-            if row.record_id != format!("{id}:0")
-                || row.revision != record_revision(&doc.source_id, &root, &row.record_id, &row.text)
-                || spans.get(index).is_some_and(|span| {
-                    span.get("source_span")
-                        != Some(&json!({"start_byte":start,"end_byte":end,"start_line":line,
-                        "end_line":next-u32::from(row.text.ends_with('\n'))}))
-                })
-            {
-                return None;
-            }
-            line = next;
-            text.push_str(&row.text);
-        }
-        let mut hash = Context::new(if blob.len() == 40 {
-            &SHA1_FOR_LEGACY_USE_ONLY
-        } else {
-            &SHA256
-        });
-        hash.update(format!("blob {}\0", text.len()).as_bytes());
-        hash.update(text.as_bytes());
-        (hex::encode(hash.finish().as_ref()) == blob).then_some(text)
+        let text: String = doc.records.iter().map(|r| r.text.as_str()).collect();
+        // The connector can put the path above the file, and can drop the last line break.
+        let titled = text
+            .strip_prefix(&self.path)
+            .and_then(|t| t.strip_prefix("\n\n"));
+        [Some(text.as_str()), titled]
+            .into_iter()
+            .flatten()
+            .flat_map(|t| [t.to_owned(), format!("{t}\n")])
+            .find(|t| blob_id(t, blob.len()) == blob)
     }
+}
+
+/// The ID that Git gives a file, with as many digits as a commit ID of the repository.
+fn blob_id(text: &str, digits: usize) -> String {
+    let mut hash = Context::new(if digits == 40 {
+        &SHA1_FOR_LEGACY_USE_ONLY
+    } else {
+        &SHA256
+    });
+    hash.update(format!("blob {}\0", text.len()).as_bytes());
+    hash.update(text.as_bytes());
+    hex::encode(hash.finish())
 }

@@ -68,7 +68,7 @@ fn request(expand: bool) -> Option<QueryRequest> {
 
 /// Only the full client can prepare a syntax lookup for a single file.
 pub type Lookup = Box<dyn FnOnce(&fyrr_core::mcp::FetchOutput) -> serde_json::Value>;
-type Definition = fn(&str, String, u8) -> Option<Lookup>;
+type Definition = fn(&str, String) -> Option<Result<Lookup, serde_json::Value>>;
 
 pub fn run(args: &ContextArgs) -> ExitCode {
     dispatch(args, None)
