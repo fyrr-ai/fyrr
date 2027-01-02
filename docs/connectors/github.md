@@ -71,7 +71,7 @@ code = true
 - **`prose`** reads `.md`, `.markdown`, `.rst`, `.txt` and `.text` files, and files named
   such as `README`, `LICENSE` or `CHANGELOG`.
 - **`code`** also reads [source files](#source-files), such as `.py`, `.rs`, `.ts`, `.go`,
-  `.java`, `.sql` and `.yaml`. This makes the first sync larger and needs more embedding
+  `.java`, `.sql` and `.yaml`. This makes the first sync larger and can need more embedding
   requests. `false` leaves the source files out.
 - **Without a line of its own**, each of `issues`, `pull_requests` and `prose` is on, and
   `code` is off. Enable at least one of these or [commit history](#commit-history-needs-v030).
