@@ -134,6 +134,14 @@ def test_an_answer_is_one_line(tmp_path, task):
         assert tasks.grade(tmp_path / "run", "") == expected
 
 
+def test_every_repository_names_its_package(tmp_path):
+    start("callers", tmp_path / "run")
+    remotes = list((tmp_path / "run/operator/remotes").iterdir())
+    assert len(remotes) == 40
+    for path in remotes:
+        assert f'name = "{path.name}"' in tasks.git(path, "show", "HEAD:pyproject.toml")
+
+
 def test_the_size_of_the_first_client_is_no_answer(tmp_path):
     for task, expected in (("died", "none"), ("worktree", "wrong")):
         # In this round the second worktree allows 800.
@@ -143,10 +151,10 @@ def test_the_size_of_the_first_client_is_no_answer(tmp_path):
 
 
 @pytest.mark.parametrize("number", range(1, 6))
-def test_git_finds_the_source_of_the_moved_file(tmp_path, number):
+def test_git_finds_the_source_of_the_unchanged_file(tmp_path, number):
     shop = start("moved", tmp_path / "run", number=number)
     log = tasks.git(shop, "log", "--follow", "--name-status", "--format=", "billing/cards.py")
-    assert log.splitlines()[0].split("\t")[1:] == ["payments/charge.py", "billing/cards.py"]
+    assert log.splitlines()[0].split("\t") == ["R100", "payments/charge.py", "billing/cards.py"]
 
 
 def test_both_arms_get_the_same_round_of_a_secret_seed(tmp_path):

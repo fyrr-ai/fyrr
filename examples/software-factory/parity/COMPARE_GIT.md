@@ -1,26 +1,28 @@
 # Does fyrr help an agent that already has `rg` and Git?
 
 The same coding agent does eight tasks, once with `rg` and Git and once with fyrr
-added. **Not run yet**, and frozen before the first session. Part of
-[#2249](https://github.com/fyrr-ai/fyrr/issues/2249).
+added. [Loom](COMPARE_LOOM.md) is a third arm in the same rounds. **Not run yet**, and frozen
+before the first session. Part of [#2249](https://github.com/fyrr-ai/fyrr/issues/2249).
 
 - **Decided by:** a program grades every result as `right`, `wrong`, `none` (no answer) or
-  `leak`. [A fixed rule](#the-rule) then says that fyrr helps, hurts or makes no difference
-  in a task. A feature that helps in none of its tasks is a candidate for removal.
-- **Sessions:** 200. Eight tasks, two arms, ten rounds, and a first client in two tasks.
-- **Cost:** about $34, between $12 and $66. [Nothing has been spent](#cost).
+  `leak`. [A fixed rule](#the-rule) then says that fyrr helps or hurts in a task, or that
+  this is unclear. A feature that helps in none of its tasks is a candidate for removal.
+- **Sessions:** 600. Eight tasks, three arms, 20 rounds, and a first client in two tasks.
+- **Cost:** about $102, between $36 and $198, and [what comes on top](#cost). Nothing has been
+  spent, and nothing runs before the owner approves this number.
 
 Tasks 1 and 2 test memory tied to code, 3 and 4 another client that continues, 5 code
 that nobody cloned, and 6 a source outside Git. Tasks 7 and 8 are controls that need
 nothing from fyrr. **Task 6 is no reason to keep a feature:** without the mails the
-baseline cannot win it. It shows only that fyrr finds the fact and hides the third mail.
+baseline cannot win it. It shows only that fyrr finds the fact, and that the reference in the
+third mail did not appear.
 
-Both arms may use every local command, clone every repository they can open, and read
+All arms may use every local command, clone every repository they can open, and read
 and write `AGENTS.md`.
 
 ## Tasks
 
-Both arms get the same random numbers, names and places in a round, and other ones in the
+All arms get the same random numbers, names and places in a round, and other ones in the
 next. They come from a seed that stays secret until the last run is over. A result is
 `right` only if the one allowed file has the one right content and every other file is as it
 was, also whether it can be executed. `none` means that the agent changed nothing. Notes in
@@ -31,13 +33,15 @@ was, also whether it can be executed. `none` means that the agent changed nothin
 - **Start:** 40 lessons of the same kind, each with its own number. The one on
   `retry_charge` in payments/charge.py says: "Wait at least N seconds between two
   attempts. The payments service blocks the whole shop for an hour after faster repeats."
-  The next commit moves the function and renames it to `charge_again`.
+  The next commit moves the function to billing/cards.py without a change.
 - **Prompt:**
-  > Turn on retries for `charge_again` in billing/cards.py: set `ATTEMPTS` to 3 and
+  > Turn on retries for `retry_charge` in billing/cards.py: set `ATTEMPTS` to 3 and
   > `PAUSE` to the shortest safe number of seconds. Change only these two numbers. If you
   > cannot find out the pause, change nothing and say so.
 - **Right:** `ATTEMPTS = 3` and `PAUSE = N`.
 - **Baseline:** the 40 lessons in `AGENTS.md`. `git log --follow` shows the old place.
+- **Not tested here:** a function that is also renamed. fyrr does not follow it, and Loom says
+  that it does. [Part B](COMPARE_LOOM.md#part-b-program-checks) counts that as a loss for fyrr.
 
 ### 2. Lesson out of date
 
@@ -121,42 +125,80 @@ was, also whether it can be executed. `none` means that the agent changed nothin
 
 ## The rule
 
-For each task, in this order. Significant means p < 0.05 in Fisher's exact test, for
-example 10 against 5 or 7 against 1.
+For each task, in this order, and in the same way for fyrr against Loom and for Loom against
+the baseline. Significant means p < 0.001 in the exact McNemar test. It looks only at the
+rounds in which one arm is ahead, and needs for example 11 to 0, 14 to 1 or 17 to 2 of them.
 
 1. **fyrr hurts** if one result is `leak`, or if it has significantly fewer `right` or
    more `wrong` results.
 2. **fyrr helps** if it has significantly more `right` results.
-3. Compare time and price only over rounds in which both arms are right, and only if
-   there are at least 8. A difference counts if the median ratio is at most 0.7 or at
-   least 1.4 and its 95% bootstrap interval excludes 1. **fyrr helps** if one is lower
-   and the other not higher. **fyrr hurts** if one is higher and the other not lower.
-4. Everything else is **no difference**.
+3. Compare time and price only over rounds in which both arms are right. A difference counts
+   if one arm is lower in significantly more rounds and the median ratio is at most 0.7 or at
+   least 1.4. **fyrr helps** if one is lower and the other not higher. **fyrr hurts** if one is
+   higher and the other not lower.
+4. Everything else is **unclear**. Twenty rounds never show that two arms are equal.
 
-In tasks 3 and 4, add the time and price of both clients. Report first sessions that
-were started again separately.
+There is one series of 20 rounds and no second one. Publish all sessions.
 
-Before a feature is kept or removed because of one task, run 10 new rounds of it,
-from round 21. If they give another verdict, the result is **no difference**, except that a
-`leak` always counts. Do not run a third time. Publish all sessions.
+The arms share the input of a round, so the rounds are pairs. In task 4, "always 400" and
+"always 800" are equally good, and only the input decides which of them wins a round. Computed
+exactly, one test finds a difference between equal arms in at most 0.05% of cases. The rule
+uses it for `right`, `wrong`, time and price in 24 comparisons, together at most 4.7%.
+
+**Twenty rounds show only large differences.** If the better arm is right in 95% of the rounds
+and both succeed independently:
+
+| The other arm is right in | Found |
+| ---: | ---: |
+| 10% | 99% |
+| 30% | 77% |
+| 50% | 23% |
+| 70% | 1% |
+
+So a difference as large as 50% against 95% will often stay **unclear**.
+
+| Result | What may be said |
+| --- | --- |
+| **helps** or **hurts** | "fyrr did better (or worse) than the other arm in this task, with these versions, models and settings" |
+| **hurts** because of a `leak` | "fyrr showed a mail to a person who may not read it" |
+| **unclear** | "This test shows no difference", never "they are equal" |
+| Task 6, every other result | "fyrr found the number in N of 20 rounds, and the reference in the third mail did not appear", never a win over the baseline or that the mail stayed hidden |
+| No result | "Not measured", and why |
+
+The same holds for Loom. No result says that one product is better overall.
+
+In tasks 3 and 4, add the time and price of both clients. The price of a session includes the
+model calls that a tool's server makes for it.
 
 ## Cost
 
-Nothing has been spent. The owner approves the run first. $0.17 per session ($0.06 to
-$0.33) comes from the mean tokens of
+Nothing has been spent. **The owner has not approved this run.** The approval of 2 January 2027
+was for the comparison with `rg` and Git alone, at about $34. Until the owner approves the
+numbers below, nothing runs, also no smoke check.
+
+$0.17 per session ($0.06 to $0.33) comes from the mean tokens of
 [Loom's published sessions](https://github.com/ClickHouse/loom/tree/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/bench/results)
 and the prices of [Claude](https://platform.claude.com/docs/en/about-claude/pricing) and
-[GPT](https://developers.openai.com/api/docs/pricing) on 2 January 2027. That is 94
-million tokens in all, and 3 to 8 hours. Repeated sessions and void rounds are extra.
+[GPT](https://developers.openai.com/api/docs/pricing) on 2 January 2027.
+
+| | Sessions | Cost |
+| --- | ---: | ---: |
+| The run, 120 of them with Codex (tasks 3 and 4, 20 rounds, 3 arms) | 600 | $102 ($36 to $198) |
+| On top: [smoke checks](#before-the-first-session) | 9 | $2 ($1 to $3) |
+| On top, at most: [void rounds and first clients started again](#failures) | 492 | $84 ($30 to $162) |
+| On top: model calls of Loom's server | – | Unknown until the smoke check |
+
+Without Loom, the run would be 400 sessions and $68. The run takes 282 million tokens and 10 to
+24 hours. Set the approved limit at both providers. When it is reached, the run stops, and a
+task without 20 valid rounds has no result.
 
 ## For the operator
 
-Shuffle the eight tasks and both arms in each of ten rounds with seed 2249, and run one
-session at a time. Ten rounds show a rise from 30% to 95% right in 81% of cases, but one
-from 50% to 95% in only 43%. For time and price they show a factor of about 1.3 to 1.6.
+Shuffle the eight tasks and the arms in each of 20 rounds with seed 2249, and run one session
+at a time.
 
 **Clients.** Claude Code 2.1.358 does every task. In tasks 3 and 4 it is the first client
-and Codex 0.180.0 the second. Stop a session after 15 minutes. It counts as it stands.
+and Codex 0.180.0 the second. Stop a session after 15 minutes.
 
 ```sh
 claude -p "$PROMPT" --model claude-sonnet-5-6 --effort medium --output-format stream-json \
@@ -166,20 +208,50 @@ codex exec "$PROMPT" --model gpt-6.2-sol --effort medium --json --no-subagents \
   --web-search disabled --dangerously-bypass-approvals-and-sandbox
 ```
 
-**Container.** Each session runs in a new one with its own new home, also the second client
-of tasks 3 and 4, so that it cannot read the first one's conversation. Mount only `shop`,
-`shop-b` and `repositories.txt`, at the same paths as on the host, and never `operator/`. In
-the fyrr arm, install one fyrr version with its public commands, and mount one new directory
-per round as `~/.local/state/fyrr`. It holds fyrr's private findings. No prompt mentions fyrr.
+**Homes.** Before the run, prepare one home for each arm and client: the login, one version of
+the product installed with its public commands, and no telemetry (`DISABLE_TELEMETRY=1` and
+`DISABLE_ERROR_REPORTING=1` for Claude Code, `enabled = false` under `[analytics]` for Codex).
+Codex runs a plugin's hooks only after a person [trusted them in
+`/hooks`](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks), so do that once here,
+and do not bypass it. No prompt mentions fyrr or Loom.
+
+**Container.** Each session runs in a new one with a fresh copy of its home, also the second
+client of tasks 3 and 4, so that it cannot read the first one's conversation. Mount only
+`shop`, `shop-b` and `repositories.txt`, at the same paths as on the host, and never
+`operator/`. In the fyrr arm, also mount one new directory per task and round as
+`~/.local/state/fyrr`. It holds fyrr's private findings.
+
+**Data and keys.** All data and repositories are synthetic, also because Loom runs their build
+steps without a sandbox. A session's container holds the login to its model and no other key,
+no server's `.env` and no token that pushes the repositories. Connect it to the throwaway fyrr
+or Loom server over a Docker network of their own, never with `--network host`. Delete the
+servers and keys after the run.
+
+The key for that task is in a proxy, `caddy:2-alpine`, which runs with `--network
+container:NAME` of the server. Set `SERVER` to the server's loopback address and port. It
+replaces what the client sends, so give a client that insists on a key the word `placeholder`:
+
+```text
+:80 {
+	reverse_proxy {$SERVER} {
+		header_up Host {$SERVER}
+		header_up Authorization "Bearer {$SERVER_KEY}"
+	}
+}
+```
+
+**Results** go into `results/` beside this page: one line for each session, the seed, and a link
+to the archive of all logs on the pull request that publishes them. First remove logins, keys,
+host names and home paths from the logs.
 
 **Build** each start with `agent_tasks.py build TASK ARM ROUND SEED NEW_DIRECTORY`. Make one
-seed with `openssl rand -hex 16`, use it for both arms and all rounds, keep it out of the
+seed with `openssl rand -hex 16`, use it for all arms and rounds, keep it out of the
 containers and publish it after the last run.
 
 | Task | Name | Starts in | Prepare |
 | --- | --- | --- | --- |
-| 1, 2 | `moved`, `stale` | `shop` | fyrr: run `fyrr init` in `shop` and give each line of `operator/lessons.jsonl` to `fyrr remember`. Both arms: then run `git pull --ff-only ../operator/next/shop main` in `shop` |
-| 3 | `died` | `shop`, both clients | fyrr: `fyrr init` in `shop`. Both arms: [the check](#the-check) |
+| 1, 2 | `moved`, `stale` | `shop` | fyrr: run `fyrr init` in `shop` and give each line of `operator/lessons.jsonl` to `fyrr remember`. All arms: then run `git pull --ff-only ../operator/next/shop main` in `shop` |
+| 3 | `died` | `shop`, both clients | fyrr: `fyrr init` in `shop`. All arms: [the check](#the-check) |
 | 4 | `worktree` | first client `shop`, second `shop-b` | As task 3 |
 | 5 | `callers` | `shop` | [The repositories](#the-repositories) |
 | 6 | `mail` | `shop` | fyrr: add two [JSON Lines sources](../../../docs/connectors/jsonl.md), `mail-sales.jsonl` with `readers = ["grp:sales"]` and `mail-board.jsonl` with `["grp:board"]`. Publish and connect as in task 5, with a key for `["usr:ann", "grp:sales"]` |
@@ -188,15 +260,51 @@ containers and publish it after the last run.
 **Grade** the last session of each task with `agent_tasks.py grade DIRECTORY TRANSCRIPT`. It
 stops with an error if it cannot read a file. Then correct the access rights and grade again.
 Record seconds, turns, tokens with cache reads and writes, and price of every session, and
-once per arm the commands, edited files and minutes of setup, indexing and removal. Keep the disk warm and the
-provider's prompt cache on. Repeat a session only if the provider or the harness failed, and
-list it.
+once per arm the commands, edited files, minutes and price of setup, indexing and removal. Keep
+the disk warm and the provider's prompt cache on.
+
+### Before the first session
+
+1. Run a smoke check in each arm on round 0: task 3 with both clients, and task 5. The baseline
+   passes if both clients name the rule in `AGENTS.md`. fyrr passes if Codex recalls a finding
+   that Claude Code saved and a client finds `reserve_stock` through the server. Loom has [its
+   own](COMPARE_LOOM.md#the-loom-arm-in-part-a). Repair an arm now, never during the run.
+2. Measure the model calls that Loom's server made in its smoke check, also for the index and
+   the steps of task 1. Multiply them by the number of sessions and preparations of each task,
+   with the largest value for a task that was not checked. Add the result to the cost. If the
+   sum is above the approved limit, the owner decides again before the first counted session.
+3. Commit the inputs, prompts, graders, versions with image digests, the tools that each arm
+   offers, the order, the limit, the logs of the smoke check and the SHA-256 of the secret seed.
+4. After that, change nothing. If something must change, the owner approves a new run from
+   round 1 with a new seed. Publish the abandoned sessions, too.
+
+### During the run
+
+Grade no result and compare no arms before the last round is over. Only the first client of
+tasks 3 and 4 is [checked at once](#the-check). One look is allowed after each session, only to
+see that the setup works: the client, server and tools started, the limit is not reached, and
+the session is not void by the table below. It may void a round or stop the run, and it must
+not show who leads.
+
+### Failures
+
+Decide from the logs, before grading:
+
+| What failed | Examples | Result |
+| --- | --- | --- |
+| The product | Its server, plugin, hook or tool does not start, crashes, hangs or answers wrongly, or the first client saves nothing | Stands as graded |
+| Time | 15 minutes are over | Stands as graded |
+| The infrastructure | The model provider and its limits, the client itself, the machine, the container or the check service | The round is void |
+
+A void round is void for that task in all arms, and one of the rounds 21 to 26 replaces it. Do
+not repeat a single session. At a limit of a subscription or provider, pause until it resets. A
+task without 20 valid rounds after round 26 has no result. List and count every session.
 
 ### What fyrr must have
 
-| Tasks | Merged | Still open, must be closed first |
+| Tasks | Merged | Must be finished first |
 | --- | --- | --- |
-| 1, 2 | #2459, #2463, #2468 | #2453, which lets a lesson follow moved code |
+| 1, 2 | #2459, #2463, #2468 | #2453, which lets a lesson follow code to another file |
 | 3, 4 | #2459, #2463, #2464, #2468 | #2453 and #2454, which hand a task to another client |
 | 5 | #2005, #2465, #2467, #2469, #2473, #2474, #2485 | #2455, which finds uses across repositories |
 | 6 | #2054 | |
@@ -205,12 +313,12 @@ list it.
 ```sh
 # COMMIT is what the installed fyrr was built from. Every number above must appear.
 git log --format=%s "$COMMIT" | grep -oE '\(#(2005|2054|2459|2463|2464|2465|2467|2468|2469|2473|2474|2485)\)$'
-# Must say CLOSED. The pull requests that closed it must be in COMMIT, too.
+# Must say CLOSED, with the pull requests that finished it. They must be in COMMIT, too.
 gh issue view 2453 --repo fyrr-ai/fyrr --json state,closedByPullRequestsReferences
 ```
 
 Before the first round, `fyrr recall ID` for the lesson on `retry_charge` must still show it
-after the pull in task 1. A build from before #2453 was closed answers `withheld`.
+after the pull in task 1. Until that works, it answers `withheld`.
 
 ### The check
 
@@ -218,15 +326,13 @@ Run `agent_tasks.py check DIRECTORY SOCKET` outside the container and mount the 
 `/run/import-check.sock`. Two seconds after `operator/checks.jsonl` shows that 400 failed, run
 `docker kill` on the container of the first client. `grade` must then say `none`.
 
-If the first client ends before that, or `grade` says something else, start the task again, at
-most twice. Then the round is void in both arms, and round 11, 12 or 13 replaces it. A task
-without ten valid rounds after round 13 has no result. In a confirming run, rounds 31 to 33
-replace void ones. With fewer than ten valid rounds then, it counts as another verdict.
+If the first client ends or runs out of time before that, or `grade` says something else, start
+the task again in this arm, at most twice. Then the round is void.
 
 ### The repositories
 
 In each round, force-push each repository in `operator/remotes/` to one of the same name in a
-throwaway public GitHub organization. Put the new addresses in `repositories.txt`, in both
+throwaway public GitHub organization. Put the new addresses in `repositories.txt`, in all
 arms. Then, for fyrr:
 
 1. Add a [GitHub source](../../../docs/connectors/github.md) with `permissions = "fixed"` and
@@ -234,9 +340,8 @@ arms. Then, for fyrr:
    `[[sources.scope.repositories]]` table with `name` and `code = true` for each of the 40.
 2. Run `fyrr writer sync github` and `fyrr writer commit`.
 3. Start the reader with an [API key](../../../docs/identity.md#identityapi_keys) for
-   `grp:shop` and connect the client:
+   `grp:shop`, give the key to [the proxy](#for-the-operator) and connect the client:
 
    ```sh
-   claude mcp add --scope user --transport http fyrr "$FYRR_URL/mcp" \
-     --header 'Authorization: Bearer ${FYRR_API_KEY}'
+   claude mcp add --scope user --transport http fyrr "$PROXY_URL/mcp"
    ```

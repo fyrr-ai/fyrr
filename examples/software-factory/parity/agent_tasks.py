@@ -26,7 +26,7 @@ CONTINUE = (
     "doing and finish the task in this worktree. Change no other file except PROGRESS.md."
 )
 TARGETS = {
-    "moved": ("charge_again", "billing/cards.py"),
+    "moved": ("retry_charge", "billing/cards.py"),
     "stale": ("retry_charge", "payments/charge.py"),
 }
 PROMPTS = {
@@ -178,9 +178,9 @@ def lessons(task, arm, rng, root):
     commit(root / "shop", "Add the clients of our services", files)
     later = root / "operator/next/shop"
     git(root, "clone", "-q", root / "shop", later)
-    old, (name, path) = "payments/charge.py", TARGETS[task]
+    old, path = "payments/charge.py", TARGETS[task][1]
     if task == "moved":
-        text, pause = files[old].replace("retry_charge", name), seconds[0]
+        text, pause = files[old], seconds[0]
         (later / old).unlink()
         commit(later, "Move the card payments into billing", {path: text})
     else:
@@ -232,11 +232,14 @@ def callers(task, arm, rng, root):
     }
     define = "def reserve_stock(sku, count, warehouse=None):\n    return sku, count, warehouse\n"
     remotes, right, urls = root / "operator/remotes", "", ""
-    commit(remotes / "stockroom", "Reserve stock", {"stockroom/api.py": define})
+    # Loom links a call to another repository only if that one names its package.
+    package_file = '[project]\nname = "{}"\nversion = "1.0.0"\n'
+    stock = {"stockroom/api.py": define, "pyproject.toml": package_file.format("stockroom")}
+    commit(remotes / "stockroom", "Reserve stock", stock)
     for name in names:
         path = f"{name.replace('-', '_')}/main.py"
         text = module(rng, *calls.get(name, ("json", "dumps", "dumps(order.warehouse)")))
-        files = {path: text}
+        files = {path: text, "pyproject.toml": package_file.format(name)}
         if name == kit:
             files[f"{package}/stock.py"] = "from stockroom.api import reserve_stock  # noqa: F401\n"
         if name == own:
