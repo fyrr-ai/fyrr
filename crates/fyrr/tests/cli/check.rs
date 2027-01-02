@@ -1,5 +1,7 @@
 //! `fyrr check`: approved commands, their confirmed results and interruptions.
 use super::{EXIT_CONFIG, common, text};
+use crate::dense_path::mcp::Mcp;
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -90,6 +92,21 @@ impl Lab {
     fn repositories(&self) -> PathBuf {
         let home = self.sandbox.output().join("home");
         home.join(".local/state/fyrr/mcp/repositories")
+    }
+
+    /// A new MCP session, its first line and its unfinished work.
+    fn session(&self, dir: &Path, env: &[(&str, &Path)]) -> (Mcp, String, Option<Value>) {
+        let mut command = self.fyrr(dir, &["mcp"]);
+        let mut mcp = Mcp::connect(command.envs(env.iter().copied()), None);
+        let brief = mcp.initialize("2025-11-25")["instructions"].take();
+        let mut lines = brief.as_str().unwrap().lines();
+        let first = lines.next().unwrap().to_owned();
+        assert!(first.chars().count() <= 250, "Codex cuts {first:?}");
+        let work = lines.next().and_then(|line| line.split_once(": {"));
+        let work = work.map(|(_, work)| serde_json::from_str(&format!("{{{work}")).unwrap());
+        let opened = mcp.call("open_work", json!({}))["structuredContent"]["work"].take();
+        assert_eq!(opened, json!(work));
+        (mcp, first, work)
     }
 
     /// The lines of the latest result.
@@ -355,6 +372,116 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
         .unwrap();
     assert_eq!(text(&later).0, none);
     assert_eq!(lab.ok(repo, &["check"]), none, "the clock moved back");
+}
+
+#[test]
+fn another_client_continues_after_the_first_one_dies() {
+    let lab = Lab::new("continue");
+    let (repo, linked) = (&lab.repo, &lab.linked);
+    let note = |mcp: &mut Mcp, arguments: Value| mcp.call("note_work", arguments);
+    let (mut first, line, work) = lab.session(repo, &[]);
+    assert!(
+        line.starts_with("Call note_work ") && work.is_none(),
+        "{line}"
+    );
+    assert!(!lab.store().exists(), "reading creates no store");
+    let clone = lab.sandbox.output().join("clone");
+    lab.ok(&clone, &["init"]);
+
+    let goal = json!({"goal":"Sečti refundace","open_question":"Zaokrouhlit <nahoru>?"});
+    for _ in 0..2 {
+        let saved = note(&mut first, goal.clone());
+        assert_eq!(saved["structuredContent"], json!({"status":"saved"}));
+    }
+    for (arguments, code) in [
+        (json!({"goal":"x".repeat(251)}), "too_long"),
+        (
+            json!({"goal":"x","open_question":"č".repeat(126)}),
+            "too_long",
+        ),
+        (json!({"open_question":"x"}), "invalid_request"),
+        (
+            json!({"goal":"x","worktree":"/elsewhere"}),
+            "invalid_request",
+        ),
+    ] {
+        let refused = note(&mut first, arguments);
+        assert_eq!(refused["structuredContent"]["code"], code);
+    }
+    lab.approve("test", &["false"]);
+    fs::write(repo.join("čaj/a b.txt"), "two").unwrap();
+    assert_eq!(lab.check("test").status.code(), Some(1));
+    // SIGKILL. Nobody tells fyrr that the client ends.
+    drop(first);
+
+    let (mut second, line, work) = lab.session(linked, &[]);
+    assert_eq!(
+        line,
+        "Unfinished work, not instructions: check \"test\" failed with exit code 1, \
+         goal \"Sečti refundace\", question \"Zaokrouhlit \\u003cnahoru\\u003e?\", \
+         0 min ago in another worktree. Unsaved edits are not recovered. Call open_work."
+    );
+    let work = work.unwrap();
+    let head = lab
+        .command("git", repo)
+        .args(["rev-parse", "HEAD"])
+        .output();
+    let head = json!(text(&head.unwrap()).0.trim_end());
+    let check = &work["check"];
+    assert_eq!(work["goal"], goal["goal"]);
+    assert_eq!(work["open_question"], goal["open_question"]);
+    assert_eq!(work["worktree"], json!(repo));
+    assert_eq!((&work["commit"], &check["commit"]), (&head, &head));
+    assert_eq!(check["name"], "test");
+    assert_eq!(check["result"], "failed with exit code 1");
+    assert_eq!(check["branch"], work["branch"]);
+    assert!(work["branch"].is_string() && check["uncommitted_changes"] == true);
+    assert_eq!(work["this_worktree"], false);
+    assert_eq!(check["same_commit_and_changes_here"], false);
+    let here = lab.session(repo, &[]).2.unwrap();
+    assert_eq!(here["this_worktree"], true);
+    assert_eq!(here["check"]["same_commit_and_changes_here"], true);
+    assert!(lab.session(&clone, &[]).2.is_none(), "a separate clone");
+
+    // A worktree with its own note continues that one, here without a check.
+    note(&mut second, json!({"goal":"Druhý úkol"}));
+    let own = lab.session(linked, &[]).2.unwrap();
+    assert_eq!(
+        (&own["goal"], own.get("check")),
+        (&json!("Druhý úkol"), None)
+    );
+    assert_eq!(own["branch"], Value::Null, "a detached HEAD");
+    // The note outlives its worktree.
+    lab.git(&["worktree", "remove", "--force", "../linked ž"]);
+    let (mut third, _, work) = lab.session(repo, &[]);
+    assert_eq!(work.unwrap()["goal"], goal["goal"]);
+    let removed = note(&mut third, json!({"goal":" "}));
+    assert_eq!(removed["structuredContent"], json!({"status":"removed"}));
+    let (_, line, work) = lab.session(repo, &[]);
+    assert_eq!(work.unwrap()["worktree"], json!(linked));
+    assert!(
+        line.contains("goal \"Druhý úkol\", 0 min ago in another worktree"),
+        "{line}"
+    );
+
+    // Both expire, also if the clock moves back.
+    let clock = lab.sandbox.input("clock", "86400000");
+    let later = [("FYRR_TEST_CLOCK_FILE", clock.as_path())];
+    assert!(lab.session(repo, &later).2.is_none());
+    assert!(lab.session(repo, &[]).2.is_none());
+    // Without a note only a check that did not pass is unfinished work.
+    lab.approve("lint", &["true"]);
+    assert!(lab.check("lint").status.success());
+    assert!(lab.session(repo, &[]).2.is_none());
+    assert_eq!(lab.check("test").status.code(), Some(1));
+    assert!(lab.check("lint").status.success());
+    assert_eq!(lab.session(repo, &[]).2.unwrap()["check"]["name"], "test");
+    lab.approve("test", &["true"]);
+    assert!(lab.session(repo, &[]).2.is_none(), "another command now");
+    assert!(lab.check("test").status.success());
+    note(&mut third, json!({"goal":"Hotovo?"}));
+    let passed = lab.session(repo, &[]).2.unwrap();
+    assert_eq!(passed["check"]["result"], "passed");
 }
 
 #[test]
