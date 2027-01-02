@@ -1064,6 +1064,13 @@ def extract(
             start = end
     if embedded and not reason:
         _add_sql(data, records, sections, embedded, budget)
+    if language == "shell":
+        # The Bash grammar can misread a file without an error. Use its functions
+        # only to cut sections, and count their names so that the cuts stay the same.
+        for record in records:
+            if record.get("code_symbol", {}).get("kind") == "function":
+                del record["code_symbol"]
+        reason = reason or "unsupported_grammar"
     status = "parsed"
     if reason:
         status = (

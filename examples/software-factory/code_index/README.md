@@ -4,7 +4,7 @@ Fetch a permitted file and find where a definition starts in its original
 Git blob. The GitHub connector can publish syntax for Rust, Python,
 TypeScript (including TSX), JavaScript (including JSX, MJS and CJS),
 Go, Java, C#, Kotlin (including KTS), PHP, C, C++, Scala, Swift, Ruby,
-Lua, shell and the formats below. Install the `github` and `code` extras together.
+Lua and the formats below. Install the `github` and `code` extras together.
 Add these fields to the existing repository entry.
 
 ```toml
@@ -27,9 +27,11 @@ For `.h`, the first 1,024 bytes select C++ if they contain the word
 `namespace`, `template` or `class`, even in a comment. If the first such
 word comes later or is absent, the header defaults to C.
 Use `language_overrides` with `c` or `cpp` for
-ambiguous files. The Bash grammar handles `.sh`, `.bash`, `.bats`, `.bashrc`
-and scripts identified by a shell shebang. Ruby includes `Gemfile` and
-`Rakefile`.
+ambiguous files. Ruby includes `Gemfile` and `Rakefile`.
+
+Shell scripts stay searchable as text. The map names no shell functions because
+the Bash grammar can misread a file without an error. An unchanged file
+indexed before this rule keeps its old map until you index it again.
 
 Extractor `ts-7` recognizes `.pyw` as Python. For Jupyter notebooks
 (`.ipynb` or the `ipynb` override), `ts-8` parses each code cell as Python,
@@ -137,7 +139,8 @@ Use the file version and symbol range to disambiguate them.
   class names starting with a non-ASCII capital letter. A successful parse
   that exceeds the 16 KiB connector map reports `metadata_limit`.
 - `text_fallback` with `unsupported_grammar`, `missing_extra` or
-  `parse_limit` keeps UTF-8 text without symbols. The parser accepts up
+  `parse_limit` keeps UTF-8 text without symbols, except SQL names in shell
+  files, which use `unsupported_grammar`. The parser accepts up
   to 256 KiB and 512 captures with a 250 ms cooperative deadline.
   With `binary`, `invalid_utf8` or `size_limit`, only the reason is
   published. There are no source coordinates for that marker.

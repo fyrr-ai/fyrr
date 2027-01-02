@@ -13,8 +13,8 @@ def rows():
     assert report["release"] == "open"
     assert len(report["rows"]) == 3448
     parsed = {p for p, f in report["files"].items() if f.get("extraction") == "parsed"}
-    assert parsed == {*matrix.SIGNATURES, "templates/job.yaml"}
-    expected = {"C++": "cpp", "C#": "csharp", "PythonSQL": "python", "ShellSQL": "shell"}
+    assert parsed == {*matrix.SIGNATURES, "templates/job.yaml"} - {"query.sh"}
+    expected = {"C++": "cpp", "C#": "csharp", "PythonSQL": "python"}
     expected.update(
         {
             "Terraform": "hcl",
@@ -68,7 +68,7 @@ def test_reader(rows):
     resolved = {"a.rs", "a.py", "a.ts", "a.tsx", "a.js", "a.jsx", "a.c", "a.cpp", "a.go"}
     resolved.update({"A.java", "A.cs", "A.kt", "A.scala", "a.swift", "a.php", "a.lua"})
     for path, row, source, _ in matrix.fixtures(False):
-        if row["language"] in {"C", "C++", "Scala", "Swift", "Ruby", "Lua", "Shell"}:
+        if row["language"] in {"C", "C++", "Scala", "Swift", "Ruby", "Lua"}:
             added.add(path)
         assert rows[f"fyrr/{path}/discovery"]["status"] == "passed"
         freshness = "passed" if source is not None else "untested"
