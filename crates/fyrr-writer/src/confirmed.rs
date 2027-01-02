@@ -39,8 +39,10 @@ pub struct CheckArgs {
 
 fn name(value: &str) -> Result<String, &'static str> {
     // Names reach a terminal. This refuses whatever Rust would escape there.
-    if value.is_empty() || value.len() > 200 || !value.escape_debug().eq(value.chars()) {
-        return Err("use 1 to 200 bytes without quotes, backslashes or control characters");
+    if value.trim().is_empty() || value.len() > 200 || !value.escape_debug().eq(value.chars()) {
+        return Err(
+            "use 1 to 200 bytes, not only spaces, without quotes, backslashes or control characters",
+        );
     }
     Ok(value.to_owned())
 }
@@ -304,6 +306,9 @@ fn approve(
     argv: &[String],
     yes: bool,
 ) -> rusqlite::Result<ExitCode> {
+    if argv.first().is_none_or(String::is_empty) {
+        return Ok(fail(exit::USAGE, "name the program to approve"));
+    }
     let new = serde_json::json!(argv).to_string();
     // Debug formatting shows where each argument ends and escapes hidden characters.
     eprintln!(

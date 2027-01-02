@@ -100,6 +100,14 @@ fn check_runs_only_approved_commands_and_ties_results_to_files() {
     assert!(text(&asked).1.contains(r#"["true"]"#), "{asked:?}");
     assert_eq!(lab.check("test").status.code(), Some(EXIT_CONFIG));
 
+    for refused in [
+        &["check", "  "][..],
+        &["check", "test", "--approve", "--yes", "--", "", "x"],
+    ] {
+        let status = lab.fyrr(repo, refused).status().unwrap();
+        assert_eq!(status.code(), Some(2), "{refused:?}");
+    }
+
     let big = "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2; exit 3";
     for (argv, code, result) in [
         (&["true"][..], Ok(0), "passed"),
