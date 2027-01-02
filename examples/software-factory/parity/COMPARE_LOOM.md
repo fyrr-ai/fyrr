@@ -75,8 +75,8 @@ access control is available.
 
 | Check | Input | Right |
 | --- | --- | --- |
-| **find** | 200 short facts, documents, incidents and decisions, written over the API. 40 questions from a new process after a restart, half of them without a word of the answer | The one right record is among the first five |
-| **access** | Two people with a key each, and 10 records for each. Then one loses the access | Each finds only their own records, and nothing after the delay that the product documents |
+| **find** | 200 short facts, documents, incidents and decisions, written over the API. 40 questions from a new process after a restart, half of them without a word of four or more letters from the answer | The one right record is among the first five |
+| **access** | Two people with a key each, and 10 records for each. Then one loses the access | Each finds their own records, one that both may read and no other. Ann then finds only the shared one, after the delay that the product documents |
 | **erase** | One of 100 records is erased | Search, read, history and the files on disk no longer hold its text, and the files no longer hold its ID, also after a restart |
 | **served** | 20 reads by two people | The product's log names exactly the records that each was given |
 | **code** | One small public repository for each of the 11 languages in row 16. Five functions in each, asked over the API without a checkout | The exact file and line of the definition and of each call |
@@ -89,7 +89,8 @@ access control is available.
   has no way to do it, its result is `none`, and that is no win for the others.
 - **Setup:** each product as it documents it, with a local embedding model. For Loom and Loom
   Lite, set `LOOM_LLM_PROVIDER=none` and `LOOM_ADOPTION_TELEMETRY_ENABLED=false` before the first
-  start. All data is synthetic, and keys follow the same rules as in part A.
+  start. All data is synthetic, except the public repositories of **code**. Keys follow the
+  same rules as in part A.
 - **Result:** N of M right for each arm and check, from two runs on empty servers. Publish both.
   There is no total, and it says nothing about what an agent does with the answers.
 - **Freeze:** the pull request that brings the inputs, graders and baseline scripts freezes them
@@ -105,16 +106,26 @@ access control is available.
 python3 examples/software-factory/parity/program_checks.py base lesson /tmp/lesson
 ```
 
-The arm is `base`, `fyrr` or `loom`. `base access` needs Docker, and `code` clones from GitHub.
-fyrr needs the environment of `connectors/` and a full binary in `FYRR_BINARY`.
+The arm is `base`, `fyrr` or `loom`, and the directory must not exist yet. `base access` needs
+Docker, and `code` clones from GitHub. fyrr needs:
+
+- Python from `cd connectors && uv sync --locked`, then `connectors/.venv/bin/python`.
+- `FYRR_BINARY`, the path of a full binary.
+- `EMBEDDING`, a file with the `[embedding]` table for **find**. Without it, fyrr searches by
+  keywords only.
+
+Loom needs `LOOM_URL`, `LOOM_ORG` and four tokens: `LOOM_KEY` to write, `LOOM_ANN`, `LOOM_BEN`
+and `LOOM_ADMIN`, an admin of the organization. **erase** also needs `LOOM_DATA`, a copy of its
+volumes, and `CLICKHOUSE` if `clickhouse` is not on the path. The arm stops and says what the
+operator does next.
 
 **No call of the Loom arm has been tried.** They follow the [reference][operations] of the
-commit above, and Loom was never installed or started. Trying them may show mistakes in the
-arm. Repair those, but not the inputs and graders.
+commit above, and a script compared every field with it. Each call must run once on a real Loom
+before this page is frozen.
 
 Trial runs on 2 January 2027 tested the arms. They are not the result of the comparison. fyrr
 is `main` at `3578ac94d` with local storage. Only **erase** ran on `d1fcbd488`, three commits
-earlier:
+earlier, and its files were read again with the check as it is now:
 
 | Check | `rg` and Git | fyrr | What fyrr lost |
 | --- | ---: | ---: | --- |
@@ -125,20 +136,25 @@ earlier:
 | **lesson** | 25 of 25 | 15 of 25 | [See below](#what-fyrr-loses) |
 
 Silence wins nothing. **erase** counts a place only if the same look found all 100 records
-there before, and **lesson** counts a lesson only if it came back before the change. So a scan
-that cannot read a product's files fails instead of passing.
+there before. **lesson** counts a lesson only if it came back before the change. **access**
+counts nothing unless both people find the shared record in each look. An error ends the run.
 
 What the checks fix beyond the table above:
 
 - **find:** each of the 20 questions without a common word of four or more letters has a second
   record on its subject that does not answer it. The other 160 records differ only in service,
   setting and kind. `rg` counts the question's words in each record and returns the best five.
-- **access:** in fyrr, a change of the documents' `readers` takes the access. In Loom, it is the
-  grant on a namespace.
+- **access:** every record that comes back counts, not only the one asked for. In fyrr, a change
+  of the documents' `readers` takes the access. In Loom, it is the grant on a namespace.
 - **erase:** the places are search, read, history, disk and the ID on disk, each after the
   documented delay and after a restart. The ID counts on its own, because it can name a person.
   fyrr serves no earlier version, so it has no history to read and 8 places.
-  Its `purge_window` is 61 minutes, because the shortest is just over an hour.
+  Its `purge_window` is 61 minutes, because the shortest is just over an hour. For Loom, set
+  `LOOM_ERASURE_COMPACTION_INTERVAL_HOURS=1`, its shortest. Each record there has its own
+  `user_id`, because the erasure of a [session][session] keeps stored memories.
+- **erase, disk:** each store is read with its own means: every object of Git, also the
+  unreachable ones, every Lance file with `pylance` (through `uv`), and every file of
+  ClickHouse with `clickhouse compressor`. Any other compressed file ends the run.
 - **code:** a definition and the calls count as one answer each, so 110 for 55 functions. In the
   order of the SHA-256 of their names, these are the first five functions of each repository
   outside its tests with one definition, 3 to 12 mentions in its language and a call. One
@@ -147,9 +163,14 @@ What the checks fix beyond the table above:
   An agent read each line in [`code.tsv`](code.tsv), and none comes from a product. A
   declaration or call over several lines may be reported at any of them up to the name.
 - **code, calls:** `rg` and fyrr return lines of text, so the same regular expression tells
-  calls from comments for both. Loom names calls itself. An arm may not search a file's text on
-  its own.
-- **lesson:** two of the five functions that stay get a new line elsewhere in their file.
+  calls from comments for both. Loom names calls itself. The `candidate_sites` that it could not
+  bind count too, except events. An arm may not search a file's text on its own. The answer also
+  records `code.coverage`, which names the tier of each language: `compiler`, `fast` or
+  `text_search_only`.
+- **lesson:** two of the five functions that stay get a new line elsewhere in their file. A
+  warning about a function that stays or moves is wrong. For an edited or deleted function, only
+  a warning or a proven `withheld` counts. Loom gets the lessons in the code namespace of the
+  repository, where it also follows a new name.
 
 #### What fyrr loses
 
@@ -224,6 +245,7 @@ follow to billing/cards.py.
 [repos]: https://github.com/ClickHouse/loom/blob/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/docs/operations/code-index-operations.md#configure-the-entry
 [groups]: https://github.com/ClickHouse/loom/blob/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/docs/features/code-index/repository-groups.md
 [operations]: https://github.com/ClickHouse/loom/blob/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/docs/reference/operations.md
+[session]: https://github.com/ClickHouse/loom/blob/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/docs/features/memory/retention-and-erasure.md#one-session
 [loom]: https://github.com/ClickHouse/loom/tree/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d
 [readme]: https://github.com/ClickHouse/loom/blob/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/README.md#what-loom-is-for
 [index]: https://github.com/ClickHouse/loom/blob/ddbf5ea07c52112a881a91b9ba1dbaa56be15b6d/docs/use-cases/index.md

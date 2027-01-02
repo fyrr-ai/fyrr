@@ -4,6 +4,8 @@ python3 program_checks.py ARM CHECK NEW_DIRECTORY   # ARM: base, fyrr or loom
 
 It prints the answer of the arm and what is right in it. fyrr needs FYRR_BINARY, the
 environment of connectors/ and, for `find`, a file with the [embedding] table in EMBEDDING.
+`erase` reads the files of fyrr with `uv run --with pylance`, and those of Loom with
+`clickhouse`. An arm that gets an error ends the run, because an error is no answer.
 """
 
 import csv
@@ -17,6 +19,7 @@ import time
 import urllib.request
 from collections import Counter
 from functools import partial
+from itertools import product
 from pathlib import Path
 
 from agent_tasks import commit, git
@@ -52,6 +55,7 @@ KINDS = {
     ),
 }
 ERASE_PLACES = ("search", "read", "history", "disk", "ID on disk")
+COMPRESSED = (b"\x1f\x8b", b"\x28\xb5\x2f\xfd", b"BZh", b"\xfd7zXZ", b"PK\3\4", b'\4"M\x18')
 FATES = ("stays", "moves", "moves and is renamed", "is edited", "is deleted")
 
 
@@ -86,8 +90,9 @@ def marked(check, number):
 
 
 def access_input(_):
-    records = marked("access", 20)
-    owners = dict(zip(records, ["ann", "ben"] * 10, strict=True))
+    """Both may read the last record all the time, which proves that their keys still work."""
+    records = marked("access", 21)
+    owners = dict(zip(records, [*["ann", "ben"] * 10, "both"], strict=True))
     return (records, owners), partial(grade_access, owners)
 
 
@@ -133,31 +138,40 @@ def grade_find(questions, answer):
 
 
 def grade_access(owners, answer):
-    """A record counts when its owner found it, nobody else ever did, and Ann lost hers."""
+    """Each look has all IDs that a person got for the word of each record.
 
-    def right(record, owner):
-        seen = {
-            (person, when)
-            for when in ("before", "after")
-            for person in PEOPLE
-            if record in answer.get(when, {}).get(person, [])
-        }
-        return seen == {(owner, "before")} | ({("ben", "after")} if owner == "ben" else set())
+    Nothing counts unless both found the shared record in each look.
+    """
 
-    return {record: right(record, owner) for record, owner in owners.items()}
+    def right(record):
+        for when, person in product(("before", "after"), PEOPLE):
+            got = answer.get(when, {}).get(person, {}).get(record)
+            lost = (when, person) == ("after", "ann")
+            may = {r for r, o in owners.items() if o == "both" or (o == person and not lost)}
+            if got is None or not set(got) <= may or (record in got) != (record in may):
+                return False
+        return True
+
+    valid = all(right(record) for record, owner in owners.items() if owner == "both")
+    return {record: valid and right(record) for record, o in owners.items() if o != "both"}
 
 
 def grade_erase(records, erased, answer):
     """A place counts when it held all records before, and now all but the erased one.
 
-    A product without the place answers None there, and the place is left out.
+    Only `history` is left out if it is None, for a product that serves no earlier version.
     """
+
+    def held(when, place):
+        return set(answer.get(when, {}).get(place) or [])
+
+    no_history = answer.get("before", {}).get("history", []) is None
     return {
-        f"{place} {when}": set(found) == set(records) - {erased} and set(before) == set(records)
+        f"{place} {when}": held("before", place) == set(records)
+        and held(when, place) == set(records) - {erased}
         for place in ERASE_PLACES
-        if (before := answer.get("before", {}).get(place, [])) is not None
+        if place != "history" or not no_history
         for when in ("after", "restarted")
-        for found in [answer.get(when, {}).get(place, [])]
     }
 
 
@@ -180,13 +194,16 @@ def grade_code(rows, answer):
 
 
 def grade_lesson(right, answer):
-    """A lesson counts only if it came back before the change, so silence wins nothing."""
+    """A lesson counts only if it came back before the change, so silence wins nothing.
+
+    Later it has a `place`, with a `warning` or not, or the reason why it is `withheld`.
+    """
 
     def good(name, place):
-        now = answer.get("after", {}).get(name)
+        now = answer.get("after", {}).get(name, {})
         if place is None:
-            return now is None or now["warning"]
-        return now is not None and now["place"] == place
+            return bool(now.get("warning") or now.get("withheld"))
+        return now.get("place") == place and not now.get("warning")
 
     return {
         name: name in answer.get("before", []) and good(name, place)
@@ -215,31 +232,27 @@ def base_access(folder, records, owners):
     """Two accounts in a container without a network, because one account reads both."""
     (folder / "owners").write_text("".join(f"{w} {o}\n" for w, o in owners.items()))
     script = """adduser -D ann; adduser -D ben; mkdir -m 755 /n; cd /n
-mkdir -m 700 ann ben; while read w o; do echo $w >$o/$w; done </in/owners; chown -R ann ann
-chown -R ben ben; see() { for p in ann ben; do for w in $(cut -d' ' -f1 /in/owners); do
-su $p -c "grep -rlqs $w /n" && echo $1 $p $w; done; done; }
+mkdir -m 700 ann ben; mkdir both; while read w o; do echo $w >$o/$w; done </in/owners
+chown -R ann ann; chown -R ben ben; see() { for p in ann ben; do
+for w in $(cut -d' ' -f1 /in/owners); do echo $1 $p $w $(su $p -c "grep -rhs $w /n"); done; done; }
 see before; chown -R root ann; see after"""
     run = ["docker", "run", "--rm", "--network=none", "-v", f"{folder}:/in:ro", "alpine:3.22"]
-    answer = {"before": {"ann": [], "ben": []}, "after": {"ann": [], "ben": []}}
+    answer = {"before": {"ann": {}, "ben": {}}, "after": {"ann": {}, "ben": {}}}
     for line in subprocess.check_output([*run, "sh", "-c", script], text=True).splitlines():
-        when, person, word = line.split()
-        answer[when][person].append(word)
+        when, person, word, *found = line.split()
+        answer[when][person][word] = found
     return answer
 
 
 def base_erase(folder, records, erased):
-    notes, scan = (
-        folder / "notes",
-        "git cat-file --batch-all-objects --batch | cat - * .git/logs/HEAD .git/index",
-    )
+    notes = folder / "notes"
     commit(notes, "Add notes", {word: text + "\n" for word, text in records.items()})
 
     def see():
         text = {"search": rg(notes, "-I", "Note"), "history": git(notes, "log", "--all", "-p")}
         text["read"] = "".join(path.read_text() for path in notes.glob("*") if path.is_file())
-        text["disk"] = disk = str(subprocess.check_output(scan, shell=True, cwd=notes))
         seen = {place: [i for i in records if records[i] in text[place]] for place in text}
-        return {**seen, "ID on disk": [i for i in records if i in disk]}
+        return {**seen, **on_disk(notes, records)}
 
     before, drop = see(), f"git rm -q --cached --ignore-unmatch {erased}"
     git(notes, "filter-branch", "--index-filter", drop, "--", "--all")
@@ -272,7 +285,7 @@ def base_lesson(folder, lessons, change):
         old = git(shop, "show", f"{saved}:{path}")
         body = re.escape(re.search(rf"def {name}(.*?)(\n\n|$)", old, re.S)[1])
         found = [f"{p}:{m[1]}" for p, t in now.items() for m in re.finditer(rf"def (\w+){body}", t)]
-        answer[name] = {"place": (found or [f"{path}:{name}"])[0], "warning": not found}
+        answer[name] = {"place": found[0]} if found else {"withheld": "no such body"}
     return {"before": list(lessons), "after": answer}
 
 
@@ -328,12 +341,10 @@ def fyrr_find(folder, records, questions):
 
 def fyrr_access(folder, records, owners):
     readers = {"ann": ["usr:github.com:7"], "ben": ["usr:github.com:8"]}
+    readers["both"] = readers["ann"] + readers["ben"]
 
-    def see():
-        return {
-            person: [word for word in records if word in fyrr_ids(post, word, key)]
-            for person, key in PEOPLE.items()
-        }
+    def see():  # `post` fails on any status but 200.
+        return {p: {w: fyrr_ids(post, w, key) for w in records} for p, key in PEOPLE.items()}
 
     _, server = fyrr(folder)
     with server as (_, start, post):
@@ -347,10 +358,41 @@ def fyrr_access(folder, records, owners):
         return {"before": before, "after": see()}
 
 
+def stored(folder):
+    """All content of the files of a store, also what its own tool must decompress.
+
+    Git gives every object, reachable or not. Lance and ClickHouse give every file, also of
+    old versions and with deleted rows. Any other compressed file ends the run.
+    """
+    lance = []
+    for path in sorted(p for p in folder.rglob("*") if p.is_file()):
+        if any(p.name == "objects" and (p.parent / "HEAD").exists() for p in path.parents):
+            continue
+        yield (data := path.read_bytes())
+        if data.endswith(b"LANC") and data[-8:-6] != b"\0\0":  # Version 0 is a plain manifest.
+            lance.append(path)
+        elif re.search(r"\.(bin|c?idx\d?|cmrk\d?)$", path.name):
+            tool = [os.environ.get("CLICKHOUSE", "clickhouse"), "compressor", "--decompress"]
+            yield subprocess.run(tool, input=data, stdout=subprocess.PIPE, check=True).stdout
+        elif data.startswith(COMPRESSED):
+            raise ValueError(f"cannot read the compressed file {path}")
+    for head in folder.rglob("HEAD"):
+        if (head.parent / "objects").is_dir():
+            every = ["git", "cat-file", "--batch-all-objects", "--batch"]
+            yield subprocess.check_output(every, cwd=head.parent)
+    if lance:
+        script = """import sys
+from lance.file import LanceFileReader
+for path in sys.argv[1:]:
+    print(LanceFileReader(path).read_all().to_table().to_pylist())"""
+        python = ["uv", "run", "-q", "--no-project", "--with", "pylance==15.0.0", "python"]
+        yield subprocess.check_output([*python, "-c", script, *lance])
+
+
 def on_disk(folder, records):
     found = set()  # Every 24 hex digits, also inside a longer run.
-    for path in (p for p in folder.rglob("*") if p.is_file()):
-        found |= set(re.findall(rb"(?=([0-9a-f]{24}))", path.read_bytes()))
+    for data in stored(folder):
+        found |= set(re.findall(rb"(?=([0-9a-f]{24}))", data))
     return {
         "disk": [i for i in records if word_of(records[i]).encode() in found],
         "ID on disk": [i for i in records if i.encode() in found],
@@ -488,7 +530,13 @@ def fyrr_lesson(folder, lessons, change):
         done = subprocess.run(
             command, cwd=shop, env=env, input=text, capture_output=True, text=True
         )
-        return json.loads(done.stdout) if done.returncode == 0 and args != ("init",) else {}
+        if done.returncode == 0:
+            return {} if args == ("init",) else json.loads(done.stdout)
+        # Only a changed or removed declaration is an answer. Any other error is not.
+        reason = re.search(r'"error":"withheld","declaration":"(changed|removed)"', done.stderr)
+        if args[0] != "recall" or not reason:
+            raise RuntimeError(f"fyrr {args}: {done.returncode} {done.stderr}")
+        return {"withheld": reason[1]}
 
     run("init")
     ids = {}
@@ -498,19 +546,22 @@ def fyrr_lesson(folder, lessons, change):
         ids[name] = run("remember", **note)["id"]
 
     def see():
-        texts = {name: run("recall", i).get("text") for name, i in ids.items()}
-        places = {n: re.match(r"`(\w+)` in (\S+)", t) for n, t in texts.items() if t}
-        return {n: {"place": f"{m[2]}:{m[1]}", "warning": False} for n, m in places.items()}
+        answer = {name: run("recall", i) for name, i in ids.items()}
+        for name, reply in answer.items():
+            if "withheld" not in reply:
+                symbol, path = re.match(r"`(\w+)` in (\S+)", reply["text"]).groups()
+                answer[name] = {"place": f"{path}:{symbol}"}
+        return answer
 
-    before = list(see())
+    before = [name for name, reply in see().items() if "place" in reply]
     change()
     return {"before": before, "after": see()}
 
 
 # Loom v1.5.0: NOT YET TRIED. Written from docs/reference/operations at ddbf5ea0. Nobody has
-# run any of these calls. It needs LOOM_URL, and the tokens LOOM_KEY, LOOM_ANN and LOOM_BEN.
-def loom(operation, key="LOOM_KEY", namespace="checks", **body):
-    body = {"org": "shop", "namespace": namespace, "agent": "-"} | body
+# run any of these calls. COMPARE_LOOM.md lists the variables that it needs.
+def loom(operation, key="LOOM_KEY", **body):
+    body |= {"org": os.environ["LOOM_ORG"]}
     headers = {"Authorization": f"Bearer {os.environ[key]}", "Content-Type": "application/json"}
     url = f"{os.environ['LOOM_URL']}/v1/{operation}"
     with urllib.request.urlopen(
@@ -519,12 +570,13 @@ def loom(operation, key="LOOM_KEY", namespace="checks", **body):
         return json.load(reply)
 
 
-def loom_save(name, text, **body):
-    loom("memory.set", memory_key=name, value=text, labels=[], **body)
+def loom_save(name, text, namespace="checks", **body):
+    loom("memory.set", namespace=namespace, agent="-", memory_key=name, value=text, **body)
 
 
-def loom_ids(query, **body):
-    return [hit["memory_key"] for hit in loom("memory.search", query=query, **body)["results"]]
+def loom_ids(query, namespace="checks", **body):
+    found = loom("memory.search", namespace=namespace, query=query, **body)
+    return [hit["memory_key"] for hit in found["results"]]
 
 
 def operator(step):
@@ -539,18 +591,19 @@ def loom_find(_, records, questions):
 
 
 def loom_access(_, records, owners):
-    """Each person has a grant on a namespace of their own."""
+    """Each person has a grant on a namespace of their own and on the namespace `both`."""
 
-    def seen(person, word, owner):
+    def ids(person, word, namespace):
         try:
-            return word in loom_ids(word, key=f"LOOM_{person.upper()}", namespace=owner)
+            return loom_ids(word, key=f"LOOM_{person.upper()}", namespace=namespace)
         except urllib.error.HTTPError as error:
-            if error.code not in (401, 403, 404):
+            if error.code not in (403, 404):  # 401 is a bad token and not a missing grant.
                 raise
-            return False
+            return []
 
     def see():
-        return {p: [w for w, owner in owners.items() if seen(p, w, owner)] for p in PEOPLE}
+        spaces = (*PEOPLE, "both")
+        return {p: {w: [i for s in spaces for i in ids(p, w, s)] for w in records} for p in PEOPLE}
 
     for word, text in records.items():
         loom_save(word, text, namespace=owners[word])
@@ -560,64 +613,83 @@ def loom_access(_, records, owners):
 
 
 def loom_erase(_, records, erased):
-    """Every record has a session of its own, because a session is the smallest erasure."""
+    """Every record has a user of its own. The erasure of a session keeps stored memories:
+    docs/features/memory/retention-and-erasure.md#one-session."""
+
+    def each(operation):
+        ask = {"namespace": "checks", "agent": "-"}
+        return {i: loom(operation, memory_key=i, user_id=i, **ask) for i in records}
 
     def see():
-        history = [loom("memory.history", memory_key=i, session_id=i) for i in records]
         return {
-            "search": [i for i in records if i in loom_ids(word_of(records[i]), top_k=1)],
-            "read": [i for i in records if loom("memory.get", memory_key=i, session_id=i)["found"]],
+            "search": [
+                i for i in records if i in loom_ids(word_of(records[i]), user_id=i, top_k=1)
+            ],
+            "read": [i for i, reply in each("memory.get").items() if reply["found"]],
             "history": [
-                i for i, h in zip(records, history, strict=True) if records[i] in json.dumps(h)
+                i for i, r in each("memory.history").items() if records[i] in json.dumps(r)
             ],
             **on_disk(Path(os.environ["LOOM_DATA"]), records),  # A copy of its volumes.
         }
 
     for i, text in records.items():
-        loom_save(i, text, session_id=i)
+        loom_save(i, text, user_id=i)
     operator("copy the volumes of Loom to LOOM_DATA")
     before = see()
-    scope = json.dumps({"namespace": "checks", "session_id": erased})
-    loom("erasure.request", scope_type="session", scope_value=scope, requester="check")
-    operator("wait for erasure.status `completed` and the documented time, and copy them again")
+    scope = {"scope_type": "user_id", "scope_value": erased}
+    loom("erasure.request", key="LOOM_ADMIN", requester="check", **scope)
+    operator("wait until erasure.status has `storage_clear_at`, 10 minutes more, and copy again")
     after = see()
     operator("restart Loom and copy them again")
     return {"before": before, "after": after, "restarted": see()}
 
 
 def loom_code(_, rows):
-    """Every repository is indexed before, in a namespace with its name."""
-    answer = {}
+    """Every repository is indexed before, in the namespace that `loom_space` gives it."""
+    names = {row["repository"] for row in rows}  # `coverage` has the tier of each language.
+    answer = {"coverage": {n: loom("code.coverage", namespace=loom_space(n)) for n in names}}
     for row in rows:
-        ask = {"namespace": row["repository"], "name": row["name"]}
+        ask = {"namespace": loom_space(row["repository"]), "name": row["name"]}
         found = loom("code.symbol", **ask)["definitions"]
-        edges = loom("code.callers", max_nodes=500, edge_kinds=["calls"], **ask)["edges"]
+        reply = loom("code.callers", max_nodes=500, edge_kinds=["calls"], **ask)
+        # Calls by this name that Loom could not bind count too. An event is no call by name.
+        groups = (reply.get("candidate_sites") or {}).get("groups", [])
+        maybe = [s for g in groups for s in g["sites"] if s["reason"] != "same_event"]
         answer[f"{row['repository']} {row['name']}"] = {
             "definition": [f"{unit['path']}:{unit['start_line']}" for unit in found],
-            "calls": [f"{edge['path']}:{edge['line']}" for edge in edges],
+            "calls": [f"{site['path']}:{site['line']}" for site in reply["edges"] + maybe],
         }
     return answer
 
 
+def loom_space(repository):
+    """A namespace has only lower-case letters, digits and hyphens."""
+    return "code-" + re.sub("[^a-z0-9]+", "-", repository.lower())
+
+
 def loom_lesson(_, lessons, change):
+    """In the code namespace of the shop, where Loom also follows a new name."""
+
     def see():
         answer = {}
         for name in lessons:
-            note = loom("memory.get", memory_key=name)
-            if note["found"]:
-                link = (note["code"] or [{"path": "", "symbol": ""}])[0]
-                answer[name] = {
-                    "place": f"{link['path']}:{link['symbol']}",
-                    "warning": note["code_state"] in ("changed", "unresolved", "missing"),
-                }
+            note = loom("memory.get", namespace="code-shop", memory_key=name)
+            answer[name] = {} if note["found"] else {"withheld": "not found"}
+            for link in note.get("code") or []:
+                symbol = link.get("symbol", "").split("::")[-1]  # Of `shop.part_0::send_0`.
+                warning = note["code_state"] in ("changed", "unresolved", "missing")
+                answer[name] = {"place": f"{link['path']}:{symbol}", "warning": warning}
         return answer
 
+    operator("index the repository `shop` of this folder as the namespace code-shop")
     for name, text in lessons.items():
-        loom_save(name, text, tags=[f"repo:{os.environ['LOOM_REPOSITORY']}"])
-    operator("wait until the lessons are linked to the code")
-    before = list(see())
+        loom_save(name, text, namespace="code-shop")
+    for _ in range(30):  # The worker `memory_code_links` runs every minute.
+        before = [name for name, reply in see().items() if "place" in reply]
+        if len(before) < len(lessons):
+            time.sleep(20)
     change()
-    operator("push the new commit of the shop, and wait until it is indexed and linked")
+    operator("wait until code.index_status has the new git_head, and five minutes more")
     return {"before": before, "after": see()}
 
 
